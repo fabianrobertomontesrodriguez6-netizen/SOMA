@@ -215,18 +215,26 @@ class TestVmCodegen(unittest.TestCase):
         self.assertIn("TICK", text)
         self.assertTrue(text.rstrip().endswith("HALT"))
 
-    def test_nondefault_params_rejected(self):
+    def test_nondefault_params_compile_and_run(self):
         from src.soma.vm_codegen import soma_vm_text
 
-        # neuron_example tiene r_m=10 (no por defecto): la VM aun no lo expresa.
-        with self.assertRaises(ValueError):
-            soma_vm_text(read_example("neuron_example.soma"))
+        # neuron_example tiene r_m=10: compila con NEW_NEURON_PARAMS y
+        # no alcanza el umbral (0 spikes), igual que en la via C.
+        text = soma_vm_text(read_example("neuron_example.soma"))
+        self.assertIn("NEW_NEURON_PARAMS", text)
+        result, _ = run_soma_cli("vmrun", str(EXAMPLES / "neuron_example.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines(), ["0"])
 
-    def test_basic_synapse_rejected(self):
-        from src.soma.vm_codegen import soma_vm_text
-
-        with self.assertRaises(ValueError):
-            soma_vm_text(read_example("example3_two_basic.soma"))
+    def test_vmrun_izhikevich_and_basic_pair(self):
+        result, _ = run_soma_cli(
+            "vmrun", str(EXAMPLES / "example2_neuron_izhikevich.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines(), ["5"])
+        result, _ = run_soma_cli(
+            "vmrun", str(EXAMPLES / "example3_two_basic.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines(), ["4", "4"])
 
     def test_vmrun_example1(self):
         result, _ = run_soma_cli("vmrun", str(EXAMPLES / "example1_neuron.soma"))

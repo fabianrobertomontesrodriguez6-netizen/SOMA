@@ -46,6 +46,17 @@ extern "C" {
  *   SESSION_OPEN "b" -> abre sesion sobre el cuerpo b (version+1)
  *   SESSION_CLOSE    -> cierra (rollback si hay tx abierta) y marca fin
  *   TX_BEGIN/COMMIT/ROLLBACK -> transaccion SQLite de la sesion VM
+ *   NEW_NEURON_PARAMS -> pop r_m, pop v_reset, pop v_thresh, pop v_rest,
+ *                        pop tau_m, pop i_ext; crea LIF con esos parametros
+ *   NEW_NEURON_IZH    -> pop i_ext, pop d, pop c, pop b, pop a, pop v0;
+ *                        crea Izhikevich (push indice como NEW_NEURON)
+ *   NEW_SYNAPSE_BASIC -> como NEW_SYNAPSE pero sinapsis basic (pulso de
+ *                        un paso al vencer el retardo, sin STDP)
+ *   RUN_SCRIPT "nom"  -> ejecuta el script guardado en sandbox (proceso
+ *                        hijo, BD readonly), vuelca su salida capturada
+ *                        a stdout y push(rc) (0 ok, 1 timeout, -1 error)
+ *   MEM_LINK          -> pop peso, pop id2, pop id1; inserta enlace
+ *                        asociativo engram_links y push(1)
  *   PRINT            -> pop y printf("%g\n")
  *   HALT             -> fin del programa (rc=0)
  *
@@ -86,7 +97,12 @@ typedef enum {
     VM_SESSION_CLOSE,
     VM_TX_BEGIN,
     VM_TX_COMMIT,
-    VM_TX_ROLLBACK
+    VM_TX_ROLLBACK,
+    VM_NEW_NEURON_PARAMS,
+    VM_NEW_NEURON_IZH,
+    VM_NEW_SYNAPSE_BASIC,
+    VM_RUN_SCRIPT,
+    VM_MEM_LINK
 } VmOpcode;
 
 typedef struct {
@@ -106,6 +122,8 @@ void vm_destroy(Vm *vm);
 /* Guarda (upsert por nombre) un script de la VM en la tabla scripts.
  * 0 ok, -1 error. */
 int vm_script_save(Vm *vm, const char *name, const char *body);
+/* Version actual del script (0 ok via out; -1 si no existe). */
+int vm_script_version(Vm *vm, const char *name, int *out_version);
 
 /* Ejecuta el script guardado con `name` en un proceso hijo sandboxeado:
  * fork+exec del propio binario con RLIMIT_CPU/AS, timeout con SIGKILL y

@@ -330,6 +330,134 @@ static void test_snapshot_session_tx_list(void)
     unlink(tmpl);
 }
 
+static void test_vm_v2_ops(void)
+{
+    double top = 0.0;
+
+    /* NEW_NEURON_PARAMS: tau_m=5 carga mas rapido que el defecto (20):
+     * en 100 ms dispara mas de las 4 veces del caso por defecto. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 250\n"
+            "PUSH_CONST 5\n"
+            "PUSH_CONST -70\n"
+            "PUSH_CONST -55\n"
+            "PUSH_CONST -75\n"
+            "PUSH_CONST 100\n"
+            "NEW_NEURON_PARAMS\n"
+            "POP\n"
+            "PUSH_CONST 1000\n"
+            "TICK\n"
+            "PUSH_CONST 0\n"
+            "SPIKES\n"
+            "HALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK(top > 4.0);
+        vm_destroy(vm);
+    }
+
+    /* NEW_NEURON_IZH: 200 ms con I=10 -> 5 spikes (igual que la CLI izh). */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST -70\n"
+            "PUSH_CONST 0.02\n"
+            "PUSH_CONST 0.2\n"
+            "PUSH_CONST -65\n"
+            "PUSH_CONST 8\n"
+            "PUSH_CONST 10\n"
+            "NEW_NEURON_IZH\n"
+            "POP\n"
+            "PUSH_CONST 2000\n"
+            "TICK\n"
+            "PUSH_CONST 0\n"
+            "SPIKES\n"
+            "HALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 5.0, 1e-12);
+        vm_destroy(vm);
+    }
+
+    /* NEW_SYNAPSE_BASIC: par 1000 nS/5 ms -> post dispara 4 veces. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 250\n"
+            "NEW_NEURON\n"
+            "PUSH_CONST 0\n"
+            "NEW_NEURON\n"
+            "PUSH_CONST 1000\n"
+            "PUSH_CONST 5\n"
+            "NEW_SYNAPSE_BASIC\n"
+            "PUSH_CONST 1000\n"
+            "TICK\n"
+            "PUSH_CONST 1\n"
+            "SPIKES\n"
+            "HALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 4.0, 1e-12);
+        vm_destroy(vm);
+    }
+
+    /* Snapshot con Izhikevich + MEM_LINK + RUN_SCRIPT en la misma DB. */
+    {
+        char tmpl[] = "/tmp/soma_vm_v2_XXXXXX";
+        int fd = mkstemp(tmpl);
+        CHECK(fd >= 0);
+        if (fd < 0) return;
+        close(fd);
+        unlink(tmpl);
+
+        Vm *vm = vm_create(tmpl);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST -70\nPUSH_CONST 0.02\nPUSH_CONST 0.2\n"
+            "PUSH_CONST -65\nPUSH_CONST 8\nPUSH_CONST 10\n"
+            "NEW_NEURON_IZH\nPOP\n"
+            "PUSH_CONST 2000\nTICK\n"
+            "SNAPSHOT_SAVE \"iz1\"\n"
+            "HALT\n") == 0);
+        CHECK(vm_script_save(vm, "eco",
+            "PUSH_CONST 40\nPUSH_CONST 2\nADD\nPRINT\nHALT\n") == 0);
+        vm_destroy(vm);
+
+        Vm *vm2 = vm_create(tmpl);
+        CHECK(vm2 != NULL);
+        if (vm2 == NULL) {
+            unlink(tmpl);
+            return;
+        }
+        CHECK(run_text(vm2,
+            "SNAPSHOT_LOAD \"iz1\"\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm2, &top) == 0);
+        CHECK_NEAR(top, 5.0, 1e-12);
+        CHECK(run_text(vm2, "POP\nHALT\n") == 0);
+
+        CHECK(run_text(vm2, "PUSH_CONST 0.5\nMEM_STORE \"a\"\nHALT\n") == 0);
+        CHECK(run_text(vm2, "PUSH_CONST 0.6\nMEM_STORE \"b\"\nHALT\n") == 0);
+        CHECK(run_text(vm2, "PUSH_CONST 1\nPUSH_CONST 2\n"
+                            "PUSH_CONST 0.25\nMEM_LINK\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm2, &top) == 0);
+        CHECK_NEAR(top, 1.0, 1e-12);
+        CHECK(run_text(vm2, "POP\nHALT\n") == 0);
+
+        /* RUN_SCRIPT imprime 42 (hijo sandbox) y empuja rc=0. */
+        CHECK(run_text(vm2, "RUN_SCRIPT \"eco\"\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm2, &top) == 0);
+        CHECK_NEAR(top, 0.0, 1e-12);
+        vm_destroy(vm2);
+        unlink(tmpl);
+    }
+}
+
 int main(void)
 {
     test_arithmetic();
@@ -339,6 +467,7 @@ int main(void)
     test_memory_persists();
     test_forget_consolidate_and_scripts();
     test_snapshot_session_tx_list();
+    test_vm_v2_ops();
     test_bad_program();
 
     if (failures != 0) {

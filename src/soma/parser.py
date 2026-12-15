@@ -76,7 +76,7 @@ class Parser:
     BODY_KEYWORDS = {
         "pensar", "excitar", "spikes", "recordar", "recuperar", "olvidar",
         "consolidar", "guardar", "cargar", "abrir_sesion", "cerrar_sesion",
-        "en_transaccion",
+        "en_transaccion", "ejecutar",
     }
 
     # Lista de keywords para neuronas
@@ -394,7 +394,7 @@ class Parser:
             return BodyStatement(kind=kw, value=self._parse_number_value())
         if kw == "consolidar":
             return BodyStatement(kind=kw)
-        if kw in ("guardar", "cargar", "abrir_sesion"):
+        if kw in ("guardar", "cargar", "abrir_sesion", "ejecutar"):
             return BodyStatement(kind=kw, text=self._parse_string_value())
         if kw == "cerrar_sesion":
             return BodyStatement(kind=kw)

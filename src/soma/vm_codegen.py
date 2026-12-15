@@ -1,12 +1,12 @@
-"""Compilador mínimo de Soma (.soma) al bytecode de la VM (ensamblador texto).
+"""Compilador de Soma (.soma) al bytecode de la VM (ensamblador texto).
 
-Soporta, en este corte:
-  * 1 neurona LIF con parámetros por defecto del runtime;
-  * 2 neuronas LIF + 1 sinapsis chemical (taus explícitos);
-  * network de <=64 neuronas LIF totalmente conectadas (chemical o sin
+Soporta:
+  * 1 neurona (LIF con cualquier parámetro, o Izhikevich);
+  * 2 neuronas + 1 sinapsis (basic o chemical con taus explícitos);
+  * network de <=64 neuronas totalmente conectadas (basic/chemical o sin
     sinapsis plantilla), que imprime el conteo de spikes por neurona.
-Todo lo demás (Izhikevich, sinapsis basic, parámetros LIF no por defecto,
-otras formas) levanta ValueError con el motivo: la VM aún no los expresa.
+Con cuerpo de sentencias presente, estas sustituyen al tick implícito.
+Todo lo demás levanta ValueError con el motivo.
 """
 from __future__ import annotations
 
@@ -21,22 +21,33 @@ _DEFAULT_LIF = {
 }
 
 
-def _check_default_lif(neuron, what="neurona"):
-    for key, default in _DEFAULT_LIF.items():
-        if float(neuron.params.get(key, default)) != default:
-            raise ValueError(
-                f"{what}: parametro {key} no por defecto "
-                f"({neuron.params.get(key)}) aun no soportado por la VM"
-            )
-
-
 def _steps(program):
     return round(program.launch.duration_ms / program.launch.dt_ms)
 
 
-def _emit_neuron(lines, params):
-    lines.append(f"PUSH_CONST {float(params.get('i_ext', 0.0))!r}")
-    lines.append("NEW_NEURON")
+def _emit_neuron(lines, neuron):
+    """Emite la creacion de una neurona (LIF por defecto/con parametros o Izh)."""
+    params = neuron.params
+    if neuron.type == NeuronType.IZHIKEVICH:
+        # Orden de pila VM: v0, a, b, c, d, i_ext (el tope se consume primero).
+        lines.append(f"PUSH_CONST {float(params.get('v0', -70.0))!r}")
+        lines.append(f"PUSH_CONST {float(params.get('a', 0.02))!r}")
+        lines.append(f"PUSH_CONST {float(params.get('b', 0.2))!r}")
+        lines.append(f"PUSH_CONST {float(params.get('c', -65.0))!r}")
+        lines.append(f"PUSH_CONST {float(params.get('d', 8.0))!r}")
+        lines.append(f"PUSH_CONST {float(params.get('i_ext', 0.0))!r}")
+        lines.append("NEW_NEURON_IZH")
+        return
+    values = [float(params.get(k, d)) for k, d in _DEFAULT_LIF.items()]
+    i_ext = float(params.get("i_ext", 0.0))
+    if all(float(params.get(k, d)) == d for k, d in _DEFAULT_LIF.items()):
+        lines.append(f"PUSH_CONST {i_ext!r}")
+        lines.append("NEW_NEURON")
+        return
+    tau_m, v_rest, v_thresh, v_reset, r_m = values
+    for v in (i_ext, tau_m, v_rest, v_thresh, v_reset, r_m):
+        lines.append(f"PUSH_CONST {v!r}")
+    lines.append("NEW_NEURON_PARAMS")
 
 
 def _num(value) -> str:
@@ -90,6 +101,10 @@ def _emit_body(lines, statements):
             lines.append(f"SESSION_OPEN {_quoted(stmt.text)}")
         elif kind == "cerrar_sesion":
             lines.append("SESSION_CLOSE")
+        elif kind == "ejecutar":
+            # El opcode imprime la salida capturada del hijo y empuja rc.
+            lines.append(f"RUN_SCRIPT {_quoted(stmt.text)}")
+            lines.append("POP")
         elif kind == "en_transaccion":
             lines.append("TX_BEGIN")
             _emit_body(lines, stmt.block)
@@ -113,15 +128,9 @@ def soma_vm_text(soma_text: str) -> str:
             raise ValueError("network VM: se esperan 1..64 neuronas")
         if len(synapses) > 1:
             raise ValueError("network VM: como maximo 1 sinapsis plantilla")
-        for n in neurons:
-            if n.type != NeuronType.LIF:
-                raise ValueError("network VM: solo neuronas LIF por ahora")
-            _check_default_lif(n)
         syn = synapses[0] if synapses else None
-        if syn is not None and syn.kind != SynapseType.CHEMICAL:
-            raise ValueError("network VM: la sinapsis VM es chemical por ahora")
         for n in neurons:
-            _emit_neuron(lines, n.params)
+            _emit_neuron(lines, n)
             lines.append("POP")
         if syn is not None:
             sp = syn.params
@@ -137,9 +146,12 @@ def soma_vm_text(soma_text: str) -> str:
                     lines.append(f"PUSH_CONST {j}.0")
                     lines.append(f"PUSH_CONST {cond!r}")
                     lines.append(f"PUSH_CONST {delay!r}")
-                    lines.append(f"PUSH_CONST {rise!r}")
-                    lines.append(f"PUSH_CONST {decay!r}")
-                    lines.append("NEW_SYNAPSE_TAUS")
+                    if syn.kind == SynapseType.CHEMICAL:
+                        lines.append(f"PUSH_CONST {rise!r}")
+                        lines.append(f"PUSH_CONST {decay!r}")
+                        lines.append("NEW_SYNAPSE_TAUS")
+                    else:
+                        lines.append("NEW_SYNAPSE_BASIC")
         if not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")
@@ -154,10 +166,7 @@ def soma_vm_text(soma_text: str) -> str:
 
     if len(neurons) == 1 and not synapses:
         neuron = neurons[0]
-        if neuron.type != NeuronType.LIF:
-            raise ValueError("VM: solo neuronas LIF por ahora")
-        _check_default_lif(neuron)
-        _emit_neuron(lines, neuron.params)
+        _emit_neuron(lines, neuron)
         lines.append("POP")
         if not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
@@ -172,22 +181,19 @@ def soma_vm_text(soma_text: str) -> str:
 
     if len(neurons) == 2 and len(synapses) == 1:
         syn = synapses[0]
-        if syn.kind != SynapseType.CHEMICAL:
-            raise ValueError("VM: la sinapsis VM es chemical por ahora")
-        for n in neurons:
-            if n.type != NeuronType.LIF:
-                raise ValueError("VM: solo neuronas LIF por ahora")
-            _check_default_lif(n)
         sp = syn.params
-        _emit_neuron(lines, neurons[0].params)
-        _emit_neuron(lines, neurons[1].params)
-        # Pila: [pre=0, post=1]; NEW_SYNAPSE_TAUS consume post/pre tras
-        # conductancia, retardo, tau_rise y tau_decay.
+        _emit_neuron(lines, neurons[0])
+        _emit_neuron(lines, neurons[1])
+        # Pila: [pre=0, post=1]; la sinapsis consume post/pre tras
+        # conductancia y retardo (y taus si es chemical).
         lines.append(f"PUSH_CONST {float(sp.get('conductance', 50.0))!r}")
         lines.append(f"PUSH_CONST {float(sp.get('delay', 5.0))!r}")
-        lines.append(f"PUSH_CONST {float(sp.get('tau_rise', 0.5))!r}")
-        lines.append(f"PUSH_CONST {float(sp.get('tau_decay', 5.0))!r}")
-        lines.append("NEW_SYNAPSE_TAUS")
+        if syn.kind == SynapseType.CHEMICAL:
+            lines.append(f"PUSH_CONST {float(sp.get('tau_rise', 0.5))!r}")
+            lines.append(f"PUSH_CONST {float(sp.get('tau_decay', 5.0))!r}")
+            lines.append("NEW_SYNAPSE_TAUS")
+        else:
+            lines.append("NEW_SYNAPSE_BASIC")
         if not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")
