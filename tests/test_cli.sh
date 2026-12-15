@@ -85,7 +85,7 @@ chem_sp=$(awk -F, 'NR>1 {pre+=$2; post+=$3} END {print pre","post}' "$OUT_DIR/tw
 
 # Red: eventos time_ms,neuron; conteo de sinapsis determinista por semilla
 net_out=$("$BIN" network --n 100 --duration 100 --dt 0.1 --p 0.1 --seed 1 --out "$OUT_DIR/network.csv")
-echo "$net_out" | grep -q "100 neuronas, 960 sinapsis"
+echo "$net_out" | grep -q "100 neuronas, 1026 sinapsis"
 [ "$(head -1 "$OUT_DIR/network.csv")" = "time_ms,neuron" ]
 awk -F, 'NR>1 { if ($2 < 0 || $2 >= 100) exit 1; if ($1 < prev) exit 1; prev=$1; n++ } END { exit !(n > 0) }' "$OUT_DIR/network.csv"
 # Par inhibidor (reversal -80): el post nunca dispara

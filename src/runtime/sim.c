@@ -998,8 +998,9 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
 
     /* Generacion de aristas segun topologia (RNG de conectividad) y luego
      * creacion de sinapsis en orden de arista (RNG de heterogeneidad).
-     * random/spatial/layered sortean un uniforme por par; smallworld y
-     * scalefree usan sus propios sorteos documentados en sim.h. */
+     * random/spatial/layered saltan geometricamente entre candidatos
+     * (O(E) esperado); smallworld y scalefree usan sus propios sorteos
+     * documentados en sim.h. */
     {
         NetRng rng;
         rng.state = (unsigned long long)cfg->seed | 1ULL;
@@ -1088,25 +1089,79 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
             free(chosen);
             free(deg);
         } else {
+            /* Generacion O(E): salto geometrico entre candidatos por
+             * fila en vez de barrer los N^2 pares sorteando cada uno.
+             * Misma distribucion (Bernoulli(p) por par), distinto
+             * consumo del RNG: las redes con semilla cambian respecto
+             * al barrido O(N^2) historico (el espejo VM replica este
+             * algoritmo). Spatial usa p como envolvente y acepta cada
+             * candidato con prob. exp(-d/sigma) (thinning exacto);
+             * layered solo visita el bloque de la capa siguiente. */
             double sigma = (cfg->topo_param > 0.0) ? cfg->topo_param : 0.1;
             int layers = (cfg->topo_param >= 1.0) ? (int)cfg->topo_param : 4;
+            int is_spatial = cfg->topology == SOMA_TOPOLOGY_SPATIAL;
+            int is_layered = cfg->topology == SOMA_TOPOLOGY_LAYERED;
+            double prob = cfg->connect_prob;
             for (int i = 0; i < n; ++i) {
-                for (int j = 0; j < n; ++j) {
-                    if (i == j) continue;
-                    double u = net_rng_uniform(&rng);
-                    int accept;
-                    if (cfg->topology == SOMA_TOPOLOGY_SPATIAL) {
+                long slot_count;
+                int blo = 0;
+                if (is_layered) {
+                    int li = i * layers / n;
+                    if (li + 1 >= layers) continue;
+                    blo = (int)(((long)(li + 1) * n + layers - 1) / layers);
+                    int bhi = (int)(((long)(li + 2) * n + layers - 1) /
+                                     layers);
+                    if (bhi > n) bhi = n;
+                    slot_count = (long)(bhi - blo);
+                } else {
+                    slot_count = (long)n - 1;
+                }
+                if (slot_count <= 0 || prob <= 0.0) continue;
+                if (prob >= 1.0 && !is_spatial) {
+                    for (long slot = 0; slot < slot_count; ++slot) {
+                        int j = is_layered ? blo + (int)slot
+                                           : (slot < i ? (int)slot
+                                                       : (int)slot + 1);
+                        if (net_push_edge(&syn_pre, &syn_post, &syn_inhib,
+                                          &n_syn, &syn_cap, i, j,
+                                          neuron_is_inhibitory(i, n, n_inhib)) != 0) {
+                            goto fail;
+                        }
+                    }
+                    continue;
+                }
+                if (prob >= 1.0 && is_spatial) {
+                    /* Denso: barrido por fila con aceptacion exp(-d/sigma). */
+                    for (int j = 0; j < n; ++j) {
+                        if (j == i) continue;
                         double d = fabs((double)i - (double)j) / (double)n;
                         if (d > 0.5) d = 1.0 - d;
-                        accept = u < cfg->connect_prob * exp(-d / sigma);
-                    } else if (cfg->topology == SOMA_TOPOLOGY_LAYERED) {
-                        int li = i * layers / n;
-                        int lj = j * layers / n;
-                        accept = (lj == li + 1) && u < cfg->connect_prob;
-                    } else {
-                        accept = u < cfg->connect_prob;
+                        if (net_rng_uniform(&rng) >= exp(-d / sigma)) continue;
+                        if (net_push_edge(&syn_pre, &syn_post, &syn_inhib,
+                                          &n_syn, &syn_cap, i, j,
+                                          neuron_is_inhibitory(i, n, n_inhib)) != 0) {
+                            goto fail;
+                        }
                     }
-                    if (!accept) continue;
+                    continue;
+                }
+                double denom_log = log(1.0 - prob);
+                long slot = -1;
+                for (;;) {
+                    double u = net_rng_uniform(&rng);
+                    long gap = (long)floor(log(1.0 - u) / denom_log);
+                    slot += gap + 1;
+                    if (slot >= slot_count) break;
+                    int j = is_layered ? blo + (int)slot
+                                       : (slot < i ? (int)slot
+                                                   : (int)slot + 1);
+                    if (is_spatial) {
+                        double d = fabs((double)i - (double)j) / (double)n;
+                        if (d > 0.5) d = 1.0 - d;
+                        if (net_rng_uniform(&rng) >= exp(-d / sigma)) {
+                            continue;
+                        }
+                    }
                     if (net_push_edge(&syn_pre, &syn_post, &syn_inhib,
                                       &n_syn, &syn_cap, i, j,
                                       neuron_is_inhibitory(i, n, n_inhib)) != 0) {

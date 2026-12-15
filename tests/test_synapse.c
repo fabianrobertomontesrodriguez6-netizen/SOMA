@@ -766,7 +766,7 @@ static void test_network_balanced_preset(void)
     CHECK(sim_run_network(fe, &only_exc, &exc) == 0);
     CHECK(sim_run_network(fb, &cfg, &bal) == 0);
     CHECK(bal.n_synapses == exc.n_synapses);
-    CHECK(bal.n_synapses == 10185);
+    CHECK(bal.n_synapses == 10056);
     CHECK(bal.total_spikes > 5000);
     CHECK(bal.total_spikes < exc.total_spikes);
     fclose(fb);

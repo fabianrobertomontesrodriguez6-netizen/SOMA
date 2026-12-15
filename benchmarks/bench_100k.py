@@ -3,10 +3,11 @@
 
 Configuración de bench_network.py (conductance=2, driven-frac=0.05,
 inhibitory-frac=0.2) con N=100000 y p=0.0001 (~10^6 sinapsis dirigidas).
-La generación de conectividad es O(N^2) (~49 s de CPU, domina el
-proceso), así que el coste marginal por paso se estima por diferencia
-entre dos duraciones (100 y 200 ms biológicos): la generación, igual
-en ambas, se cancela.
+La generación de conectividad es O(E) por salto geométrico (sin el
+barrido histórico O(N^2), que costaba ~49 s de CPU a esta escala):
+aun así se estima el coste marginal por paso por diferencia entre
+dos duraciones (100 y 200 ms biológicos), que cancela cualquier
+coste fijo de arranque/generación.
 
 Uso:  make && python3 benchmarks/bench_100k.py
 """
@@ -72,8 +73,8 @@ def main():
           f"(N={N} neuronas, E={syn} sinapsis)")
     print(f"  neuronas-paso/s (marginal): {N * dsteps / dcpu / 1e6:.1f}M")
     print(f"  sinapsis-paso/s (marginal): {syn * dsteps / dcpu / 1e6:.1f}M")
-    print("nota: cada corrida incluye la generacion O(N^2) "
-          "(~49 s de CPU a N=100000), cancelada en el marginal.")
+    print("nota: cada corrida incluye la generacion O(E) "
+          "(decimas de segundo a esta escala tras el salto geometrico).")
     return 0
 
 

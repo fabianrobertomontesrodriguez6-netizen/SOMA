@@ -122,25 +122,59 @@ def _generate_edges(n, prob, topology, topo_param):
                 deg[v] += 1
                 deg[t] += 1
     else:
+        # Espejo del generador O(E) de sim.c: salto geometrico por fila
+        # (spatial: envolvente p + thinning exp(-d/sigma); layered:
+        # solo el bloque de la capa siguiente). Misma distribucion y
+        # mismo consumo de RNG que la via C.
         sigma = topo_param if topo_param > 0.0 else 0.1
         layers = int(topo_param) if topo_param >= 1.0 else 4
+        is_spatial = topology == "spatial"
+        is_layered = topology == "layered"
         for i in range(n):
-            for j in range(n):
-                if i == j:
+            if is_layered:
+                li = i * layers // n if n else 0
+                if li + 1 >= layers:
                     continue
-                u = rng.uniform()
-                if topology == "spatial":
+                blo = ((li + 1) * n + layers - 1) // layers
+                bhi = min(n, ((li + 2) * n + layers - 1) // layers)
+                slot_count = bhi - blo
+            else:
+                blo = 0
+                slot_count = n - 1
+            if slot_count <= 0 or prob <= 0.0:
+                continue
+            if prob >= 1.0 and not is_spatial:
+                for slot in range(slot_count):
+                    j = blo + slot if is_layered else (
+                        slot if slot < i else slot + 1)
+                    edges.append((i, j))
+                continue
+            if prob >= 1.0 and is_spatial:
+                for j in range(n):
+                    if j == i:
+                        continue
                     d = abs(i - j) / n if n else 0.0
                     if d > 0.5:
                         d = 1.0 - d
-                    accept = u < prob * math.exp(-d / sigma)
-                elif topology == "layered":
-                    accept = (j * layers // n == i * layers // n + 1
-                              and u < prob)
-                else:
-                    accept = u < prob
-                if accept:
-                    edges.append((i, j))
+                    if rng.uniform() < math.exp(-d / sigma):
+                        edges.append((i, j))
+                continue
+            denom_log = math.log(1.0 - prob)
+            slot = -1
+            while True:
+                gap = math.floor(math.log(1.0 - rng.uniform()) / denom_log)
+                slot += gap + 1
+                if slot >= slot_count:
+                    break
+                j = blo + slot if is_layered else (
+                    slot if slot < i else slot + 1)
+                if is_spatial:
+                    d = abs(i - j) / n if n else 0.0
+                    if d > 0.5:
+                        d = 1.0 - d
+                    if rng.uniform() >= math.exp(-d / sigma):
+                        continue
+                edges.append((i, j))
     return edges
 
 
