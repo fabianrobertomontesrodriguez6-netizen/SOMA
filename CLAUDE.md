@@ -92,9 +92,14 @@ diff antes de commitearlo; `make test` no lo necesita.
 
 ## Pendientes declarados (no empezados)
 
-- **Event-driven (§5.4)** para cerrar H3 con ~10⁵ sinapsis (hoy tick:
-  0.16 ms sin sinapsis ✅, 1.5 ms con 10⁵ ❌, 17.5 ms/paso a 10⁶).
-  Es una reescritura del kernel de red, no un parche.
+- **Event-driven (§5.4)**: kernel de eventos ya existe para química
+  LIF pairwise (`--event`, `event_driven: 1` en `.soma`): evaluación
+  perezosa + predicción analítica iterada con decaimiento, ISI mínimo
+  dt y recálculo acotado. En esparso calza conteos con tick
+  (4783 vs 4792 a 10k/10⁵ sinapsis) y va ×2.16 más rápido en CPU;
+  en tormenta densa pierde contra tick (declarado). Cerrar H3
+  completa (1 ms/paso con 10⁵ sinapsis en todos los regímenes)
+  sigue pendiente.
 - Desviaciones menores del Apéndice B: `engram_vectors` sigue siendo
   BLOB (+ `engram_vec` vec0 en paralelo);
   `bytecode`/`aprobado`/`recalls.session_id` según arriba.

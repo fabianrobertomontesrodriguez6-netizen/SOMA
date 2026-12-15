@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tick vs kernel de eventos en regimen esparso (presupuesto H3).
 
-Misma red (N=10000, p=0.01 ~10^5 sinapsis, duracion 200 ms biologicos,
+Misma red (N=10000, p=0.001 ~10^5 sinapsis, duracion 200 ms biologicos,
+regimen esparso; con p=0.01 la red entra en tormenta sincrona y el
+modo tick gana por goleada: el de eventos paga O(grado) por entrega),
 configuracion esparsa de bench_network.py) en modo tick y en modo
 --event. Mide CPU de proceso (getrusage de hijos) y spikes de salida.
 La generacion O(N^2) es igual en ambas y domina en pequeno cuando la
@@ -31,7 +33,7 @@ def run(extra):
     with tempfile.TemporaryDirectory(prefix="soma_ev_") as tmp:
         out = os.path.join(tmp, "spikes.csv")
         args = [
-            str(BIN), "network", "--n", "10000", "--p", "0.01",
+            str(BIN), "network", "--n", "10000", "--p", "0.001",
             "--duration", "200", "--dt", "0.1",
             "--conductance", "2", "--driven-frac", "0.05",
             "--inhibitory-frac", "0.2", "--inhibitory-conductance", "2",

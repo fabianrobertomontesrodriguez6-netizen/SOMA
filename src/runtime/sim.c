@@ -839,10 +839,16 @@ static void net_ev_recompute(NetEvCtx *ctx, int i, double t)
             if (!(ts2 > ts)) break;
             ts = ts2;
         }
-        /* ISI minimo = dt (como el chequeo por paso del tick). */
+        /* ISI minimo = dt (como el chequeo por paso del tick) y
+         * horizonte minimo de prediccion dt: sin el, en regimenes
+         * rigidos tau_eff->0 y la cascada de eventos no avanza en
+         * tiempo (Zeno) aunque cada ISI individual respete dt. */
         if (isfinite(ts) && n->t_last_spike >= 0.0 &&
             ts < n->t_last_spike + cfg->dt_ms) {
             ts = n->t_last_spike + cfg->dt_ms;
+        }
+        if (isfinite(ts) && ts < t + cfg->dt_ms) {
+            ts = t + cfg->dt_ms;
         }
         if (ts > t && isfinite(ts)) {
             ctx->next_spike[i] = ts;
