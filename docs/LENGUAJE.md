@@ -1,0 +1,552 @@
+# Lenguaje Soma — guía de uso
+
+**Estado:** diciembre 2026 · refleja el repo en la ola de esquema literal (HEAD `7890c11` + docs).
+Este documento es **vivo**: se actualiza con cada ola que toque el lenguaje, la VM o el CLI.
+La referencia de diseño completa está en la tesis (`Documentos/TESIS.md`) y el plan en
+[`NOTAS_COMPLETAS.md`](../NOTAS_COMPLETAS.md).
+
+Soma es un lenguaje para construir **cuerpos neuronales**: programas que declaran neuronas,
+sinapsis y redes, las simulan y guardan memoria y estado en una base de datos SQLite que
+persiste entre sesiones. Hay dos vías de ejecución del mismo programa:
+
+- **vía C** (`soma run`): el frontend Python traduce `.soma` a C y lo compila con gcc.
+  Es la vía rápida y la que soporta todas las variantes del runtime.
+- **vía VM** (`soma vmrun`): el frontend traduce `.soma` a bytecode de pila y lo ejecuta la
+  VM escrita en C (`soma_sim vm`). Es la arquitectura de la tesis (§4.7) y la que da
+  acceso a las primitivas del cuerpo (memoria, sesiones, transacciones, scripts).
+
+---
+
+## Índice
+
+1. [Instalación y primeros pasos](#1-instalación-y-primeros-pasos)
+2. [Estructura de un programa](#2-estructura-de-un-programa)
+3. [Léxico y sintaxis](#3-léxico-y-sintaxis)
+4. [Unidades y análisis dimensional](#4-unidades-y-análisis-dimensional)
+5. [Neuronas](#5-neuronas)
+6. [Sinapsis](#6-sinapsis)
+7. [Redes](#7-redes)
+8. [Bloque launch](#8-bloque-launch)
+9. [Sentencias del cuerpo](#9-sentencias-del-cuerpo)
+10. [Las dos vías: C y VM](#10-las-dos-vías-c-y-vm)
+11. [CLI de referencia](#11-cli-de-referencia)
+12. [Ensamblador de la VM](#12-ensamblador-de-la-vm)
+13. [Ejemplos completos](#13-ejemplos-completos)
+14. [Errores comunes](#14-errores-comunes)
+15. [Limitaciones actuales](#15-limitaciones-actuales)
+16. [Cómo mantener esta guía](#16-cómo-mantener-esta-guía)
+
+---
+
+## 1. Instalación y primeros pasos
+
+Requisitos: `gcc` (o `clang`), `make`, `bash`/`awk` para los tests y `python3`.
+
+```sh
+make                        # compila build/soma_sim (runtime C + VM)
+make test                   # tests C + CLI + frontend (necesita verde antes de publicar)
+./build/soma_sim alive      # -> Soma alive
+
+# El frontend se usa como módulo (no hay instalación del paquete):
+PYTHONPATH=src python3 -m soma check examples/example1_neuron.soma
+PYTHONPATH=src python3 -m soma run   examples/example1_neuron.soma   # vía C
+PYTHONPATH=src python3 -m soma vmrun examples/example1_neuron.soma   # vía VM
+```
+
+`soma run` escribe su CSV (`run.csv` por defecto) en el directorio actual. `soma vmrun`
+acepta una base de datos opcional: `soma vmrun programa.soma cuerpo.db`.
+
+---
+
+## 2. Estructura de un programa
+
+Un programa `.soma` es una secuencia libre (el orden no importa, salvo que el último
+`launch` gana) de:
+
+```soma
+# declaraciones
+neuron LIF { ... }
+synapse chemical { ... }
+network default { ... }
+
+# motor de simulación (opcional; por defecto duration 100 ms, dt 0.1 ms)
+launch {
+    duration 100
+    dt 0.1
+}
+
+# cuerpo del programa (opcional; solo vía VM)
+pensar 1000
+spikes 0
+recordar "gato negro" saliencia = 0.9
+recuperar "gato"
+guardar "demo"
+```
+
+Si hay sentencias de cuerpo, **sustituyen al tick implícito** en la vía VM: el programa
+hace exactamente lo que pide el cuerpo. La vía C rechaza programas con cuerpo con un
+mensaje que remite a `soma vmrun`.
+
+La forma del programa decide qué se ejecuta:
+
+| Forma | Vía C | Vía VM |
+|---|---|---|
+| 1 neurona, sin sinapsis | neurona única | neurona única |
+| 2 neuronas + 1 sinapsis | par pre→post | par pre→post |
+| bloque `network` | red completa | red completa (≤64 neuronas) |
+
+---
+
+## 3. Léxico y sintaxis
+
+- **Identificadores**: `[A-Za-z_][A-Za-z0-9_]*`.
+- **Números**: enteros o decimales, con signo opcional (`-70`, `0.02`).
+- **Unidades**: se pegan al número (`20ms`, `-70mV`, `250pA`, `1.5nS`, `10Hz`, `100MOhm`).
+  Unidades reconocidas: `ms`, `mV`, `pA`, `nS`, `Hz`, `s`, `mM`, `MOhm`.
+- **Cadenas**: comillas dobles, sin escapes (`"gato negro"`).
+- **Llaves y separadores**: `{ } : , = ->`.
+- **Mayúsculas y minúsculas importan**: `LIF` es tipo de neurona; `lif` no.
+- Los parámetros de un bloque se separan por comas o saltos de línea indistintamente.
+- Los errores de sintaxis llevan **línea:columna**: p. ej.
+  `Sintaxis error l3:c19: tipo de engrama no valido: inventada`.
+
+> ⚠️ **Comentarios**: el lenguaje `.soma` **no soporta comentarios todavía**. El lexer
+> descarta el carácter `#` pero sigue tokenizando el resto de la línea, así que un
+> comentario puede introducir tokens con efecto (`# launch { duration 5 }`). Hasta que el
+> lexer los soporte, no pongas comentarios en `.soma`. El ensamblador de la VM sí los
+> soporta (`# ...`), como se ve en los ejemplos `vm_*.txt`.
+
+---
+
+## 4. Unidades y análisis dimensional
+
+Las unidades son opcionales, pero si están presentes deben ser las correctas para el
+parámetro: el parser las valida y reporta el error con línea:columna.
+
+| Parámetro | Unidad esperada |
+|---|---|
+| `tau_m`, `delay`, `tau_rise`, `tau_decay`, `delta_t`, `tau_w`, `tau_d`, `duration`, `dt` | `ms` |
+| `v_rest`, `v_thresh`, `v_reset`, `reversal`, `inhibitory_reversal` | `mV` |
+| `r_m`, `r_d` | `MOhm` |
+| `i_ext`, `b`, `i_dend`, `inject` | `pA` |
+| `conductance`, `a`, `g_c`, `inhibitory_conductance` | `nS` |
+
+Ejemplo de error:
+
+```soma
+neuron LIF { tau_m: 20mV }   # ERROR: unidad invalida para tau_m: se esperaba ms, recibido mV
+```
+
+Convención del runtime: tiempo en ms, voltaje en mV, corriente en pA, resistencia en MOhm
+(`1 MOhm * 1 pA = 1 µV = 1e-3 mV`).
+
+---
+
+## 5. Neuronas
+
+Sintaxis: `neuron <Tipo> { parámetro: valor unidad, ... }`. Usa siempre la palabra
+`neuron`: sin ella el parser adivina el tipo por los parámetros y solo acierta con LIF e
+Izhikevich (`AdEx { tau_m: ... }` se interpretaría como LIF).
+
+```soma
+neuron LIF {
+    tau_m: 20ms
+    v_rest: -70mV
+    v_thresh: -55mV
+    v_reset: -75mV
+    r_m: 100MOhm
+    i_ext: 250pA
+}
+```
+
+### Tipos y parámetros
+
+| Tipo | Parámetros (defecto en `.soma`) |
+|---|---|
+| `LIF` | `tau_m` 20 ms · `v_rest` -70 mV · `v_thresh` -55 mV · `v_reset` -75 mV · `r_m` 100 MOhm · `i_ext` 0 pA |
+| `Izhikevich` | `a` 0.02 · `b` 0.2 · `c` -65 mV · `d` 8 · `v0` -70 mV · `i_ext` 0 |
+| `AdEx` | `tau_m` 20 ms · `v_rest` -70 mV · `v_thresh` -50 mV · `v_reset` -60 mV · `r_m` 100 MOhm · `delta_t` 2 ms · `tau_w` 30 ms · `a` 2 nS · `b` 60 pA · `i_ext` 0 pA |
+| `HH` | `i_ext` 0 (en **µA/cm²**, no pA: no le pongas unidad) |
+| `Multi` | `tau_m` 20 ms · `v_rest` -70 mV · `v_thresh` -55 mV · `v_reset` -75 mV · `r_m` 100 MOhm · `tau_d` 20 ms · `v_rest_d` = `v_rest` · `r_d` 100 MOhm · `g_c` 10 nS · `i_ext` 0 pA · `i_dend` 0 pA |
+
+Notas de modelo:
+
+- **LIF**: `v[t+1] = v[t] + (dt/tau_m)·(R_m·I − (v[t] − v_rest))`; al cruzar el umbral, reset.
+- **Izhikevich**: `dv = 0.04v² + 5v + 140 − u + I`, `du = a(bv − u)`; al cruzar `v ≥ 30`:
+  `v = c`, `u += d`.
+- **AdEx**: adaptación exponencial; `b` es el salto de adaptación por spike (con `b=0` no hay
+  adaptación, con `b` alto la tasa cae).
+- **HH**: Hodgkin-Huxley clásico (canales `m`, `h`, `n`); `i_ext` en µA/cm².
+- **Multi**: bicompartimental soma–dendrita; la corriente sináptica entra por la dendrita y
+  `EXCITE` suma al soma.
+
+Los cinco modelos corren en ambas vías (C y VM).
+
+---
+
+## 6. Sinapsis
+
+Sintaxis: `synapse <tipo> { ... }`. Tipos:
+
+| Tipo | Qué es | Parámetros propios |
+|---|---|---|
+| `basic` | pulso de conductancia al vencer el retardo | `delay`, `conductance`, `reversal` |
+| `chemical` | AMPA con doble exponencial | + `tau_rise`, `tau_decay` |
+| `nmda` | química con bloqueo Mg²⁺ dependiente de voltaje | + taus lentos |
+| `gabaa` | inhibidora rápida (preset reversal -80 mV) | — |
+| `gabab` | inhibidora lenta (preset reversal -90, taus 50/100) | — |
+| `electrical` | unión de hendidura (gap junction), bidireccional, sin STDP | `conductance` |
+
+```soma
+synapse chemical {
+    delay: 5ms
+    conductance: 50nS
+    reversal: 0mV
+    tau_rise: 0.5ms
+    tau_decay: 10ms
+}
+```
+
+En una red, la sinapsis declarada es la **plantilla**: sus parámetros se aplican a las
+conexiones generadas. Admite además los parámetros de red de la sección 7.
+
+---
+
+## 7. Redes
+
+```soma
+network default {
+    neurons [neuron1, neuron2, neuron3]
+    synapses [synapse1]
+}
+```
+
+Hoy el codegen usa **las neuronas declaradas en orden** y **como máximo una sinapsis
+plantilla**; las listas del bloque `network` son declarativas. Los parámetros de la red se
+escriben en el bloque de la sinapsis plantilla:
+
+```soma
+neuron LIF { i_ext: 115pA }
+neuron LIF { i_ext: 115pA }
+neuron LIF { i_ext: 115pA }
+synapse chemical {
+    conductance: 1.5nS
+    inhibitory_fraction: 0.2
+    inhibitory_conductance: 4.5nS
+    connect_prob: 0.5
+    plasticity: triplet
+}
+network default { neurons [neuron1, neuron2, neuron3] synapses [synapse1] }
+launch { duration 100 dt 0.1 }
+```
+
+Con esto, `soma run` resume `network: 3 neuronas, 3 sinapsis, 5 spikes` y `soma vmrun`
+imprime el conteo por neurona (0 / 2 / 3), que suma lo mismo.
+
+> `noise_sigma`, `corr_noise_frac` y `adapt_*` solo existen en la vía C: la VM no tiene
+> ruido gaussiano y los rechaza con un error explícito (no los ignora).
+
+### Parámetros de red
+
+| Parámetro | Defecto | Significado |
+|---|---|---|
+| `connect_prob` | 1.0 si ≤10 neuronas, 0.01 si no | probabilidad de conexión |
+| `inhibitory_fraction` | 0.2 | fracción de neuronas inhibidoras |
+| `inhibitory_reversal` | -80 mV | reversal de la inhibición |
+| `inhibitory_conductance` | 50 nS | conductancia inhibidora |
+| `inhibitory_delay` | 2 ms | retardo inhibidor |
+| `inhibitory_tau_rise` / `inhibitory_tau_decay` | 0.3 / 3.0 ms | cinética inhibidora |
+| `topology` | `random` | `random` · `spatial` · `smallworld` · `scalefree` · `layered` |
+| `topo_param` | 0 | σ (spatial) · β (smallworld) · m (scalefree) · capas (layered) |
+| `plasticity` | `pairwise` | `pairwise` · `triplet` · `bcm` |
+| `dopamine` | 1.0 | factor modulador del STDP |
+| `homeo_target_hz` | 0 (off) | tasa objetivo de la homeostasis de umbral |
+| `homeo_eta` / `homeo_tau` | 0.1 / 1000 ms | ganancia y constante del estimador |
+| `prune_period` | 0 (off) | poda estructural cada N pasos |
+| `prune_w_threshold` | 0.05 | poda sinapsis con peso menor |
+| `noise_sigma` | 0 pA | σ del ruido gaussiano por paso |
+| `corr_noise_frac` | 0 | fracción [0,1] de la varianza del ruido compartida por paso |
+| `adapt_step` / `adapt_tau` | 0 pA / 100 ms | adaptación por spike |
+| `delay`, `conductance`, `reversal`, `tau_rise`, `tau_decay` | según tipo | parámetros de la sinapsis plantilla |
+
+Salida de red: CSV de eventos `time_ms,neuron` (o `time_ms,v_mv` con monitor `record`).
+
+---
+
+## 8. Bloque launch
+
+```soma
+launch {
+    duration 100      # ms
+    dt 0.1            # ms
+    solver euler      # euler | midpoint (vía C; la VM usa su propio tick)
+    mode spikes       # full | spikes
+    inject 120pA      # sobrescribe i_ext
+    record 0          # monitoriza la neurona 0 (traza de voltaje)
+}
+```
+
+| Campo | Defecto | Comportamiento |
+|---|---|---|
+| `duration` | 100 ms | duración de la simulación |
+| `dt` | 0.1 ms | paso de integración (la VM lo honra con `SET_DT`) |
+| `solver` | `euler` | `euler` o `midpoint` en la vía C; la VM no lo usa |
+| `mode` | `full` | `spikes` escribe solo filas de spike |
+| `inject` | — | fija `i_ext` (pA) de la neurona/par |
+| `record` | — | `record k`: traza de voltaje de la neurona k |
+
+`record` manda sobre `mode spikes`. En la vía C: en neurona única escribe la traza
+completa `time_ms,v_mv,spike`; en red, `time_ms,v_mv` de la neurona indicada. El par
+siempre escribe su propia traza completa (`time_ms,v_pre_mv,v_post_mv,g_syn_ns,pre_spike,post_spike`),
+con o sin `record`. En la VM imprime `time_ms,v_mv` una fila por paso (sin la fila inicial
+`t=0` en neurona única, diferencia declarada) y no se permite con cuerpo de sentencias.
+`record` fuera de rango se rechaza.
+
+---
+
+## 9. Sentencias del cuerpo
+
+Las sentencias van después de las declaraciones (o en cualquier punto de nivel superior) y
+solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
+
+| Sentencia | Efecto | Opcode VM |
+|---|---|---|
+| `pensar N` | avanza N pasos (dt de la VM) | `TICK` |
+| `excitar idx pA` | suma corriente a la neurona idx | `EXCITE` |
+| `spikes idx` | imprime el conteo de spikes de idx | `SPIKES`, `PRINT` |
+| `recordar "txt" [como TIPO] [saliencia = S]` | guarda un engrama (TIPO por defecto `episodica`, S por defecto 0.5) | `MEM_STORE` |
+| `recuperar "txt" [limite = K]` | imprime el score (o K scores) que contienen txt | `MEM_RECALL` / `MEM_LIST`, `PRINT` |
+| `recuperar_hibrido "txt" [limite = K]` | imprime los K mejores por score híbrido (0.7·((cos+1)/2) + 0.3·hit textual) | `MEM_RECALL_HYBRID`, `PRINT` |
+| `replay [limite = K]` | refuerza una muestra de engramas recuperados (+0.05 por recuperación, tope 1.0) | `MEM_REPLAY`, `POP` |
+| `olvidar ID` | borra el engrama ID | `MEM_FORGET_ID`, `POP` |
+| `consolidar` | fusiona duplicados exactos (conserva el más reciente) | `MEM_CONSOLIDATE`, `POP` |
+| `guardar "cuerpo"` | guarda snapshot de red + memoria | `SNAPSHOT_SAVE` |
+| `cargar "cuerpo"` | carga el snapshot | `SNAPSHOT_LOAD` |
+| `abrir_sesion "cuerpo"` | abre sesión (versión+1; conflicto si ya hay una abierta) | `SESSION_OPEN` |
+| `cerrar_sesion` | cierra (rollback si hay transacción abierta) | `SESSION_CLOSE` |
+| `ejecutar "script"` | ejecuta un script guardado en sandbox (BD readonly) e imprime su salida | `RUN_SCRIPT`, `POP` |
+| `en_transaccion { ... }` | transacción SQLite con commit al final | `TX_BEGIN` … `TX_COMMIT` |
+
+Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asociativa` (3),
+`identidad` (4), `emocional` (5).
+
+Ejemplo completo:
+
+```soma
+neuron LIF { i_ext: 250pA }
+launch { duration 100 dt 0.1 }
+pensar 1000
+spikes 0
+recordar "gato negro" como semantica saliencia = 0.9
+recuperar "gato"
+abrir_sesion "demo"
+en_transaccion {
+    recordar "temporal" saliencia = 0.5
+}
+cerrar_sesion
+guardar "demo"
+```
+
+---
+
+## 10. Las dos vías: C y VM
+
+| Capacidad | `soma run` (C) | `soma vmrun` (VM) |
+|---|---|---|
+| Modelos `LIF`/`Izhikevich`/`AdEx`/`HH`/`Multi` | ✅ | ✅ |
+| Tipos de sinapsis (basic/chemical/nmda/gabaa/gabab/electrical) | ✅ | ✅ |
+| Redes con topologías y plasticidad | ✅ | ✅ (≤64 neuronas) |
+| `launch record` | ✅ | ✅ (sin cuerpo) |
+| Sentencias del cuerpo (memoria, sesiones, scripts) | ❌ (error explícito) | ✅ |
+| Colecciones, control de flujo, INPUT/TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
+| Persistencia SQLite | ❌ | ✅ |
+
+La vía C es la más rápida para simular; la VM es la que implementa el *cuerpo* persistente
+de la tesis. Un programa con cuerpo debe ir por `soma vmrun`.
+
+---
+
+## 11. CLI de referencia
+
+### Frontend `soma`
+
+```sh
+PYTHONPATH=src python3 -m soma run   archivo.soma   # compila a C, ejecuta, escribe CSV
+PYTHONPATH=src python3 -m soma check archivo.soma   # solo parsea y resume
+PYTHONPATH=src python3 -m soma vmrun archivo.soma [db]  # compila a bytecode y ejecuta
+PYTHONPATH=src python3 -m soma repl                 # reservado (aún no implementado)
+```
+
+### Runtime `soma_sim`
+
+```sh
+./build/soma_sim alive
+./build/soma_sim lif   [opciones]     # LIF sola
+./build/soma_sim izh   [opciones]     # Izhikevich sola
+./build/soma_sim adex  [opciones]     # AdEx sola
+./build/soma_sim hh    [opciones]     # Hodgkin-Huxley (i-ext en uA/cm2)
+./build/soma_sim multi [opciones]     # bicompartimental
+./build/soma_sim two   [opciones]     # par pre->post (basic/chemical/nmda/gabaa/gabab/electrical)
+./build/soma_sim network [opciones]   # red recurrente LIF
+./build/soma_sim vm PROGRAMA.txt [DB] # VM de pila + memoria SQLite
+./build/soma_sim script-save DB NOMBRE PROGRAMA.txt [AUTOR]
+./build/soma_sim script-info DB NOMBRE
+./build/soma_sim script-run  DB NOMBRE [TIMEOUT_S]
+```
+
+`--out -` escribe el CSV a stdout (el resumen va a stderr). `soma_sim --help` lista todas
+las opciones; los subcomandos nuevos se documentan en la tabla de la sección 7.
+
+Los scripts guardados se ejecutan en un proceso hijo sandboxeado: límites de CPU y
+memoria, timeout con SIGKILL y la BD abierta en **solo lectura** (`db:read`). Un script no
+puede escribir memoria ni tocar el entorno del operador.
+
+---
+
+## 12. Ensamblador de la VM
+
+La VM ejecuta texto, una instrucción por línea: `OP`, `OP numero` u `OP "texto"`;
+`#` inicia comentario. Es la superficie de bajo nivel del lenguaje (y donde viven las
+colecciones, el control de flujo, la E/S y la depuración). Referencia completa de la pila
+en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
+
+| Grupo | Opcodes |
+|---|---|
+| Pila y aritmética | `PUSH_CONST`, `POP`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`, `POW`, `DUP`, `SWAP` |
+| Comparación y lógica | `EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `AND`, `OR`, `NOT` |
+| Control | `JUMP`, `JUMP_IF_FALSE`, `CALL`, `RETURN`, `LOOP`, `BREAK`, `HALT` |
+| Neuronas y red | `NEW_NEURON`, `NEW_NEURON_PARAMS`, `NEW_NEURON_IZH`, `NEW_NEURON_ADEX`, `NEW_NEURON_HH`, `NEW_NEURON_MULTI2`, `EXCITE`, `ACT`, `TICK`, `SPIKES`, `VOLTAGE`, `RECORD_TICK`, `SET_DT`, `READ_LAYER`, `SET_PARAM` |
+| Sinapsis y plasticidad | `NEW_SYNAPSE`, `NEW_SYNAPSE_TAUS`, `NEW_SYNAPSE_BASIC`, `NEW_SYNAPSE_BASIC_REV`, `NEW_SYNAPSE_TAUS_REV`, `NEW_SYNAPSE_GAP`, `NEW_SYNAPSE_NMDA_REV`, `SET_DOPAMINE`, `SET_PLASTICITY`, `SET_HOMEOSTASIS`, `SET_PRUNING` |
+| Memoria | `MEM_STORE`, `MEM_RECALL`, `MEM_LIST`, `MEM_RECALL_HYBRID`, `MEM_FORGET`, `MEM_FORGET_ID`, `MEM_CONSOLIDATE`, `MEM_REPLAY`, `MEM_LINK` |
+| Persistencia y sesiones | `SNAPSHOT_SAVE`, `SNAPSHOT_LOAD`, `SESSION_OPEN`, `SESSION_CLOSE`, `TX_BEGIN`, `TX_COMMIT`, `TX_ROLLBACK`, `RUN_SCRIPT` |
+| Colecciones | `BUILD_VECTOR`, `BUILD_DICT`, `INDEX`, `SET_INDEX`, `COLLECTION_LEN`, `STORE_GLOBAL`, `LOAD_GLOBAL` |
+| Locales y nativos | `LOAD`, `STORE`, `NATIVE_CALL` |
+| E/S y depuración | `INPUT`, `PRINT`, `TRACE` |
+
+Ejemplo mínimo:
+
+```txt
+# hola.somavm: una neurona LIF, 1000 pasos, imprime spikes
+PUSH_CONST 250
+NEW_NEURON
+POP
+PUSH_CONST 1000
+TICK
+PUSH_CONST 0
+SPIKES
+PRINT
+HALT
+```
+
+```sh
+./build/soma_sim vm hola.somavm
+# -> 4
+```
+
+Los ejemplos de la VM están en `examples/vm_*.txt` (`vm_demo`, `vm_synapse_demo`,
+`vm_control_demo`, y `vm_collections_demo.txt`).
+
+Ver el bytecode que genera el frontend:
+
+```sh
+PYTHONPATH=src python3 -c "from src.soma.vm_codegen import soma_vm_text; from pathlib import Path; print(soma_vm_text(Path('examples/example1_neuron.soma').read_text()))"
+```
+
+---
+
+## 13. Ejemplos completos
+
+### Neurona LIF (ejemplo 1)
+
+```soma
+neuron LIF {
+    tau_m: 20ms
+    v_rest: -70mV
+    v_thresh: -55mV
+    v_reset: -75mV
+    r_m: 100MOhm
+    i_ext: 250pA
+}
+launch { duration 100 dt 0.1 }
+```
+
+- `soma run` → `LIF: 4 spikes` (CSV en `run.csv`)
+- `soma vmrun` → `4`
+
+### Par químico (ejemplo 4)
+
+```soma
+neuron LIF { tau_m: 20ms, v_rest: -70mV, v_thresh: -55mV, v_reset: -75mV, r_m: 100MOhm, i_ext: 250pA }
+neuron LIF { tau_m: 20ms, v_rest: -70mV, v_thresh: -55mV, v_reset: -75mV, r_m: 100MOhm, i_ext: 0pA }
+synapse chemical {
+    delay: 5ms
+    conductance: 50nS
+    reversal: 0mV
+    tau_rise: 0.5ms
+    tau_decay: 10ms
+}
+launch { duration 100 dt 0.1 }
+```
+
+- `soma run` → `two: pre 4 spikes, post 38 spikes (...)`.
+- `soma vmrun` → imprime primero el post (38) y luego el pre (4).
+
+### Red (ejemplo 5)
+
+Tres neuronas LIF excitadas y una sinapsis plantilla. `soma run` resume
+`network: 3 neuronas, 6 sinapsis, 36 spikes`; `soma vmrun` imprime el conteo por
+neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
+
+### Cuerpo persistente
+
+`examples/vm_body_demo.soma` (sección 9) imprime `4` (spikes) y `0.9` (score recuperado).
+
+---
+
+## 14. Errores comunes
+
+| Mensaje | Causa y solución |
+|---|---|
+| `unidad invalida para tau_m: se esperaba ms, recibido mV` | unidad incorrecta; usa la de la tabla de la sección 4 |
+| `las sentencias del cuerpo ... aun no estan en la via C` | el programa tiene cuerpo; ejecútalo con `soma vmrun` |
+| `launch record aun no soportado en la VM` (con cuerpo) | quita el cuerpo o el `record` |
+| `tipo de engrama no valido: ...` | usa uno de los seis tipos de la sección 9 |
+| `network VM: como maximo 1 sinapsis plantilla` | declara una sola sinapsis para la red |
+| `Error: no existe .../build/soma_sim; ejecuta 'make' primero` | compila antes de `vmrun` |
+| `conflicto de version optimista` | dos sesiones escribieron sobre el mismo cuerpo; reabre y reintenta |
+
+---
+
+## 15. Limitaciones actuales
+
+Declaradas y verificadas en el repo:
+
+- **Sin comentarios en `.soma`** (el `#` solo está soportado en el ensamblador de la VM).
+- El **REPL** no está implementado (`soma repl` lo dice).
+- El frontend `.soma` no emite aún todos los opcodes de la VM (colecciones, control de
+  flujo, `INPUT`, `TRACE`...): esos se usan por el ensamblador de la VM.
+- `solver` solo distingue `euler`/`midpoint` en la vía C; RK4 no está soportado.
+- Memoria: los embeddings semánticos reales y la búsqueda vectorial indexada están
+  pendientes; el vectorizador por defecto es determinista por hashing (o el comando
+  externo configurado con `SOMA_EMBED_CMD`, del operador). La consolidación por replay de
+  episodios completa (§5.5) también está pendiente.
+- Sin backend GPU/Loihi/SpiNNaker ni salida HDF5; el formato documentado es CSV.
+- El motor sigue siendo tick-driven (event-driven diferido).
+- El sandbox por capacidades cubre `db:read`, no el diseño completo de §4.9.
+
+---
+
+## 16. Cómo mantener esta guía
+
+Esta guía se actualiza con cada ola que cambie el lenguaje, la VM o el CLI:
+
+1. Al añadir un **parámetro** de neurona/sinapsis/red, añádelo a su tabla (secciones 5–8).
+2. Al añadir una **sentencia de cuerpo**, añádela a la tabla de la sección 9 con su opcode.
+3. Al añadir un **opcode**, actualiza el grupo correspondiente de la sección 12.
+4. Al añadir un **subcomando** o opción de CLI, actualiza la sección 11.
+5. Mueve las limitaciones que se resuelvan de la sección 15 y añade las nuevas.
+6. Verifica los ejemplos ejecutándolos antes de publicar (`soma check`, `soma run`,
+   `soma vmrun`) y mantén la numeración de tests al día con `make test`.
+
+La fuente de verdad del estado es `make test` + la §5.9 de la tesis; si esta guía y el
+código discrepan, manda el código y hay que corregir la guía.

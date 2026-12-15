@@ -15,7 +15,9 @@ dinámica química, retardo y plasticidad. El sustrato de rendimiento es C; el
 frontend del lenguaje será Python y generará C (Fase 3).
 
 El plan completo y las notas de diseño están en
-[`NOTAS_COMPLETAS.md`](NOTAS_COMPLETAS.md).
+[`NOTAS_COMPLETAS.md`](NOTAS_COMPLETAS.md). La guía de uso del lenguaje
+(sintaxis, modelos, sinapsis, redes, cuerpo, CLI y VM, con ejemplos) está en
+[`docs/LENGUAJE.md`](docs/LENGUAJE.md).
 
 ## Estado actual
 
@@ -103,6 +105,7 @@ src/
 assets/            Logo de Soma (logo.webp original, logo.png 512px)
 benchmarks/        Benchmarks de red y comparativa NumPy/PyTorch
 examples/          Programas .soma y demos VM
+docs/              LENGUAJE.md: guía de uso del lenguaje (viva)
 tests/
   test_neuron.c    Tests unitarios en C
   test_cli.sh      Tests de integración del CLI
