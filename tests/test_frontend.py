@@ -182,6 +182,38 @@ class TestSomaRun(unittest.TestCase):
         # Con delay=5ms el post no puede disparar antes de ~pre+delay.
         self.assertGreaterEqual(first_post, first_pre + 5.0 * 0.9)
 
+    def test_dimensional_analysis_rejects_wrong_units(self):
+        from src.soma.parser import SyntaxError as SomaSyntaxError
+
+        with self.assertRaises(SomaSyntaxError):
+            parse_soma("neuron LIF { tau_m: 20mV }")
+        with self.assertRaises(SomaSyntaxError):
+            parse_soma("neuron LIF { i_ext: 250ms }")
+
+    def test_launch_fields(self):
+        prog = parse_soma(
+            "launch { duration 50 dt 0.05 solver euler mode spikes "
+            "inject 120pA }"
+        )
+        self.assertEqual(prog.launch.duration_ms, 50.0)
+        self.assertEqual(prog.launch.dt_ms, 0.05)
+        self.assertEqual(prog.launch.solver, "euler")
+        self.assertEqual(prog.launch.mode, "spikes")
+        self.assertEqual(prog.launch.inject_pa, 120.0)
+
+    def test_run_new_models_c_path(self):
+        for name in ("example_adex.soma", "example_hh.soma",
+                     "example_multi.soma"):
+            result, lines = run_soma_cli("run", str(EXAMPLES / name))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            spikes = [l for l in lines[1:] if l.endswith(",1")]
+            self.assertGreater(len(spikes), 0, name)
+
+    def test_vmrun_adex_rejected_clearly(self):
+        result, _ = run_soma_cli("vmrun", str(EXAMPLES / "example_adex.soma"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no soportada en VM", result.stdout + result.stderr)
+
     def test_run_with_body_is_rejected_in_c_path(self):
         result, _ = run_soma_cli("run", str(EXAMPLES / "vm_body_demo.soma"))
         self.assertEqual(result.returncode, 1)

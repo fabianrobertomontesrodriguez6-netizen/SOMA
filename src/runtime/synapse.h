@@ -53,12 +53,14 @@ typedef struct {
     double reversal;
     int target_id;
     double g, g_rise;
+    int nmda; /* 1 = NMDA: bloqueo Mg2+ dependiente de V en la corriente */
     /* Cola de retardo: spikes pre programados pendientes de entrega. */
     double pending_delivery_time;
     int pending_count;
     int pending_scheduled;
     double t_pre_spike;
-    /* STDP triplet fields */
+    /* Campos STDP (pairwise por defecto; triplet usa las trazas r_*) */
+    double r_pre, r_post, r_post2; /* trazas triplet (adimensionales) */
     double w;          /* peso actual (nS) */
     double A_plus;     /* factor de fortalecimiento */
     double A_minus;    /* factor de debilitamiento */
@@ -87,6 +89,19 @@ double chemical_normalization_peak(const ChemicalSynapse *s);
 double chemical_current_pa_peak(const ChemicalSynapse *s, double v_post_mv,
                                 double peak);
 void chemical_stdp(ChemicalSynapse *s, double t_pre, double t_post);
+/* STDP pairwise escalado por un factor modulador (p. ej. dopamina):
+ * multiplica A_plus/A_minus en esta actualizacion. */
+void chemical_stdp_scaled(ChemicalSynapse *s, double t_pre, double t_post,
+                          double factor);
+/* Triplet STDP (simplificado, Pfister & Gerstner): las trazas se dejan
+ * decaer con chemical_trace_decay y se actualizan con pre/post. */
+void chemical_trace_decay(ChemicalSynapse *s, double dt);
+void chemical_triplet_pre(ChemicalSynapse *s);
+void chemical_triplet_post(ChemicalSynapse *s);
+/* BCM: delta_w = eta * r_pre * actividad_post * (actividad_post - theta),
+ * con eta fija interna (0.001); clamp a [w_min, w_max]. */
+void chemical_bcm_post(ChemicalSynapse *s, double r_pre,
+                       double activity_post, double theta);
 
 #ifdef __cplusplus
 }

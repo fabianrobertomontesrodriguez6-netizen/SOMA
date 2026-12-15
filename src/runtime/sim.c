@@ -93,6 +93,101 @@ int sim_run_izh(FILE *out, Izhikevich *n, double duration_ms, double dt_ms)
     return sim_run_izh_ex(out, n, duration_ms, dt_ms, 0);
 }
 
+/* ----------------- AdEx / Hodgkin-Huxley / Multi2 ------------------------ */
+
+int sim_run_adex_ex(FILE *out, AdEx *n, double duration_ms, double dt_ms,
+                    int spikes_only)
+{
+    if (out == 0 || n == 0 || duration_ms <= 0.0 || dt_ms <= 0.0) return -1;
+    long steps = sim_steps(duration_ms, dt_ms);
+    int spikes = 0;
+    if (spikes_only) {
+        fprintf(out, "time_ms\n");
+    } else {
+        fprintf(out, "time_ms,v_mv,spike\n");
+        fprintf(out, "%.6f,%.6f,0\n", 0.0, n->v);
+    }
+    for (long k = 1; k <= steps; ++k) {
+        double t = (double)k * dt_ms;
+        adex_integrate(n, dt_ms);
+        int spike = adex_check_spike(n, t);
+        if (spike) ++spikes;
+        if (spikes_only) {
+            if (spike) fprintf(out, "%.6f\n", t);
+        } else {
+            fprintf(out, "%.6f,%.6f,%d\n", t, n->v, spike);
+        }
+    }
+    return spikes;
+}
+
+int sim_run_adex(FILE *out, AdEx *n, double duration_ms, double dt_ms)
+{
+    return sim_run_adex_ex(out, n, duration_ms, dt_ms, 0);
+}
+
+int sim_run_hh_ex(FILE *out, HodgkinHuxley *n, double duration_ms, double dt_ms,
+                  int spikes_only)
+{
+    if (out == 0 || n == 0 || duration_ms <= 0.0 || dt_ms <= 0.0) return -1;
+    long steps = sim_steps(duration_ms, dt_ms);
+    int spikes = 0;
+    if (spikes_only) {
+        fprintf(out, "time_ms\n");
+    } else {
+        fprintf(out, "time_ms,v_mv,spike\n");
+        fprintf(out, "%.6f,%.6f,0\n", 0.0, n->v);
+    }
+    for (long k = 1; k <= steps; ++k) {
+        double t = (double)k * dt_ms;
+        hh_integrate(n, dt_ms);
+        int spike = hh_check_spike(n, t);
+        if (spike) ++spikes;
+        if (spikes_only) {
+            if (spike) fprintf(out, "%.6f\n", t);
+        } else {
+            fprintf(out, "%.6f,%.6f,%d\n", t, n->v, spike);
+        }
+    }
+    return spikes;
+}
+
+int sim_run_hh(FILE *out, HodgkinHuxley *n, double duration_ms, double dt_ms)
+{
+    return sim_run_hh_ex(out, n, duration_ms, dt_ms, 0);
+}
+
+int sim_run_multi2_ex(FILE *out, Multi2 *n, double duration_ms, double dt_ms,
+                      int spikes_only)
+{
+    if (out == 0 || n == 0 || duration_ms <= 0.0 || dt_ms <= 0.0) return -1;
+    long steps = sim_steps(duration_ms, dt_ms);
+    int spikes = 0;
+    if (spikes_only) {
+        fprintf(out, "time_ms\n");
+    } else {
+        fprintf(out, "time_ms,v_mv,spike\n");
+        fprintf(out, "%.6f,%.6f,0\n", 0.0, n->v_s);
+    }
+    for (long k = 1; k <= steps; ++k) {
+        double t = (double)k * dt_ms;
+        multi2_integrate(n, dt_ms);
+        int spike = multi2_check_spike(n, t);
+        if (spike) ++spikes;
+        if (spikes_only) {
+            if (spike) fprintf(out, "%.6f\n", t);
+        } else {
+            fprintf(out, "%.6f,%.6f,%d\n", t, n->v_s, spike);
+        }
+    }
+    return spikes;
+}
+
+int sim_run_multi2(FILE *out, Multi2 *n, double duration_ms, double dt_ms)
+{
+    return sim_run_multi2_ex(out, n, duration_ms, dt_ms, 0);
+}
+
 /* --------------------- Par de neuronas con sinapsis ---------------------- */
 
 void pair_config_default(PairConfig *cfg)
@@ -112,6 +207,8 @@ void pair_config_default(PairConfig *cfg)
     cfg->tau_rise_ms = 0.5;
     cfg->tau_decay_ms = 5.0;
     cfg->synapse_kind = SOMA_SYNAPSE_CHEMICAL;
+    cfg->dopamine = 1.0;
+    cfg->plasticity_mode = SOMA_PLASTICITY_PAIRWISE;
 }
 
 static void write_pair_row(FILE *out, double t, const LIF *pre, const LIF *post,
@@ -146,12 +243,15 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
         cfg->delay_ms < 0.0 || cfg->conductance_ns < 0.0) {
         return -1;
     }
-    if (cfg->synapse_kind != SOMA_SYNAPSE_BASIC &&
-        cfg->synapse_kind != SOMA_SYNAPSE_CHEMICAL) {
+    if (cfg->synapse_kind < 0 || cfg->synapse_kind > 5) {
         return -1;
     }
-    if (cfg->synapse_kind == SOMA_SYNAPSE_CHEMICAL &&
+    if (cfg->synapse_kind >= SOMA_SYNAPSE_CHEMICAL &&
+        cfg->synapse_kind <= SOMA_SYNAPSE_GABAB &&
         (cfg->tau_rise_ms <= 0.0 || cfg->tau_decay_ms <= cfg->tau_rise_ms)) {
+        return -1;
+    }
+    if (cfg->plasticity_mode < 0 || cfg->plasticity_mode > 2) {
         return -1;
     }
     if (cfg->pre_params.tau_m <= 0.0 || cfg->pre_params.r_m <= 0.0 ||
@@ -186,7 +286,29 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
 
     long steps = sim_steps(cfg->duration_ms, cfg->dt_ms);
 
-    if (cfg->synapse_kind == SOMA_SYNAPSE_BASIC) {
+    if (cfg->synapse_kind == SOMA_SYNAPSE_ELECTRICAL) {
+        /* Gap junction: corriente instantanea bidireccional segun la
+         * diferencia de voltajes al inicio del paso. Sin retardo ni STDP. */
+        for (long k = 1; k <= steps; ++k) {
+            double t = (double)k * cfg->dt_ms;
+            double i_gap_post = cfg->conductance_ns * (pre.v - post.v);
+            double i_gap_pre = -i_gap_post;
+            lif_integrate_i(&pre, cfg->dt_ms, cfg->pre_i_ext + i_gap_pre);
+            lif_integrate_i(&post, cfg->dt_ms, cfg->post_i_ext + i_gap_post);
+            int pre_spike = lif_check_spike(&pre, t);
+            int post_spike = lif_check_spike(&post, t);
+            if (pre_spike) {
+                if (local.pre_first_spike < 0.0) local.pre_first_spike = t;
+                local.pre_spikes++;
+            }
+            if (post_spike) {
+                if (local.post_first_spike < 0.0) local.post_first_spike = t;
+                local.post_spikes++;
+            }
+            write_pair_row_mode(out, t, &pre, &post, cfg->conductance_ns,
+                                pre_spike, post_spike, spikes_only);
+        }
+    } else if (cfg->synapse_kind == SOMA_SYNAPSE_BASIC) {
         Synapse syn;
         synapse_init(&syn, cfg->delay_ms, cfg->conductance_ns,
                      cfg->reversal_mv, 1);
@@ -236,6 +358,11 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
         chemical_init(&chem, cfg->delay_ms, cfg->conductance_ns,
                       cfg->tau_rise_ms, cfg->tau_decay_ms,
                       cfg->reversal_mv, 1);
+        if (cfg->synapse_kind == SOMA_SYNAPSE_NMDA) {
+            chem.nmda = 1;
+        }
+        double bcm_activity = 0.0;
+        double bcm_theta = 0.0;
 
         /* Ultimos spikes para el STDP pairwise online. */
         double last_pre_spike = -1.0;
@@ -248,6 +375,14 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
              * (activaciones programadas hace `delay` ms). */
             chemical_decay(&chem, cfg->dt_ms);
             chemical_deliver(&chem, t);
+            if (cfg->plasticity_mode != SOMA_PLASTICITY_PAIRWISE) {
+                chemical_trace_decay(&chem, cfg->dt_ms);
+            }
+            if (cfg->plasticity_mode == SOMA_PLASTICITY_BCM) {
+                bcm_activity *= exp(-cfg->dt_ms / 20.0);
+                bcm_theta += (cfg->dt_ms / 1000.0) *
+                             (bcm_activity * bcm_activity - bcm_theta);
+            }
 
             /* 2. Integrar neuronas. */
             double i_syn = chemical_current_pa(&chem, post.v);
@@ -271,13 +406,26 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
                 local.post_spikes++;
             }
 
-            /* 4. STDP pairwise: emparejar cada spike con el ultimo del
-             * otro lado ANTES de actualizar los ultimos tiempos. */
-            if (post_spike && last_pre_spike >= 0.0) {
-                chemical_stdp(&chem, last_pre_spike, t);
-            }
-            if (pre_spike && last_post_spike >= 0.0) {
-                chemical_stdp(&chem, t, last_post_spike);
+            /* 4. Plasticidad segun modo: pairwise (con dopamina), triplet
+             * (pre antes que post en el mismo paso) o BCM. */
+            if (cfg->plasticity_mode == SOMA_PLASTICITY_TRIPLET) {
+                if (pre_spike) chemical_triplet_pre(&chem);
+                if (post_spike) chemical_triplet_post(&chem);
+            } else if (cfg->plasticity_mode == SOMA_PLASTICITY_BCM) {
+                if (post_spike) {
+                    chemical_bcm_post(&chem, chem.r_pre, bcm_activity, bcm_theta);
+                    bcm_activity += 1.0;
+                }
+                if (pre_spike) chem.r_pre = 1.0;
+            } else {
+                if (post_spike && last_pre_spike >= 0.0) {
+                    chemical_stdp_scaled(&chem, last_pre_spike, t,
+                                         cfg->dopamine);
+                }
+                if (pre_spike && last_post_spike >= 0.0) {
+                    chemical_stdp_scaled(&chem, t, last_post_spike,
+                                         cfg->dopamine);
+                }
             }
             if (pre_spike) {
                 last_pre_spike = t;
@@ -327,6 +475,15 @@ void network_config_default(NetworkConfig *cfg)
     cfg->reversal_mv = 0.0;
     cfg->tau_rise_ms = 0.5;
     cfg->tau_decay_ms = 5.0;
+    cfg->dopamine = 1.0;
+    cfg->plasticity_mode = SOMA_PLASTICITY_PAIRWISE;
+    cfg->topology = SOMA_TOPOLOGY_RANDOM;
+    cfg->topo_param = 0.0;
+    cfg->homeo_target_hz = 0.0;
+    cfg->homeo_eta = 0.1;
+    cfg->homeo_tau_ms = 1000.0;
+    cfg->prune_period_steps = 0;
+    cfg->prune_w_threshold = 0.05;
     cfg->connect_prob = 0.01;
     cfg->inhibitory_fraction = 0.2;
     cfg->inhibitory_reversal_mv = -80.0;
@@ -403,6 +560,36 @@ static double gauss_next(GaussRng *g)
     return r * cos(theta);
 }
 
+/* Añade una arista a la lista de la fase de generación. 0 ok, -1 sin memoria. */
+static int net_push_edge(int **pre_io, int **post_io,
+                         unsigned char **inhib_io,
+                         long *n_io, long *cap_io,
+                         int pre, int post, int inhib)
+{
+    if (*n_io == *cap_io) {
+        long new_cap = (*cap_io == 0) ? 1024 : (*cap_io) * 2;
+        int *new_pre = (int *)realloc(*pre_io, (size_t)new_cap * sizeof(int));
+        int *new_post = (int *)realloc(*post_io, (size_t)new_cap * sizeof(int));
+        unsigned char *new_inhib = (unsigned char *)realloc(
+            *inhib_io, (size_t)new_cap * sizeof(unsigned char));
+        if (new_pre == NULL || new_post == NULL || new_inhib == NULL) {
+            free(new_pre);
+            free(new_post);
+            free(new_inhib);
+            return -1;
+        }
+        *pre_io = new_pre;
+        *post_io = new_post;
+        *inhib_io = new_inhib;
+        *cap_io = new_cap;
+    }
+    long e = (*n_io)++;
+    (*pre_io)[e] = pre;
+    (*post_io)[e] = post;
+    (*inhib_io)[e] = (unsigned char)inhib;
+    return 0;
+}
+
 int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
 {
     if (out == 0 || cfg == 0) {
@@ -420,14 +607,19 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         cfg->lif_params.tau_m <= 0.0 || cfg->lif_params.r_m <= 0.0 ||
         cfg->noise_sigma_pa < 0.0 || cfg->adapt_step_pa < 0.0 ||
         (cfg->adapt_step_pa > 0.0 && cfg->adapt_tau_ms <= 0.0) ||
+        cfg->homeo_target_hz < 0.0 || cfg->homeo_eta < 0.0 ||
+        (cfg->homeo_target_hz > 0.0 && cfg->homeo_tau_ms <= 0.0) ||
+        cfg->prune_period_steps < 0 || cfg->prune_w_threshold < 0.0 ||
+        cfg->topology < 0 || cfg->topology > 4 ||
+        cfg->plasticity_mode < 0 || cfg->plasticity_mode > 2 ||
         cfg->connect_prob < 0.0 || cfg->connect_prob > 1.0) {
         return -1;
     }
-    if (cfg->synapse_kind != SOMA_SYNAPSE_BASIC &&
-        cfg->synapse_kind != SOMA_SYNAPSE_CHEMICAL) {
+    if (cfg->synapse_kind < 0 || cfg->synapse_kind > 5) {
         return -1;
     }
-    if (cfg->synapse_kind == SOMA_SYNAPSE_CHEMICAL &&
+    if (cfg->synapse_kind >= SOMA_SYNAPSE_CHEMICAL &&
+        cfg->synapse_kind <= SOMA_SYNAPSE_GABAB &&
         (cfg->tau_rise_ms <= 0.0 || cfg->tau_decay_ms <= cfg->tau_rise_ms ||
          cfg->inhibitory_tau_rise_ms <= 0.0 ||
          cfg->inhibitory_tau_decay_ms <= cfg->inhibitory_tau_rise_ms)) {
@@ -439,7 +631,8 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     int n_inhib = (int)ceil(cfg->inhibitory_fraction * (double)n);
     if (n_inhib < 0) n_inhib = 0;
     if (n_inhib > n) n_inhib = n;
-    const int chemical = (cfg->synapse_kind == SOMA_SYNAPSE_CHEMICAL);
+    const int chemical = (cfg->synapse_kind >= SOMA_SYNAPSE_CHEMICAL &&
+                          cfg->synapse_kind <= SOMA_SYNAPSE_GABAB);
     long steps = sim_steps(cfg->duration_ms, cfg->dt_ms);
 
     LIF *neurons = NULL;
@@ -449,6 +642,12 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     double *last_pre = NULL;
     double *last_post = NULL;
     double *adapt = NULL;
+    double *rate_est = NULL;
+    double *thresh_off = NULL;
+    double *post_act = NULL;
+    double *theta_arr = NULL;
+    unsigned char *syn_is_basic = NULL;
+    unsigned char *syn_active = NULL;
     int *syn_pre = NULL;
     int *syn_post = NULL;
     ChemicalSynapse *chems = NULL;
@@ -467,9 +666,14 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     last_pre = (double *)malloc((size_t)n * sizeof(double));
     last_post = (double *)malloc((size_t)n * sizeof(double));
     adapt = (double *)calloc((size_t)n, sizeof(double));
+    rate_est = (double *)calloc((size_t)n, sizeof(double));
+    thresh_off = (double *)calloc((size_t)n, sizeof(double));
+    post_act = (double *)calloc((size_t)n, sizeof(double));
+    theta_arr = (double *)calloc((size_t)n, sizeof(double));
     if (neurons == NULL || i_syn == NULL || spiked == NULL ||
         spike_list == NULL || last_pre == NULL || last_post == NULL ||
-        adapt == NULL) {
+        adapt == NULL || rate_est == NULL || thresh_off == NULL ||
+        post_act == NULL || theta_arr == NULL) {
         goto fail;
     }
     NetRng het_rng;
@@ -499,90 +703,178 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         }
     }
 
-    /* Conectividad aleatoria reproducible, sin autoconexiones. */
+    /* Generacion de aristas segun topologia (RNG de conectividad) y luego
+     * creacion de sinapsis en orden de arista (RNG de heterogeneidad).
+     * random/spatial/layered sortean un uniforme por par; smallworld y
+     * scalefree usan sus propios sorteos documentados en sim.h. */
     {
         NetRng rng;
         rng.state = (unsigned long long)cfg->seed | 1ULL;
         if (rng.state == 0) {
             rng.state = 0x9E3779B97F4A7C15ULL;
         }
-        for (int i = 0; i < n; ++i) {
-            for (int j = 0; j < n; ++j) {
-                if (i == j) {
-                    continue;
-                }
-                if (net_rng_uniform(&rng) >= cfg->connect_prob) {
-                    continue;
-                }
-                if (n_syn == syn_cap) {
-                    long new_cap = (syn_cap == 0) ? 1024 : syn_cap * 2;
-                    int *new_pre = (int *)realloc(syn_pre,
-                        (size_t)new_cap * sizeof(int));
-                    int *new_post = (int *)realloc(syn_post,
-                        (size_t)new_cap * sizeof(int));
-                    ChemicalSynapse *new_chems = NULL;
-                    Synapse *new_basics = NULL;
-                    unsigned char *new_inhib = (unsigned char *)realloc(
-                        syn_inhib, (size_t)new_cap * sizeof(unsigned char));
-                    if (chemical) {
-                        new_chems = (ChemicalSynapse *)realloc(chems,
-                            (size_t)new_cap * sizeof(ChemicalSynapse));
-                    } else {
-                        new_basics = (Synapse *)realloc(basics,
-                            (size_t)new_cap * sizeof(Synapse));
+
+        if (cfg->topology == SOMA_TOPOLOGY_SMALLWORLD) {
+            int kk = (int)llround(cfg->connect_prob * (double)n);
+            if (kk < 2) kk = 2;
+            int half = kk / 2;
+            if (half < 1) half = 1;
+            double beta = (cfg->topo_param > 0.0) ? cfg->topo_param : 0.1;
+            for (int i = 0; i < n; ++i) {
+                for (int off = 1; off <= half; ++off) {
+                    int j = (i + off) % n;
+                    if (net_rng_uniform(&rng) < beta) {
+                        int cand = (int)(net_rng_uniform(&rng) * (double)n);
+                        if (cand >= 0 && cand < n && cand != i) j = cand;
                     }
-                    if (new_pre == NULL || new_post == NULL ||
-                        new_inhib == NULL ||
-                        (chemical && new_chems == NULL) ||
-                        (!chemical && new_basics == NULL)) {
-                        free(new_pre);
-                        free(new_post);
-                        free(new_chems);
-                        free(new_basics);
-                        free(new_inhib);
+                    if (net_push_edge(&syn_pre, &syn_post, &syn_inhib,
+                                      &n_syn, &syn_cap, i, j,
+                                      neuron_is_inhibitory(i, n, n_inhib)) != 0) {
                         goto fail;
                     }
-                    syn_pre = new_pre;
-                    syn_post = new_post;
-                    syn_inhib = new_inhib;
-                    if (chemical) {
-                        chems = new_chems;
-                    } else {
-                        basics = new_basics;
-                    }
-                    syn_cap = new_cap;
                 }
-                syn_pre[n_syn] = i;
-                syn_post[n_syn] = j;
-                {
-                    int inhib = neuron_is_inhibitory(i, n, n_inhib);
-                    double rev_e = inhib ? cfg->inhibitory_reversal_mv
-                                         : cfg->reversal_mv;
-                    double cond_e = inhib ? cfg->inhibitory_conductance_ns
-                                          : cfg->conductance_ns;
-                    double cond_factor = 1.0 +
-                        (net_rng_uniform(&het_rng) * 2.0 - 1.0) *
-                        cfg->conductance_spread;
-                    if (cond_factor < 0.05) cond_factor = 0.05;
-                    cond_e *= cond_factor;
-                    syn_inhib[n_syn] = (unsigned char)inhib;
-                    if (chemical) {
-                        double delay_e = inhib ? cfg->inhibitory_delay_ms
-                                               : cfg->delay_ms;
-                        double rise_e = inhib ? cfg->inhibitory_tau_rise_ms
-                                              : cfg->tau_rise_ms;
-                        double decay_e = inhib ? cfg->inhibitory_tau_decay_ms
-                                               : cfg->tau_decay_ms;
-                        chemical_init(&chems[n_syn], delay_e,
-                                      cond_e, rise_e, decay_e, rev_e, j);
+            }
+        } else if (cfg->topology == SOMA_TOPOLOGY_SCALE_FREE) {
+            int m = (cfg->topo_param >= 1.0) ? (int)cfg->topo_param : 2;
+            if (m > n - 1) m = n - 1;
+            long *deg = (long *)calloc((size_t)n, sizeof(long));
+            int *chosen = (int *)malloc((size_t)(m > 0 ? m : 1) * sizeof(int));
+            if (deg == NULL || chosen == NULL) {
+                free(deg);
+                free(chosen);
+                goto fail;
+            }
+            int init_nodes = m + 1;
+            if (init_nodes > n) init_nodes = n;
+            for (int a = 0; a < init_nodes; ++a) {
+                for (int b = 0; b < init_nodes; ++b) {
+                    if (a == b) continue;
+                    if (net_push_edge(&syn_pre, &syn_post, &syn_inhib,
+                                      &n_syn, &syn_cap, a, b,
+                                      neuron_is_inhibitory(a, n, n_inhib)) != 0) {
+                        free(deg);
+                        free(chosen);
+                        goto fail;
+                    }
+                    deg[a]++;
+                    deg[b]++;
+                }
+            }
+            for (int v = init_nodes; v < n; ++v) {
+                int picked = 0;
+                while (picked < m) {
+                    long total = 0;
+                    for (int u = 0; u < v; ++u) total += deg[u];
+                    if (total <= 0) break;
+                    double r = net_rng_uniform(&rng) * (double)total;
+                    int pick = v - 1;
+                    long cum = 0;
+                    for (int u = 0; u < v; ++u) {
+                        cum += deg[u];
+                        if (r < (double)cum) { pick = u; break; }
+                    }
+                    int dup = 0;
+                    for (int q = 0; q < picked; ++q) {
+                        if (chosen[q] == pick) dup = 1;
+                    }
+                    if (!dup) chosen[picked++] = pick;
+                }
+                for (int q = 0; q < picked; ++q) {
+                    int t = chosen[q];
+                    if (net_push_edge(&syn_pre, &syn_post, &syn_inhib,
+                                      &n_syn, &syn_cap, v, t,
+                                      neuron_is_inhibitory(v, n, n_inhib)) != 0) {
+                        free(deg);
+                        free(chosen);
+                        goto fail;
+                    }
+                    deg[v]++;
+                    deg[t]++;
+                }
+            }
+            free(chosen);
+            free(deg);
+        } else {
+            double sigma = (cfg->topo_param > 0.0) ? cfg->topo_param : 0.1;
+            int layers = (cfg->topo_param >= 1.0) ? (int)cfg->topo_param : 4;
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    if (i == j) continue;
+                    double u = net_rng_uniform(&rng);
+                    int accept;
+                    if (cfg->topology == SOMA_TOPOLOGY_SPATIAL) {
+                        double d = fabs((double)i - (double)j) / (double)n;
+                        if (d > 0.5) d = 1.0 - d;
+                        accept = u < cfg->connect_prob * exp(-d / sigma);
+                    } else if (cfg->topology == SOMA_TOPOLOGY_LAYERED) {
+                        int li = i * layers / n;
+                        int lj = j * layers / n;
+                        accept = (lj == li + 1) && u < cfg->connect_prob;
                     } else {
-                        double delay_e = inhib ? cfg->inhibitory_delay_ms
-                                               : cfg->delay_ms;
-                        synapse_init(&basics[n_syn], delay_e,
-                                     cond_e, rev_e, j);
+                        accept = u < cfg->connect_prob;
+                    }
+                    if (!accept) continue;
+                    if (net_push_edge(&syn_pre, &syn_post, &syn_inhib,
+                                      &n_syn, &syn_cap, i, j,
+                                      neuron_is_inhibitory(i, n, n_inhib)) != 0) {
+                        goto fail;
                     }
                 }
-                n_syn++;
+            }
+        }
+    }
+
+    /* Creacion de las sinapsis desde la lista de aristas. */
+    if (n_syn > 0) {
+        syn_is_basic = (unsigned char *)calloc((size_t)n_syn, sizeof(unsigned char));
+        syn_active = (unsigned char *)malloc((size_t)n_syn * sizeof(unsigned char));
+        if (chemical) {
+            chems = (ChemicalSynapse *)malloc((size_t)n_syn * sizeof(ChemicalSynapse));
+        } else {
+            basics = (Synapse *)malloc((size_t)n_syn * sizeof(Synapse));
+        }
+        if (syn_is_basic == NULL || syn_active == NULL ||
+            (chemical && chems == NULL) || (!chemical && basics == NULL)) {
+            goto fail;
+        }
+        memset(syn_active, 1, (size_t)n_syn * sizeof(unsigned char));
+        for (long e = 0; e < n_syn; ++e) {
+            int j = syn_post[e];
+            int inhib = syn_inhib[e];
+            double cond_factor = 1.0 +
+                (net_rng_uniform(&het_rng) * 2.0 - 1.0) *
+                cfg->conductance_spread;
+            if (cond_factor < 0.05) cond_factor = 0.05;
+            if (cfg->synapse_kind == SOMA_SYNAPSE_ELECTRICAL) {
+                syn_is_basic[e] = 2;
+                synapse_init(&basics[e], 0.0,
+                             cfg->conductance_ns * cond_factor, 0.0, j);
+            } else if (chemical) {
+                double rev_e = inhib ? cfg->inhibitory_reversal_mv
+                                     : cfg->reversal_mv;
+                double cond_e = (inhib ? cfg->inhibitory_conductance_ns
+                                       : cfg->conductance_ns) * cond_factor;
+                double delay_e = inhib ? cfg->inhibitory_delay_ms
+                                        : cfg->delay_ms;
+                double rise_e = inhib ? cfg->inhibitory_tau_rise_ms
+                                      : cfg->tau_rise_ms;
+                double decay_e = inhib ? cfg->inhibitory_tau_decay_ms
+                                        : cfg->tau_decay_ms;
+                chemical_init(&chems[e], delay_e, cond_e, rise_e, decay_e,
+                              rev_e, j);
+                if (cfg->synapse_kind == SOMA_SYNAPSE_NMDA && !inhib) {
+                    chems[e].nmda = 1;
+                }
+                syn_is_basic[e] = 0;
+            } else {
+                double rev_e = inhib ? cfg->inhibitory_reversal_mv
+                                     : cfg->reversal_mv;
+                double cond_e = (inhib ? cfg->inhibitory_conductance_ns
+                                       : cfg->conductance_ns) * cond_factor;
+                double delay_e = inhib ? cfg->inhibitory_delay_ms
+                                        : cfg->delay_ms;
+                synapse_init(&basics[e], delay_e, cond_e, rev_e, j);
+                syn_is_basic[e] = 1;
             }
         }
     }
@@ -654,6 +946,11 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     if (cfg->adapt_step_pa > 0.0) {
         adapt_factor = exp(-cfg->dt_ms / cfg->adapt_tau_ms);
     }
+    double homeo_decay = 1.0;
+    if (cfg->homeo_target_hz > 0.0) {
+        homeo_decay = exp(-cfg->dt_ms / cfg->homeo_tau_ms);
+    }
+    double bcm_decay = exp(-cfg->dt_ms / 20.0);
 
     fprintf(out, "time_ms,neuron\n");
     long total_spikes = 0;
@@ -662,35 +959,44 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         double t = (double)k * cfg->dt_ms;
         memset(i_syn, 0, (size_t)n * sizeof(double));
 
-        if (chemical) {
-            for (long e = 0; e < n_syn; ++e) {
+        for (long e = 0; e < n_syn; ++e) {
+            if (!syn_active[e]) continue;
+            int post = syn_post[e];
+            if (syn_is_basic[e] == 2) {
+                /* Gap junction: instantanea y bidireccional. */
+                double g = basics[e].conductance;
+                double vpre = neurons[syn_pre[e]].v;
+                double vpost = neurons[post].v;
+                i_syn[post] += g * (vpre - vpost);
+                i_syn[syn_pre[e]] += g * (vpost - vpre);
+            } else if (syn_is_basic[e] == 1) {
+                double g = 0.0;
+                synapse_deliver(&basics[e], t, &g);
+                if (g != 0.0) {
+                    i_syn[post] += synapse_current_pa(
+                        g, basics[e].reversal, neurons[post].v);
+                }
+            } else {
                 ChemicalSynapse *s = &chems[e];
                 if (s->g == 0.0 && s->g_rise == 0.0 &&
                     !s->pending_scheduled) {
-                    continue; /* nunca activada: decay/deliver/corriente son 0 */
+                    continue; /* nunca activada: sin coste */
                 }
                 if (syn_inhib[e]) {
                     s->g *= decay_g_inh;
                     s->g_rise *= decay_rise_inh;
                     chemical_deliver(s, t);
-                    i_syn[syn_post[e]] += chemical_current_pa_peak(
-                        s, neurons[syn_post[e]].v, chem_peak_inh);
+                    i_syn[post] += chemical_current_pa_peak(
+                        s, neurons[post].v, chem_peak_inh);
                 } else {
                     s->g *= decay_g;
                     s->g_rise *= decay_rise;
                     chemical_deliver(s, t);
-                    i_syn[syn_post[e]] += chemical_current_pa_peak(
-                        s, neurons[syn_post[e]].v, chem_peak);
+                    i_syn[post] += chemical_current_pa_peak(
+                        s, neurons[post].v, chem_peak);
                 }
-            }
-        } else {
-            for (long e = 0; e < n_syn; ++e) {
-                double g = 0.0;
-                synapse_deliver(&basics[e], t, &g);
-                if (g != 0.0) {
-                    /* Reversal de ESTA sinapsis (excitadora o inhibidora). */
-                    i_syn[syn_post[e]] += synapse_current_pa(
-                        g, basics[e].reversal, neurons[syn_post[e]].v);
+                if (cfg->plasticity_mode != SOMA_PLASTICITY_PAIRWISE) {
+                    chemical_trace_decay(s, cfg->dt_ms);
                 }
             }
         }
@@ -705,6 +1011,20 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
             if (cfg->noise_sigma_pa > 0.0) {
                 i_total += cfg->noise_sigma_pa * gauss_next(&noise_rng);
             }
+            if (cfg->homeo_target_hz > 0.0) {
+                rate_est[i] *= homeo_decay;
+                thresh_off[i] += cfg->homeo_eta *
+                                 (rate_est[i] - cfg->homeo_target_hz) *
+                                 cfg->dt_ms / 1000.0;
+                if (thresh_off[i] > 10.0) thresh_off[i] = 10.0;
+                if (thresh_off[i] < -10.0) thresh_off[i] = -10.0;
+                neurons[i].v_thresh = cfg->lif_params.v_thresh + thresh_off[i];
+            }
+            if (cfg->plasticity_mode == SOMA_PLASTICITY_BCM) {
+                post_act[i] *= bcm_decay;
+                theta_arr[i] += (cfg->dt_ms / 1000.0) *
+                                (post_act[i] * post_act[i] - theta_arr[i]);
+            }
             lif_integrate_i(&neurons[i], cfg->dt_ms, i_total);
             if (lif_check_spike(&neurons[i], t)) {
                 spiked[i] = 1;
@@ -712,46 +1032,101 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
                 if (cfg->adapt_step_pa > 0.0) {
                     adapt[i] += cfg->adapt_step_pa;
                 }
+                if (cfg->homeo_target_hz > 0.0) {
+                    rate_est[i] += 1000.0 / cfg->homeo_tau_ms;
+                }
             }
         }
         total_spikes += n_spiked;
 
         if (n_spiked > 0 && chemical) {
-            /* STDP por adyacencia, en dos fases para preservar el orden
-             * causal->anticausal por sinapsis: fase 1 empareja cada spike
-             * post con el ultimo pre de sus entrantes; fase 2 empareja
-             * cada spike pre (anticausal) y programa sus salientes.
-             * Los ultimos tiempos se actualizan al final de ambas. */
-            for (int s = 0; s < n_spiked; ++s) {
-                int post = spike_list[s];
-                for (long idx = in_start[post]; idx < in_start[post + 1]; ++idx) {
-                    long e = in_ids[idx];
-                    int pre = syn_pre[e];
-                    if (last_pre[pre] >= 0.0) {
-                        chemical_stdp(&chems[e], last_pre[pre], t);
+            if (cfg->plasticity_mode == SOMA_PLASTICITY_TRIPLET) {
+                for (int s2 = 0; s2 < n_spiked; ++s2) {
+                    int pre = spike_list[s2];
+                    for (long e = out_start[pre]; e < out_start[pre + 1]; ++e) {
+                        if (!syn_active[e] || syn_is_basic[e] != 0) continue;
+                        chemical_triplet_pre(&chems[e]);
+                        chemical_schedule(&chems[e], t);
+                    }
+                }
+                for (int s2 = 0; s2 < n_spiked; ++s2) {
+                    int post = spike_list[s2];
+                    for (long idx = in_start[post]; idx < in_start[post + 1]; ++idx) {
+                        long e = in_ids[idx];
+                        if (!syn_active[e] || syn_is_basic[e] != 0) continue;
+                        chemical_triplet_post(&chems[e]);
+                    }
+                }
+            } else if (cfg->plasticity_mode == SOMA_PLASTICITY_BCM) {
+                for (int s2 = 0; s2 < n_spiked; ++s2) {
+                    int post = spike_list[s2];
+                    for (long idx = in_start[post]; idx < in_start[post + 1]; ++idx) {
+                        long e = in_ids[idx];
+                        if (!syn_active[e] || syn_is_basic[e] != 0) continue;
+                        chemical_bcm_post(&chems[e], chems[e].r_pre,
+                                          post_act[post], theta_arr[post]);
+                    }
+                    post_act[post] += 1.0;
+                }
+                for (int s2 = 0; s2 < n_spiked; ++s2) {
+                    int pre = spike_list[s2];
+                    for (long e = out_start[pre]; e < out_start[pre + 1]; ++e) {
+                        if (!syn_active[e] || syn_is_basic[e] != 0) continue;
+                        chems[e].r_pre = 1.0;
+                        chemical_schedule(&chems[e], t);
+                    }
+                }
+            } else {
+                /* Pairwise en dos fases: causal y luego anticausal+schedule. */
+                for (int s2 = 0; s2 < n_spiked; ++s2) {
+                    int post = spike_list[s2];
+                    for (long idx = in_start[post]; idx < in_start[post + 1]; ++idx) {
+                        long e = in_ids[idx];
+                        if (!syn_active[e] || syn_is_basic[e] != 0) continue;
+                        int pre = syn_pre[e];
+                        if (last_pre[pre] >= 0.0) {
+                            chemical_stdp_scaled(&chems[e], last_pre[pre], t,
+                                                 cfg->dopamine);
+                        }
+                    }
+                }
+                for (int s2 = 0; s2 < n_spiked; ++s2) {
+                    int pre = spike_list[s2];
+                    for (long e = out_start[pre]; e < out_start[pre + 1]; ++e) {
+                        if (!syn_active[e] || syn_is_basic[e] != 0) continue;
+                        int post = syn_post[e];
+                        if (last_post[post] >= 0.0) {
+                            chemical_stdp_scaled(&chems[e], t, last_post[post],
+                                                 cfg->dopamine);
+                        }
+                        chemical_schedule(&chems[e], t);
                     }
                 }
             }
-            for (int s = 0; s < n_spiked; ++s) {
-                int pre = spike_list[s];
-                for (long e = out_start[pre]; e < out_start[pre + 1]; ++e) {
-                    int post = syn_post[e];
-                    if (last_post[post] >= 0.0) {
-                        chemical_stdp(&chems[e], t, last_post[post]);
-                    }
-                    chemical_schedule(&chems[e], t);
-                }
-            }
-            for (int s = 0; s < n_spiked; ++s) {
-                int i = spike_list[s];
+            for (int s2 = 0; s2 < n_spiked; ++s2) {
+                int i = spike_list[s2];
                 last_pre[i] = t;
                 last_post[i] = t;
             }
-        } else if (n_spiked > 0) {
-            for (int s = 0; s < n_spiked; ++s) {
-                int pre = spike_list[s];
+        } else if (n_spiked > 0 && cfg->synapse_kind == SOMA_SYNAPSE_BASIC) {
+            for (int s2 = 0; s2 < n_spiked; ++s2) {
+                int pre = spike_list[s2];
                 for (long e = out_start[pre]; e < out_start[pre + 1]; ++e) {
+                    if (!syn_active[e]) continue;
                     synapse_schedule(&basics[e], t);
+                }
+            }
+        }
+
+        if (cfg->prune_period_steps > 0 && chemical &&
+            (k % cfg->prune_period_steps) == 0) {
+            for (long e = 0; e < n_syn; ++e) {
+                if (syn_active[e] && chems[e].w <= cfg->prune_w_threshold) {
+                    syn_active[e] = 0;
+                    chems[e].g = 0.0;
+                    chems[e].g_rise = 0.0;
+                    chems[e].pending_scheduled = 0;
+                    chems[e].pending_count = 0;
                 }
             }
         }
@@ -776,6 +1151,12 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     free(last_pre);
     free(last_post);
     free(adapt);
+    free(rate_est);
+    free(thresh_off);
+    free(post_act);
+    free(theta_arr);
+    free(syn_is_basic);
+    free(syn_active);
     free(syn_pre);
     free(syn_post);
     free(chems);
@@ -794,6 +1175,12 @@ fail:
     free(last_pre);
     free(last_post);
     free(adapt);
+    free(rate_est);
+    free(thresh_off);
+    free(post_act);
+    free(theta_arr);
+    free(syn_is_basic);
+    free(syn_active);
     free(syn_pre);
     free(syn_post);
     free(chems);

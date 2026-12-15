@@ -1,0 +1,16 @@
+neuron Multi {
+    tau_m: 20ms
+    v_rest: -70mV
+    v_thresh: -55mV
+    v_reset: -75mV
+    r_m: 100MOhm
+    tau_d: 20ms
+    r_d: 100MOhm
+    g_c: 10nS
+    i_ext: 250pA
+    i_dend: 0pA
+}
+launch {
+    duration 100
+    dt 0.1
+}

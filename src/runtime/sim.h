@@ -24,12 +24,41 @@ int sim_run_lif_ex(FILE *out, LIF *n, double duration_ms, double dt_ms,
 int sim_run_izh_ex(FILE *out, Izhikevich *n, double duration_ms, double dt_ms,
                    int spikes_only);
 
+/* Modelos individuales AdEx / Hodgkin-Huxley / bicompartimental:
+ * mismo CSV (time_ms,v_mv,spike; en Multi2 v_mv es el soma) y misma
+ * variante _ex con spikes_only que LIF/Izhikevich. */
+int sim_run_adex(FILE *out, AdEx *n, double duration_ms, double dt_ms);
+int sim_run_adex_ex(FILE *out, AdEx *n, double duration_ms, double dt_ms,
+                    int spikes_only);
+int sim_run_hh(FILE *out, HodgkinHuxley *n, double duration_ms, double dt_ms);
+int sim_run_hh_ex(FILE *out, HodgkinHuxley *n, double duration_ms, double dt_ms,
+                  int spikes_only);
+int sim_run_multi2(FILE *out, Multi2 *n, double duration_ms, double dt_ms);
+int sim_run_multi2_ex(FILE *out, Multi2 *n, double duration_ms, double dt_ms,
+                      int spikes_only);
+
 /* --------------------- Par de neuronas con sinapsis ---------------------- */
 
 typedef enum {
     SOMA_SYNAPSE_BASIC = 0,
-    SOMA_SYNAPSE_CHEMICAL = 1
+    SOMA_SYNAPSE_CHEMICAL = 1,
+    SOMA_SYNAPSE_NMDA = 2,       /* chemical + bloqueo Mg2+ (taus lentos) */
+    SOMA_SYNAPSE_GABAA = 3,      /* preset inhibidor rapido (rev/tau de cfg) */
+    SOMA_SYNAPSE_GABAB = 4,      /* preset inhibidor lento */
+    SOMA_SYNAPSE_ELECTRICAL = 5  /* gap junction instantanea bidireccional */
 } SynapseKind;
+
+/* Modos de plasticidad (chemical/NMDA/GABA) */
+#define SOMA_PLASTICITY_PAIRWISE 0
+#define SOMA_PLASTICITY_TRIPLET 1
+#define SOMA_PLASTICITY_BCM 2
+
+/* Topologias de red */
+#define SOMA_TOPOLOGY_RANDOM 0
+#define SOMA_TOPOLOGY_SPATIAL 1
+#define SOMA_TOPOLOGY_SMALLWORLD 2
+#define SOMA_TOPOLOGY_SCALE_FREE 3
+#define SOMA_TOPOLOGY_LAYERED 4
 
 /* Parámetros propios de una neurona LIF (ms, mV, MOhm). */
 typedef struct {
@@ -53,6 +82,8 @@ typedef struct {
     double tau_rise_ms;
     double tau_decay_ms;
     int synapse_kind; /* SynapseKind */
+    double dopamine;      /* factor modulador del STDP (defecto 1) */
+    int plasticity_mode;  /* SOMA_PLASTICITY_* */
 } PairConfig;
 
 typedef struct {
@@ -111,6 +142,16 @@ typedef struct {
     unsigned long seed;    /* RNG determinista de la conectividad */
     int synapse_kind;      /* SynapseKind; chemical incluye STDP pairwise */
     LIFParams lif_params;  /* base por neurona (tau_m se escala con tau_spread) */
+    double dopamine;       /* factor modulador del STDP (defecto 1) */
+    int plasticity_mode;   /* SOMA_PLASTICITY_* */
+    int topology;          /* SOMA_TOPOLOGY_* */
+    double topo_param;     /* sigma (spatial) / beta (smallworld) /
+                              m (scalefree) / capas (layered); <=0 = defecto */
+    double homeo_target_hz; /* homeostasis intrinseca; 0 = apagada */
+    double homeo_eta;      /* mV/(Hz*s), ganancia del ajuste de umbral */
+    double homeo_tau_ms;   /* constante del estimador de tasa */
+    long prune_period_steps; /* poda estructural periodica; 0 = apagada */
+    double prune_w_threshold; /* poda sinapsis chemical con w por debajo */
 } NetworkConfig;
 
 typedef struct {

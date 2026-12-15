@@ -56,9 +56,16 @@ def _steps(program):
     return round(program.launch.duration_ms / program.launch.dt_ms)
 
 
-def _emit_neuron(lines, neuron):
+def _emit_neuron(lines, neuron, i_ext_override=None):
     """Emite la creacion de una neurona (LIF por defecto/con parametros o Izh)."""
+    if neuron.type not in (NeuronType.LIF, NeuronType.IZHIKEVICH):
+        raise ValueError(
+            f"neurona {neuron.type.value} no soportada en VM aun "
+            "(usa la via C con soma run)"
+        )
     params = neuron.params
+    i_ext = (float(i_ext_override) if i_ext_override is not None
+             else float(params.get("i_ext", 0.0)))
     if neuron.type == NeuronType.IZHIKEVICH:
         # Orden de pila VM: v0, a, b, c, d, i_ext (el tope se consume primero).
         lines.append(f"PUSH_CONST {float(params.get('v0', -70.0))!r}")
@@ -66,11 +73,10 @@ def _emit_neuron(lines, neuron):
         lines.append(f"PUSH_CONST {float(params.get('b', 0.2))!r}")
         lines.append(f"PUSH_CONST {float(params.get('c', -65.0))!r}")
         lines.append(f"PUSH_CONST {float(params.get('d', 8.0))!r}")
-        lines.append(f"PUSH_CONST {float(params.get('i_ext', 0.0))!r}")
+        lines.append(f"PUSH_CONST {i_ext!r}")
         lines.append("NEW_NEURON_IZH")
         return
     values = [float(params.get(k, d)) for k, d in _DEFAULT_LIF.items()]
-    i_ext = float(params.get("i_ext", 0.0))
     if all(float(params.get(k, d)) == d for k, d in _DEFAULT_LIF.items()):
         lines.append(f"PUSH_CONST {i_ext!r}")
         lines.append("NEW_NEURON")
@@ -156,6 +162,13 @@ def soma_vm_text(soma_text: str) -> str:
     from src.soma.parser import parse_soma
 
     program = parse_soma(soma_text)
+    if program.launch.record is not None:
+        raise ValueError("launch record aun no soportado en la VM")
+    if program.launch.solver != "euler":
+        raise ValueError(
+            f"solver no soportado en VM: {program.launch.solver!r} "
+            "(el tick VM es Euler)"
+        )
     neurons = program.neurons
     synapses = program.synapses
     has_body = bool(program.body)
@@ -175,11 +188,14 @@ def soma_vm_text(soma_text: str) -> str:
         het_rng = _Rng(((1 * 0x9E3779B97F4A7C15) ^ 0xA0761D6477A8D3D9) & _MASK64)
         if het_rng.state == 0:
             het_rng.state = 0x9E3779B97F4A7C15
+        if "dopamine" in sp_net:
+            lines.append(f"PUSH_CONST {float(sp_net['dopamine'])!r}")
+            lines.append("SET_DOPAMINE")
         for _ in neurons:
             tau_factor = 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.3
             ext_factor = max(0.05, 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.5)
             lines.append(
-                f"PUSH_CONST {float(base.get('i_ext', 0.0)) * ext_factor!r}")
+                f"PUSH_CONST {(float(program.launch.inject_pa) if program.launch.inject_pa is not None else float(base.get('i_ext', 0.0))) * ext_factor!r}")
             lines.append(
                 f"PUSH_CONST {float(base.get('tau_m', 20.0)) * tau_factor!r}")
             lines.append(f"PUSH_CONST {float(base.get('v_rest', -70.0))!r}")
@@ -192,9 +208,13 @@ def soma_vm_text(soma_text: str) -> str:
             sp = syn.params
             cond_base = float(sp.get("conductance", 50.0))
             delay = float(sp.get("delay", 5.0))
-            rise = float(sp.get("tau_rise", 0.5))
-            decay = float(sp.get("tau_decay", 5.0))
-            rev_exc = float(sp.get("reversal", 0.0))
+            rise = float(sp.get("tau_rise", 50.0 if syn.kind in (
+                SynapseType.NMDA, SynapseType.GABAB) else 0.5))
+            decay = float(sp.get("tau_decay", 100.0 if syn.kind in (
+                SynapseType.NMDA, SynapseType.GABAB) else 5.0))
+            rev_exc = float(sp.get("reversal", -80.0 if syn.kind == SynapseType.GABAA
+                                   else -90.0 if syn.kind == SynapseType.GABAB
+                                   else 0.0))
             inh_frac = float(sp.get("inhibitory_fraction", 0.2))
             inh_rev = float(sp.get("inhibitory_reversal", -80.0))
             inh_cond = float(sp.get("inhibitory_conductance", 50.0))
@@ -218,17 +238,24 @@ def soma_vm_text(soma_text: str) -> str:
                     cond = (inh_cond if inhib else cond_base) * cond_factor
                     rev = inh_rev if inhib else rev_exc
                     delay_e = inh_delay if inhib else delay
+                    rise_e = inh_rise if inhib else rise
+                    decay_e = inh_decay if inhib else decay
                     lines.append(f"PUSH_CONST {i}.0")
                     lines.append(f"PUSH_CONST {j}.0")
                     lines.append(f"PUSH_CONST {cond!r}")
+                    if syn.kind == SynapseType.ELECTRICAL:
+                        lines.append("NEW_SYNAPSE_GAP")
+                        continue
                     lines.append(f"PUSH_CONST {delay_e!r}")
-                    if syn.kind == SynapseType.CHEMICAL:
-                        lines.append(
-                            f"PUSH_CONST {(inh_rise if inhib else rise)!r}")
-                        lines.append(
-                            f"PUSH_CONST {(inh_decay if inhib else decay)!r}")
+                    if syn.kind in (SynapseType.CHEMICAL, SynapseType.NMDA,
+                                    SynapseType.GABAA, SynapseType.GABAB):
+                        lines.append(f"PUSH_CONST {rise_e!r}")
+                        lines.append(f"PUSH_CONST {decay_e!r}")
                         lines.append(f"PUSH_CONST {rev!r}")
-                        lines.append("NEW_SYNAPSE_TAUS_REV")
+                        if syn.kind == SynapseType.NMDA and not inhib:
+                            lines.append("NEW_SYNAPSE_NMDA_REV")
+                        else:
+                            lines.append("NEW_SYNAPSE_TAUS_REV")
                     else:
                         lines.append(f"PUSH_CONST {rev!r}")
                         lines.append("NEW_SYNAPSE_BASIC_REV")
@@ -246,7 +273,7 @@ def soma_vm_text(soma_text: str) -> str:
 
     if len(neurons) == 1 and not synapses:
         neuron = neurons[0]
-        _emit_neuron(lines, neuron)
+        _emit_neuron(lines, neuron, program.launch.inject_pa)
         lines.append("POP")
         if not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
@@ -262,20 +289,35 @@ def soma_vm_text(soma_text: str) -> str:
     if len(neurons) == 2 and len(synapses) == 1:
         syn = synapses[0]
         sp = syn.params
-        _emit_neuron(lines, neurons[0])
-        _emit_neuron(lines, neurons[1])
+        if "dopamine" in sp:
+            lines.append(f"PUSH_CONST {float(sp['dopamine'])!r}")
+            lines.append("SET_DOPAMINE")
+        _emit_neuron(lines, neurons[0], program.launch.inject_pa)
+        _emit_neuron(lines, neurons[1], program.launch.inject_pa)
         # Pila: [pre=0, post=1]; la sinapsis consume post/pre tras
-        # conductancia y retardo (y taus si es chemical).
-        lines.append(f"PUSH_CONST {float(sp.get('conductance', 50.0))!r}")
-        lines.append(f"PUSH_CONST {float(sp.get('delay', 5.0))!r}")
-        if syn.kind == SynapseType.CHEMICAL:
-            lines.append(f"PUSH_CONST {float(sp.get('tau_rise', 0.5))!r}")
-            lines.append(f"PUSH_CONST {float(sp.get('tau_decay', 5.0))!r}")
-            lines.append(f"PUSH_CONST {float(sp.get('reversal', 0.0))!r}")
-            lines.append("NEW_SYNAPSE_TAUS_REV")
-        else:
-            lines.append(f"PUSH_CONST {float(sp.get('reversal', 0.0))!r}")
+        # conductancia y retardo (y taus/reversal segun el tipo).
+        cond = float(sp.get("conductance", 50.0))
+        delay = float(sp.get("delay", 5.0))
+        rev = float(sp.get("reversal", 0.0))
+        lines.append(f"PUSH_CONST {cond!r}")
+        if syn.kind == SynapseType.ELECTRICAL:
+            lines.append("NEW_SYNAPSE_GAP")
+        elif syn.kind == SynapseType.BASIC:
+            lines.append(f"PUSH_CONST {delay!r}")
+            lines.append(f"PUSH_CONST {rev!r}")
             lines.append("NEW_SYNAPSE_BASIC_REV")
+        else:
+            rise_d = {"nmda": 50.0, "gabab": 50.0}.get(syn.kind.value, 0.5)
+            decay_d = {"nmda": 100.0, "gabab": 100.0}.get(syn.kind.value, 5.0)
+            rev_d = {"gabaa": -80.0, "gabab": -90.0}.get(syn.kind.value, rev)
+            lines.append(f"PUSH_CONST {delay!r}")
+            lines.append(f"PUSH_CONST {float(sp.get('tau_rise', rise_d))!r}")
+            lines.append(f"PUSH_CONST {float(sp.get('tau_decay', decay_d))!r}")
+            lines.append(f"PUSH_CONST {rev_d!r}")
+            if syn.kind == SynapseType.NMDA:
+                lines.append("NEW_SYNAPSE_NMDA_REV")
+            else:
+                lines.append("NEW_SYNAPSE_TAUS_REV")
         if not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")

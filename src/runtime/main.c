@@ -18,6 +18,9 @@ static void usage(FILE *out)
         "  soma_sim izh [opciones]\n"
         "  soma_sim two [opciones]\n"
         "  soma_sim network [opciones]\n"
+        "  soma_sim adex [opciones]\n"
+        "  soma_sim hh [opciones] (i-ext en uA/cm2)\n"
+        "  soma_sim multi [opciones]\n"
         "  soma_sim vm PROGRAMA.txt [DB]   VM de pila + memoria SQLite\n"
         "  soma_sim script-save DB NOMBRE PROGRAMA.txt  guardar script en BD\n"
         "  soma_sim script-run DB NOMBRE [TIMEOUT_S]    ejecutar script recuperado en sandbox (proceso hijo, BD solo lectura)\n"
@@ -78,6 +81,12 @@ static void usage(FILE *out)
         "  --i-ext-spread F dispersion de corriente por neurona (0.5)\n"
         "  --tau-spread F dispersion de tau_m por neurona (0.3)\n"
         "  --conductance-spread F dispersion de conductancia por sinapsis (0.5)\n"
+        "  --topology random|spatial|smallworld|scalefree|layered (random)\n"
+        "  --topo-param X sigma/beta/m/capas segun topologia (defecto de cada una)\n"
+        "  --dopamine F factor modulador STDP (1)\n"
+        "  --plasticity pairwise|triplet|bcm (pairwise)\n"
+        "  --homeo-target HZ homeostasis de umbral a tasa objetivo (0=off)\n"
+        "  --prune-period N poda estructural cada N pasos (0=off)\n"
         "  --tau-m/--v-rest/--v-thresh/--v-reset/--r-m params LIF base (20/-70/-55/-75/100)\n"
         "  --noise-sigma PA sigma de ruido gaussiano por paso (0)\n"
         "  --adapt-step PA adaptacion por spike en pA (0)\n"
@@ -285,11 +294,150 @@ static int cmd_izh(int argc, char **argv)
     return finish_output(out, to_stdout, spikes, "Izhikevich", duration, dt, out_path);
 }
 
+static int cmd_adex(int argc, char **argv)
+{
+    double tau_m = 20.0, v_rest = -70.0, v_thresh = -50.0, v_reset = -60.0;
+    double r_m = 100.0, delta_t = 2.0, tau_w = 30.0, a = 2.0, b = 60.0;
+    double i_ext = 250.0, duration = 100.0, dt = 0.1;
+    const char *out_path = "run.csv";
+    int spikes_only = 0;
+    for (int i = 2; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--duration") == 0) {
+            if (next_double(argc, argv, &i, arg, &duration) != 0) return 2;
+        } else if (strcmp(arg, "--dt") == 0) {
+            if (next_double(argc, argv, &i, arg, &dt) != 0) return 2;
+        } else if (strcmp(arg, "--i-ext") == 0) {
+            if (next_double(argc, argv, &i, arg, &i_ext) != 0) return 2;
+        } else if (strcmp(arg, "--spikes") == 0) {
+            spikes_only = 1;
+        } else if (strcmp(arg, "--tau-m") == 0) {
+            if (next_double(argc, argv, &i, arg, &tau_m) != 0) return 2;
+        } else if (strcmp(arg, "--v-rest") == 0) {
+            if (next_double(argc, argv, &i, arg, &v_rest) != 0) return 2;
+        } else if (strcmp(arg, "--v-thresh") == 0) {
+            if (next_double(argc, argv, &i, arg, &v_thresh) != 0) return 2;
+        } else if (strcmp(arg, "--v-reset") == 0) {
+            if (next_double(argc, argv, &i, arg, &v_reset) != 0) return 2;
+        } else if (strcmp(arg, "--r-m") == 0) {
+            if (next_double(argc, argv, &i, arg, &r_m) != 0) return 2;
+        } else if (strcmp(arg, "--delta-t") == 0) {
+            if (next_double(argc, argv, &i, arg, &delta_t) != 0) return 2;
+        } else if (strcmp(arg, "--tau-w") == 0) {
+            if (next_double(argc, argv, &i, arg, &tau_w) != 0) return 2;
+        } else if (strcmp(arg, "--a") == 0) {
+            if (next_double(argc, argv, &i, arg, &a) != 0) return 2;
+        } else if (strcmp(arg, "--b") == 0) {
+            if (next_double(argc, argv, &i, arg, &b) != 0) return 2;
+        } else if (strcmp(arg, "--out") == 0) {
+            if (next_string(argc, argv, &i, arg, &out_path) != 0) return 2;
+        } else {
+            fprintf(stderr, "error: opcion desconocida para adex: %s\n", arg);
+            return 2;
+        }
+    }
+    AdEx n;
+    adex_init(&n, tau_m, v_rest, v_thresh, v_reset, r_m, delta_t, tau_w, a, b);
+    n.i_ext = i_ext;
+    int to_stdout = 0;
+    FILE *out = open_output(out_path, &to_stdout);
+    if (out == 0) return 1;
+    int spikes = sim_run_adex_ex(out, &n, duration, dt, spikes_only);
+    return finish_output(out, to_stdout, spikes, "AdEx", duration, dt, out_path);
+}
+
+static int cmd_hh(int argc, char **argv)
+{
+    double i_ext = 10.0, duration = 200.0, dt = 0.1;
+    const char *out_path = "run.csv";
+    int spikes_only = 0;
+    for (int i = 2; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--duration") == 0) {
+            if (next_double(argc, argv, &i, arg, &duration) != 0) return 2;
+        } else if (strcmp(arg, "--dt") == 0) {
+            if (next_double(argc, argv, &i, arg, &dt) != 0) return 2;
+        } else if (strcmp(arg, "--i-ext") == 0) {
+            if (next_double(argc, argv, &i, arg, &i_ext) != 0) return 2;
+        } else if (strcmp(arg, "--spikes") == 0) {
+            spikes_only = 1;
+        } else if (strcmp(arg, "--out") == 0) {
+            if (next_string(argc, argv, &i, arg, &out_path) != 0) return 2;
+        } else {
+            fprintf(stderr, "error: opcion desconocida para hh: %s\n", arg);
+            return 2;
+        }
+    }
+    HodgkinHuxley n;
+    hh_init(&n);
+    n.i_ext = i_ext;
+    int to_stdout = 0;
+    FILE *out = open_output(out_path, &to_stdout);
+    if (out == 0) return 1;
+    int spikes = sim_run_hh_ex(out, &n, duration, dt, spikes_only);
+    return finish_output(out, to_stdout, spikes, "HodgkinHuxley", duration, dt, out_path);
+}
+
+static int cmd_multi(int argc, char **argv)
+{
+    double tau_m = 20.0, v_rest = -70.0, v_thresh = -55.0, v_reset = -75.0;
+    double r_m = 100.0, tau_d = 20.0, r_d = 100.0, g_c = 10.0;
+    double i_soma = 250.0, i_dend = 0.0, duration = 100.0, dt = 0.1;
+    const char *out_path = "run.csv";
+    int spikes_only = 0;
+    for (int i = 2; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--duration") == 0) {
+            if (next_double(argc, argv, &i, arg, &duration) != 0) return 2;
+        } else if (strcmp(arg, "--dt") == 0) {
+            if (next_double(argc, argv, &i, arg, &dt) != 0) return 2;
+        } else if (strcmp(arg, "--i-ext") == 0) {
+            if (next_double(argc, argv, &i, arg, &i_soma) != 0) return 2;
+        } else if (strcmp(arg, "--i-dend") == 0) {
+            if (next_double(argc, argv, &i, arg, &i_dend) != 0) return 2;
+        } else if (strcmp(arg, "--spikes") == 0) {
+            spikes_only = 1;
+        } else if (strcmp(arg, "--tau-m") == 0) {
+            if (next_double(argc, argv, &i, arg, &tau_m) != 0) return 2;
+        } else if (strcmp(arg, "--v-rest") == 0) {
+            if (next_double(argc, argv, &i, arg, &v_rest) != 0) return 2;
+        } else if (strcmp(arg, "--v-thresh") == 0) {
+            if (next_double(argc, argv, &i, arg, &v_thresh) != 0) return 2;
+        } else if (strcmp(arg, "--v-reset") == 0) {
+            if (next_double(argc, argv, &i, arg, &v_reset) != 0) return 2;
+        } else if (strcmp(arg, "--r-m") == 0) {
+            if (next_double(argc, argv, &i, arg, &r_m) != 0) return 2;
+        } else if (strcmp(arg, "--tau-d") == 0) {
+            if (next_double(argc, argv, &i, arg, &tau_d) != 0) return 2;
+        } else if (strcmp(arg, "--r-d") == 0) {
+            if (next_double(argc, argv, &i, arg, &r_d) != 0) return 2;
+        } else if (strcmp(arg, "--g-c") == 0) {
+            if (next_double(argc, argv, &i, arg, &g_c) != 0) return 2;
+        } else if (strcmp(arg, "--out") == 0) {
+            if (next_string(argc, argv, &i, arg, &out_path) != 0) return 2;
+        } else {
+            fprintf(stderr, "error: opcion desconocida para multi: %s\n", arg);
+            return 2;
+        }
+    }
+    Multi2 n;
+    multi2_init(&n, tau_m, v_rest, v_thresh, v_reset, r_m, tau_d, v_rest, r_d, g_c);
+    n.i_soma = i_soma;
+    n.i_dend = i_dend;
+    int to_stdout = 0;
+    FILE *out = open_output(out_path, &to_stdout);
+    if (out == 0) return 1;
+    int spikes = sim_run_multi2_ex(out, &n, duration, dt, spikes_only);
+    return finish_output(out, to_stdout, spikes, "Multi2", duration, dt, out_path);
+}
+
 static int cmd_two(int argc, char **argv)
 {
     PairConfig cfg;
     pair_config_default(&cfg);
     int conductance_set = 0;
+    int rev_set = 0;
+    int tau_set = 0;
     int spikes_only = 0;
     const char *out_path = "run.csv";
 
@@ -302,8 +450,16 @@ static int cmd_two(int argc, char **argv)
                 cfg.synapse_kind = SOMA_SYNAPSE_CHEMICAL;
             } else if (strcmp(kind, "basic") == 0) {
                 cfg.synapse_kind = SOMA_SYNAPSE_BASIC;
+            } else if (strcmp(kind, "nmda") == 0) {
+                cfg.synapse_kind = SOMA_SYNAPSE_NMDA;
+            } else if (strcmp(kind, "gabaa") == 0) {
+                cfg.synapse_kind = SOMA_SYNAPSE_GABAA;
+            } else if (strcmp(kind, "gabab") == 0) {
+                cfg.synapse_kind = SOMA_SYNAPSE_GABAB;
+            } else if (strcmp(kind, "electrical") == 0) {
+                cfg.synapse_kind = SOMA_SYNAPSE_ELECTRICAL;
             } else {
-                fprintf(stderr, "error: --kind debe ser 'chemical' o 'basic'\n");
+                fprintf(stderr, "error: --kind debe ser 'basic', 'chemical', 'nmda', 'gabaa', 'gabab' o 'electrical'\n");
                 return 2;
             }
         } else if (strcmp(arg, "--duration") == 0) {
@@ -341,10 +497,22 @@ static int cmd_two(int argc, char **argv)
             conductance_set = 1;
         } else if (strcmp(arg, "--reversal") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.reversal_mv) != 0) return 2;
+            rev_set = 1;
         } else if (strcmp(arg, "--tau-rise") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.tau_rise_ms) != 0) return 2;
+            tau_set = 1;
         } else if (strcmp(arg, "--tau-decay") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.tau_decay_ms) != 0) return 2;
+            tau_set = 1;
+        } else if (strcmp(arg, "--dopamine") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.dopamine) != 0) return 2;
+        } else if (strcmp(arg, "--plasticity") == 0) {
+            const char *pl = 0;
+            if (next_string(argc, argv, &i, arg, &pl) != 0) return 2;
+            if (strcmp(pl, "pairwise") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_PAIRWISE;
+            else if (strcmp(pl, "triplet") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_TRIPLET;
+            else if (strcmp(pl, "bcm") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_BCM;
+            else { fprintf(stderr, "error: --plasticity debe ser 'pairwise', 'triplet' o 'bcm'\n"); return 2; }
         } else if (strcmp(arg, "--spikes") == 0) {
             spikes_only = 1;
         } else if (strcmp(arg, "--out") == 0) {
@@ -355,6 +523,18 @@ static int cmd_two(int argc, char **argv)
         }
     }
 
+    /* Presets de subtipo chemical si el usuario no fijo esos parametros. */
+    if (cfg.synapse_kind == SOMA_SYNAPSE_NMDA && !tau_set) {
+        cfg.tau_rise_ms = 50.0;
+        cfg.tau_decay_ms = 100.0;
+    }
+    if (cfg.synapse_kind == SOMA_SYNAPSE_GABAA && !rev_set) {
+        cfg.reversal_mv = -80.0;
+    }
+    if (cfg.synapse_kind == SOMA_SYNAPSE_GABAB) {
+        if (!rev_set) cfg.reversal_mv = -90.0;
+        if (!tau_set) { cfg.tau_rise_ms = 50.0; cfg.tau_decay_ms = 100.0; }
+    }
     if (!conductance_set) {
         cfg.conductance_ns = (cfg.synapse_kind == SOMA_SYNAPSE_BASIC) ? 1000.0 : 50.0;
     }
@@ -366,7 +546,8 @@ static int cmd_two(int argc, char **argv)
         fprintf(stderr, "error: --delay y --conductance deben ser no negativos\n");
         return 2;
     }
-    if (cfg.synapse_kind == SOMA_SYNAPSE_CHEMICAL &&
+    if (cfg.synapse_kind >= SOMA_SYNAPSE_CHEMICAL &&
+        cfg.synapse_kind <= SOMA_SYNAPSE_GABAB &&
         (cfg.tau_rise_ms <= 0.0 || cfg.tau_decay_ms <= cfg.tau_rise_ms)) {
         fprintf(stderr, "error: la sinapsis quimica requiere tau_decay > tau_rise > 0\n");
         return 2;
@@ -400,6 +581,8 @@ static int cmd_network(int argc, char **argv)
     NetworkConfig cfg;
     network_config_default(&cfg);
     const char *out_path = "run_network.csv";
+    int rev_set = 0;
+    int tau_set = 0;
 
     for (int i = 2; i < argc; ++i) {
         const char *arg = argv[i];
@@ -423,8 +606,16 @@ static int cmd_network(int argc, char **argv)
                 cfg.synapse_kind = SOMA_SYNAPSE_CHEMICAL;
             } else if (strcmp(kind, "basic") == 0) {
                 cfg.synapse_kind = SOMA_SYNAPSE_BASIC;
+            } else if (strcmp(kind, "nmda") == 0) {
+                cfg.synapse_kind = SOMA_SYNAPSE_NMDA;
+            } else if (strcmp(kind, "gabaa") == 0) {
+                cfg.synapse_kind = SOMA_SYNAPSE_GABAA;
+            } else if (strcmp(kind, "gabab") == 0) {
+                cfg.synapse_kind = SOMA_SYNAPSE_GABAB;
+            } else if (strcmp(kind, "electrical") == 0) {
+                cfg.synapse_kind = SOMA_SYNAPSE_ELECTRICAL;
             } else {
-                fprintf(stderr, "error: --kind debe ser 'chemical' o 'basic'\n");
+                fprintf(stderr, "error: --kind debe ser 'basic', 'chemical', 'nmda', 'gabaa', 'gabab' o 'electrical'\n");
                 return 2;
             }
         } else if (strcmp(arg, "--duration") == 0) {
@@ -475,10 +666,43 @@ static int cmd_network(int argc, char **argv)
             if (next_double(argc, argv, &i, arg, &cfg.conductance_ns) != 0) return 2;
         } else if (strcmp(arg, "--reversal") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.reversal_mv) != 0) return 2;
+            rev_set = 1;
         } else if (strcmp(arg, "--tau-rise") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.tau_rise_ms) != 0) return 2;
+            tau_set = 1;
         } else if (strcmp(arg, "--tau-decay") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.tau_decay_ms) != 0) return 2;
+            tau_set = 1;
+        } else if (strcmp(arg, "--dopamine") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.dopamine) != 0) return 2;
+        } else if (strcmp(arg, "--plasticity") == 0) {
+            const char *pl = 0;
+            if (next_string(argc, argv, &i, arg, &pl) != 0) return 2;
+            if (strcmp(pl, "pairwise") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_PAIRWISE;
+            else if (strcmp(pl, "triplet") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_TRIPLET;
+            else if (strcmp(pl, "bcm") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_BCM;
+            else { fprintf(stderr, "error: --plasticity debe ser 'pairwise', 'triplet' o 'bcm'\n"); return 2; }
+        } else if (strcmp(arg, "--topology") == 0) {
+            const char *topo = 0;
+            if (next_string(argc, argv, &i, arg, &topo) != 0) return 2;
+            if (strcmp(topo, "random") == 0) cfg.topology = SOMA_TOPOLOGY_RANDOM;
+            else if (strcmp(topo, "spatial") == 0) cfg.topology = SOMA_TOPOLOGY_SPATIAL;
+            else if (strcmp(topo, "smallworld") == 0) cfg.topology = SOMA_TOPOLOGY_SMALLWORLD;
+            else if (strcmp(topo, "scalefree") == 0) cfg.topology = SOMA_TOPOLOGY_SCALE_FREE;
+            else if (strcmp(topo, "layered") == 0) cfg.topology = SOMA_TOPOLOGY_LAYERED;
+            else { fprintf(stderr, "error: --topology debe ser 'random', 'spatial', 'smallworld', 'scalefree' o 'layered'\n"); return 2; }
+        } else if (strcmp(arg, "--topo-param") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.topo_param) != 0) return 2;
+        } else if (strcmp(arg, "--homeo-target") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.homeo_target_hz) != 0) return 2;
+        } else if (strcmp(arg, "--homeo-eta") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.homeo_eta) != 0) return 2;
+        } else if (strcmp(arg, "--homeo-tau") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.homeo_tau_ms) != 0) return 2;
+        } else if (strcmp(arg, "--prune-period") == 0) {
+            if (next_long(argc, argv, &i, arg, &lv) != 0) return 2;
+            if (lv < 0) { fprintf(stderr, "error: --prune-period negativo\n"); return 2; }
+            cfg.prune_period_steps = lv;
         } else if (strcmp(arg, "--spikes") == 0) {
             /* La red siempre escribe eventos; se acepta por compatibilidad. */
         } else if (strcmp(arg, "--out") == 0) {
@@ -489,6 +713,18 @@ static int cmd_network(int argc, char **argv)
         }
     }
 
+    /* Presets de subtipo chemical si el usuario no fijo esos parametros. */
+    if (cfg.synapse_kind == SOMA_SYNAPSE_NMDA && !tau_set) {
+        cfg.tau_rise_ms = 50.0;
+        cfg.tau_decay_ms = 100.0;
+    }
+    if (cfg.synapse_kind == SOMA_SYNAPSE_GABAA && !rev_set) {
+        cfg.reversal_mv = -80.0;
+    }
+    if (cfg.synapse_kind == SOMA_SYNAPSE_GABAB) {
+        if (!rev_set) cfg.reversal_mv = -90.0;
+        if (!tau_set) { cfg.tau_rise_ms = 50.0; cfg.tau_decay_ms = 100.0; }
+    }
     if (cfg.connect_prob < 0.0 || cfg.connect_prob > 1.0) {
         fprintf(stderr, "error: --p debe estar entre 0 y 1\n");
         return 2;
@@ -507,7 +743,8 @@ static int cmd_network(int argc, char **argv)
         fprintf(stderr, "error: dispersiones fuera de rango (i-ext/conductance 0..0.95, tau 0..0.9)\n");
         return 2;
     }
-    if (cfg.synapse_kind == SOMA_SYNAPSE_CHEMICAL &&
+    if (cfg.synapse_kind >= SOMA_SYNAPSE_CHEMICAL &&
+        cfg.synapse_kind <= SOMA_SYNAPSE_GABAB &&
         (cfg.tau_rise_ms <= 0.0 || cfg.tau_decay_ms <= cfg.tau_rise_ms)) {
         fprintf(stderr, "error: la sinapsis quimica requiere tau_decay > tau_rise > 0\n");
         return 2;
@@ -693,6 +930,15 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "izh") == 0) {
         return cmd_izh(argc, argv);
+    }
+    if (strcmp(argv[1], "adex") == 0) {
+        return cmd_adex(argc, argv);
+    }
+    if (strcmp(argv[1], "hh") == 0) {
+        return cmd_hh(argc, argv);
+    }
+    if (strcmp(argv[1], "multi") == 0) {
+        return cmd_multi(argc, argv);
     }
     if (strcmp(argv[1], "two") == 0) {
         return cmd_two(argc, argv);

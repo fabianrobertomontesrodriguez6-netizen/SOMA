@@ -80,7 +80,7 @@ class Parser:
     }
 
     # Lista de keywords para neuronas
-    NEURON_KEYWORDS = {"neuron", "LIF", "Izhikevich"}
+    NEURON_KEYWORDS = {"neuron", "LIF", "Izhikevich", "AdEx", "HH", "Multi"}
     SYNAPSE_KEYWORDS = {"synapse"}
     NETWORK_KEYWORDS = {"network"}
     LAUNCH_KEYWORDS = {"launch"}
@@ -132,6 +132,30 @@ class Parser:
     # Parsing de neurona: formato NEURON tipo { params }
     # ------------------------------------------------------------------
 
+    # Unidades esperadas por parametro (analisis dimensional en compilacion).
+    EXPECTED_UNITS = {
+        "tau_m": "ms", "v_rest": "mV", "v_thresh": "mV", "v_reset": "mV",
+        "r_m": "MOhm", "i_ext": "pA", "conductance": "nS",
+        "reversal": "mV", "delay": "ms", "tau_rise": "ms", "tau_decay": "ms",
+        "inhibitory_fraction": None, "inhibitory_reversal": "mV",
+        "inhibitory_conductance": "nS", "inhibitory_delay": "ms",
+        "inhibitory_tau_rise": "ms", "inhibitory_tau_decay": "ms",
+        "delta_t": "ms", "tau_w": "ms", "a": "nS", "b": "pA",
+        "tau_d": "ms", "r_d": "MOhm", "g_c": "nS", "i_dend": "pA",
+        "duration": "ms", "dt": "ms", "inject": "pA",
+    }
+
+    def _consume_unit_checked(self, var_name, tok):
+        expected = self.EXPECTED_UNITS.get(var_name)
+        if self._peek() and self._peek().type == "UNIT":
+            unit_tok = self._consume("UNIT")
+            if expected is not None and unit_tok.value != expected:
+                raise SyntaxError(
+                    f"unidad invalida para {var_name}: se esperaba "
+                    f"{expected}, recibido {unit_tok.value}",
+                    unit_tok.line, unit_tok.column,
+                )
+
     def _parse_neuron(self) -> Neuron:
         """Parsea NEURON LIF { tau_m: 20ms, v_rest: -70mV, ... }"""
         # Ya consumimos NEURON (o LIF) en el caller; el próximo token es el tipo.
@@ -141,7 +165,8 @@ class Parser:
         # Consumir el tipo (LIF o Izhikevich)
         explicit_type = None
         tipo_tok = self._peek()
-        if tipo_tok.type == "KEYWORD" and tipo_tok.value in ("LIF", "Izhikevich"):
+        if tipo_tok.type == "KEYWORD" and tipo_tok.value in (
+                "LIF", "Izhikevich", "AdEx", "HH", "Multi"):
             explicit_type = tipo_tok.value
             self._consume("KEYWORD")
         # Si no hay tipo explícito, defaults a LIF (lo manejaremos después)
@@ -167,8 +192,7 @@ class Parser:
                     # Valor numérico con unit opcional
                     if self._peek() and self._peek().type == "NUMBER":
                         val = float(self._consume("NUMBER").value)
-                        if self._peek() and self._peek().type == "UNIT":
-                            self._consume("UNIT")
+                        self._consume_unit_checked(var_name, tok)
                         params[var_name] = val
                     else:
                         # Si no hay número, el parámetro toma un default interno
@@ -188,8 +212,7 @@ class Parser:
                     self._consume("COLON")
                     if self._peek() and self._peek().type == "NUMBER":
                         val = float(self._consume("NUMBER").value)
-                        if self._peek() and self._peek().type == "UNIT":
-                            self._consume("UNIT")
+                        self._consume_unit_checked(var_name, tok)
                         params[var_name] = val
                     else:
                         params[var_name] = True
@@ -203,10 +226,15 @@ class Parser:
         self._consume("RBRACE")
         
         # Determinar tipo de neurona: el explícito manda; si no, heurística.
-        if explicit_type == "Izhikevich":
-            ntype = NeuronType.IZHIKEVICH
-        elif explicit_type == "LIF":
-            ntype = NeuronType.LIF
+        _explicit_map = {
+            "Izhikevich": NeuronType.IZHIKEVICH,
+            "LIF": NeuronType.LIF,
+            "AdEx": NeuronType.ADEX,
+            "HH": NeuronType.HH,
+            "Multi": NeuronType.MULTI2,
+        }
+        if explicit_type in _explicit_map:
+            ntype = _explicit_map[explicit_type]
         elif "tau_m" not in params and "a" in params:
             ntype = NeuronType.IZHIKEVICH
         else:
@@ -228,8 +256,16 @@ class Parser:
         # Formato: SYNAPSE [basic|chemical] { params }
         kind = SynapseType.BASIC
         tok = self._peek()
-        if tok.type == "IDENT" and tok.value in ("basic", "chemical"):
-            kind = SynapseType.CHEMICAL if tok.value == "chemical" else SynapseType.BASIC
+        _kind_by_name = {
+            "basic": SynapseType.BASIC,
+            "chemical": SynapseType.CHEMICAL,
+            "nmda": SynapseType.NMDA,
+            "gabaa": SynapseType.GABAA,
+            "gabab": SynapseType.GABAB,
+            "electrical": SynapseType.ELECTRICAL,
+        }
+        if tok.type == "IDENT" and tok.value in _kind_by_name:
+            kind = _kind_by_name[tok.value]
             self._consume("IDENT")
             tok = self._peek()
 
@@ -251,8 +287,7 @@ class Parser:
                         self._consume("COLON")
                         if self._peek() and self._peek().type == "NUMBER":
                             val = float(self._consume("NUMBER").value)
-                            if self._peek() and self._peek().type == "UNIT":
-                                self._consume("UNIT")
+                            self._consume_unit_checked(var_name, tok)
                             params[var_name] = val
                         else:
                             params[var_name] = val
@@ -261,7 +296,23 @@ class Parser:
                 elif tok.type == "IDENT":
                     var_name = tok.value
                     self._consume("IDENT")
-                    params[var_name] = True
+                    nxt = self._peek()
+                    nxt2 = self._peek_at(1)
+                    if (nxt is not None and nxt.type == "COLON"
+                            and nxt2 is not None and nxt2.type == "IDENT"):
+                        # Parametro cadena: plasticity: triplet, topology: spatial
+                        self._consume("COLON")
+                        params[var_name] = self._consume("IDENT").value
+                    elif nxt is not None and nxt.type == "COLON":
+                        self._consume("COLON")
+                        if self._peek() and self._peek().type == "NUMBER":
+                            val = float(self._consume("NUMBER").value)
+                            self._consume_unit_checked(var_name, tok)
+                            params[var_name] = val
+                        else:
+                            params[var_name] = True
+                    else:
+                        params[var_name] = True
                 else:
                     self._consume()
             self._consume("RBRACE")
@@ -305,26 +356,46 @@ class Parser:
     # ------------------------------------------------------------------
 
     def _parse_launch(self) -> Launch:
-        """Parsea LAUNCH { duration 100 dt 0.1 } (':' entre clave y valor opcional)."""
+        """Parsea LAUNCH { duration 100 dt 0.1 solver euler mode spikes inject 250pA }"""
         self._expect("LBRACE")
         duration = 100.0
         dt = 0.1
+        solver = "euler"
+        mode = "full"
+        inject = None
+        record = None
         positional = []
 
         while self._peek() and self._peek().type != "RBRACE":
             tok = self._peek()
-            if tok.type == "KEYWORD" and tok.value in ("duration", "dt"):
+            if tok.type == "KEYWORD" and tok.value in ("duration", "dt", "inject"):
                 key = tok.value
                 self._consume("KEYWORD")
                 if self._peek() and self._peek().type == "COLON":
                     self._consume("COLON")
                 val = self._expect_number()
-                if self._peek() and self._peek().type == "UNIT":
-                    self._consume("UNIT")
+                self._consume_unit_checked(key, tok)
                 if key == "duration":
                     duration = val
-                else:
+                elif key == "dt":
                     dt = val
+                else:
+                    inject = val
+            elif tok.type == "KEYWORD" and tok.value in ("solver", "mode"):
+                key = tok.value
+                self._consume("KEYWORD")
+                if self._peek() and self._peek().type == "COLON":
+                    self._consume("COLON")
+                val_tok = self._expect("IDENT")
+                if key == "solver":
+                    solver = val_tok.value
+                else:
+                    mode = val_tok.value
+            elif tok.type == "KEYWORD" and tok.value == "record":
+                self._consume("KEYWORD")
+                if self._peek() and self._peek().type == "COLON":
+                    self._consume("COLON")
+                record = int(self._expect_number())
             elif tok.type == "NUMBER":
                 # Forma posicional heredada: LAUNCH { 100 0.1 }
                 positional.append(float(self._consume("NUMBER").value))
@@ -339,7 +410,8 @@ class Parser:
                 dt = positional[1]
 
         self._expect("RBRACE")
-        return Launch(duration_ms=duration, dt_ms=dt)
+        return Launch(duration_ms=duration, dt_ms=dt, solver=solver,
+                      mode=mode, inject_pa=inject, record=record)
 
 
     # ------------------------------------------------------------------

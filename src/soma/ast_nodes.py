@@ -5,10 +5,17 @@ from enum import Enum
 class NeuronType(Enum):
     LIF = "LIF"
     IZHIKEVICH = "Izhikevich"
+    ADEX = "AdEx"
+    HH = "HH"
+    MULTI2 = "Multi"
 
 class SynapseType(Enum):
     BASIC = "basic"
     CHEMICAL = "chemical"
+    NMDA = "nmda"
+    GABAA = "gabaa"
+    GABAB = "gabab"
+    ELECTRICAL = "electrical"
 
 @dataclass
 class Neuron:
@@ -33,6 +40,10 @@ class Network:
 class Launch:
     duration_ms: float = 100.0
     dt_ms: float = 0.1
+    solver: str = "euler"   # euler | midpoint (rk4 aun no soportado)
+    mode: str = "full"      # full | spikes
+    inject_pa: Optional[float] = None  # override de i_ext si se fija
+    record: Optional[int] = None       # monitorizar neurona (aun no soportado)
     kind: str = "pair"  # 'pair' o 'network'
     pre_neuron: Optional[str] = None
     post_neuron: Optional[str] = None

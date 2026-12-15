@@ -87,6 +87,7 @@ struct Vm {
     int session_version;
     char *session_brain;
     char *db_path;
+    double dopamine;
     int in_tx;
     double time_ms;
     sqlite3 *db;
@@ -195,6 +196,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
     if (vm == NULL) {
         return NULL;
     }
+    vm->dopamine = 1.0;
     const char *path = (db_path != NULL) ? db_path : ":memory:";
     int orc = readonly
         ? sqlite3_open_v2(path, &vm->db, VM_SQLITE_OPEN_READONLY, NULL)
@@ -1149,7 +1151,18 @@ static int vm_do_tick(Vm *vm, long steps)
             double vpost = vm->neuron_kind[post]
                                ? vm->izh_neurons[post].v
                                : vm->neurons[post].v;
-            if (vm->syn_is_basic[e]) {
+            if (vm->syn_is_basic[e] == 2) {
+                /* Gap junction: instantanea y bidireccional. */
+                int pre = vm->syn_pre[e];
+                double vpre = vm->neuron_kind[pre]
+                                  ? vm->izh_neurons[pre].v
+                                  : vm->neurons[pre].v;
+                double g = vm->basics[e].conductance;
+                vm->i_syn[post] += g * (vpre - vpost);
+                vm->i_syn[pre] += g * (vpost - vpre);
+                continue;
+            }
+            if (vm->syn_is_basic[e] == 1) {
                 double g = 0.0;
                 synapse_deliver(&vm->basics[e], t, &g);
                 if (g != 0.0) {
@@ -1184,18 +1197,23 @@ static int vm_do_tick(Vm *vm, long steps)
         for (int e = 0; e < vm->n_synapses; ++e) {
             int pre = vm->syn_pre[e];
             int post = vm->syn_post[e];
-            if (vm->syn_is_basic[e]) {
+            if (vm->syn_is_basic[e] == 2) {
+                continue; /* electrical: sin schedule ni STDP */
+            }
+            if (vm->syn_is_basic[e] == 1) {
                 if (vm->spiked[pre]) {
                     synapse_schedule(&vm->basics[e], t);
                 }
                 continue;
             }
             if (vm->spiked[post] && vm->last_pre[pre] >= 0.0) {
-                chemical_stdp(&vm->synapses[e], vm->last_pre[pre], t);
+                chemical_stdp_scaled(&vm->synapses[e], vm->last_pre[pre], t,
+                                     vm->dopamine);
             }
             if (vm->spiked[pre]) {
                 if (vm->last_post[post] >= 0.0) {
-                    chemical_stdp(&vm->synapses[e], t, vm->last_post[post]);
+                    chemical_stdp_scaled(&vm->synapses[e], t, vm->last_post[post],
+                                         vm->dopamine);
                 }
                 chemical_schedule(&vm->synapses[e], t);
             }
@@ -1722,6 +1740,78 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             vm->n_synapses++;
             break;
         }
+        case VM_NEW_SYNAPSE_GAP: {
+            double cond_d;
+            double post_d;
+            double pre_d;
+            if (vm_pop(vm, &cond_d) != 0 || vm_pop(vm, &post_d) != 0 ||
+                vm_pop(vm, &pre_d) != 0) {
+                return -1;
+            }
+            int pre = (int)pre_d;
+            int post = (int)post_d;
+            if (pre < 0 || pre >= vm->n_neurons ||
+                post < 0 || post >= vm->n_neurons) {
+                return vm_fail(vm, "indice de neurona fuera de rango");
+            }
+            if (cond_d < 0.0) {
+                return vm_fail(vm, "NEW_SYNAPSE_GAP con conductancia negativa");
+            }
+            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
+                return vm_fail(vm, "demasiadas sinapsis");
+            }
+            int e = vm->n_synapses;
+            synapse_init(&vm->basics[e], 0.0, cond_d, 0.0, post);
+            vm->syn_is_basic[e] = 2;
+            vm->syn_pre[e] = pre;
+            vm->syn_post[e] = post;
+            vm->n_synapses++;
+            break;
+        }
+        case VM_NEW_SYNAPSE_NMDA_REV: {
+            double rev_d;
+            double decay_d;
+            double rise_d;
+            double delay_d;
+            double cond_d;
+            double post_d;
+            double pre_d;
+            if (vm_pop(vm, &rev_d) != 0 || vm_pop(vm, &decay_d) != 0 ||
+                vm_pop(vm, &rise_d) != 0 || vm_pop(vm, &delay_d) != 0 ||
+                vm_pop(vm, &cond_d) != 0 || vm_pop(vm, &post_d) != 0 ||
+                vm_pop(vm, &pre_d) != 0) {
+                return -1;
+            }
+            int pre = (int)pre_d;
+            int post = (int)post_d;
+            if (pre < 0 || pre >= vm->n_neurons ||
+                post < 0 || post >= vm->n_neurons) {
+                return vm_fail(vm, "indice de neurona fuera de rango");
+            }
+            if (delay_d < 0.0 || cond_d < 0.0 || rise_d <= 0.0 ||
+                decay_d <= rise_d) {
+                return vm_fail(vm, "NEW_SYNAPSE_NMDA_REV con valores invalidos");
+            }
+            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
+                return vm_fail(vm, "demasiadas sinapsis");
+            }
+            int e = vm->n_synapses;
+            chemical_init(&vm->synapses[e], delay_d, cond_d, rise_d,
+                          decay_d, rev_d, post);
+            vm->synapses[e].nmda = 1;
+            vm->syn_is_basic[e] = 0;
+            vm->syn_pre[e] = pre;
+            vm->syn_post[e] = post;
+            vm->syn_decay_g[e] = exp(-VM_DT_MS / decay_d);
+            vm->syn_decay_rise[e] = exp(-VM_DT_MS / rise_d);
+            vm->syn_peak[e] = chemical_normalization_peak(&vm->synapses[e]);
+            vm->n_synapses++;
+            break;
+        }
+        case VM_SET_DOPAMINE:
+            if (vm_pop(vm, &a) != 0) return -1;
+            vm->dopamine = a;
+            break;
         case VM_MEM_LINK: {
             double weight;
             double e2_d;
@@ -1825,6 +1915,9 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"MEM_REPLAY", VM_MEM_REPLAY},
     {"NEW_SYNAPSE_BASIC_REV", VM_NEW_SYNAPSE_BASIC_REV},
     {"NEW_SYNAPSE_TAUS_REV", VM_NEW_SYNAPSE_TAUS_REV},
+    {"NEW_SYNAPSE_GAP", VM_NEW_SYNAPSE_GAP},
+    {"NEW_SYNAPSE_NMDA_REV", VM_NEW_SYNAPSE_NMDA_REV},
+    {"SET_DOPAMINE", VM_SET_DOPAMINE},
 };
 
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)

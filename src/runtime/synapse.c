@@ -67,6 +67,10 @@ void chemical_init(ChemicalSynapse *s, double delay, double conductance,
     s->target_id = target_id;
     s->g = 0.0;
     s->g_rise = 0.0;
+    s->nmda = 0;
+    s->r_pre = 0.0;
+    s->r_post = 0.0;
+    s->r_post2 = 0.0;
     s->pending_delivery_time = 0.0;
     s->pending_count = 0;
     s->pending_scheduled = 0;
@@ -183,6 +187,11 @@ double chemical_current_pa_peak(const ChemicalSynapse *s, double v_post_mv,
     if (g <= 0.0) {
         return 0.0;
     }
+    if (s->nmda) {
+        /* Bloqueo Mg2+ (Jahr & Stevens): B(V) con [Mg]=1 mM. */
+        double block = 1.0 / (1.0 + exp(-0.062 * v_post_mv) / 3.57);
+        g *= block;
+    }
     return g * (s->reversal - v_post_mv);
 }
 
@@ -200,6 +209,12 @@ double chemical_current_pa(const ChemicalSynapse *s, double v_post_mv)
 
 void chemical_stdp(ChemicalSynapse *s, double t_pre, double t_post)
 {
+    chemical_stdp_scaled(s, t_pre, t_post, 1.0);
+}
+
+void chemical_stdp_scaled(ChemicalSynapse *s, double t_pre, double t_post,
+                          double factor)
+{
     if (s == 0) {
         return;
     }
@@ -214,9 +229,9 @@ void chemical_stdp(ChemicalSynapse *s, double t_pre, double t_post)
      * dt > 0) potencia; anticausal (post antes que pre, dt < 0) deprime.
      * En el caso anticausal dt es negativo y exp(dt/tau_minus) < 1. */
     if (dt > 0.0) {
-        s->w += s->A_plus * exp(-dt / s->tau_plus);
+        s->w += factor * s->A_plus * exp(-dt / s->tau_plus);
     } else if (dt < 0.0) {
-        s->w -= s->A_minus * exp(dt / s->tau_minus);
+        s->w -= factor * s->A_minus * exp(dt / s->tau_minus);
     }
 
     /* Aplica límites duros de peso. */
@@ -226,6 +241,50 @@ void chemical_stdp(ChemicalSynapse *s, double t_pre, double t_post)
     if (s->w > s->w_max) {
         s->w = s->w_max;
     }
+}
+
+/* ----------------------- Triplet STDP (simplificado) ------------------- */
+
+void chemical_trace_decay(ChemicalSynapse *s, double dt)
+{
+    if (s == 0 || dt <= 0.0) return;
+    s->r_pre *= exp(-dt / s->tau_plus);
+    s->r_post *= exp(-dt / s->tau_minus);
+    s->r_post2 *= exp(-dt / 100.0); /* tau_slow del triplet */
+}
+
+static void chemical_clamp_w(ChemicalSynapse *s)
+{
+    if (s->w < s->w_min) s->w = s->w_min;
+    if (s->w > s->w_max) s->w = s->w_max;
+}
+
+void chemical_triplet_pre(ChemicalSynapse *s)
+{
+    if (s == 0) return;
+    s->w -= s->A_minus * s->r_post;
+    chemical_clamp_w(s);
+    s->r_pre = 1.0;
+}
+
+void chemical_triplet_post(ChemicalSynapse *s)
+{
+    if (s == 0) return;
+    /* El termino lento r_post2 hace que las rafagas post potencien mas
+     * que spikes aislados a igual emparejamiento pre (propiedad clave
+     * del triplet frente al pairwise). */
+    s->w += s->A_plus * s->r_pre * (1.0 + s->r_post2);
+    chemical_clamp_w(s);
+    s->r_post = 1.0;
+    s->r_post2 = 1.0;
+}
+
+void chemical_bcm_post(ChemicalSynapse *s, double r_pre,
+                       double activity_post, double theta)
+{
+    if (s == 0) return;
+    s->w += 0.001 * r_pre * activity_post * (activity_post - theta);
+    chemical_clamp_w(s);
 }
 
 /* ----------------------- Sinapsis basica STDP ------------------------ */

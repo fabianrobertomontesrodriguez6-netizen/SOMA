@@ -214,6 +214,89 @@ static void test_sim_csv_izh(void)
     fclose(f);
 }
 
+static void test_adex_adaptation(void)
+{
+    AdEx quiet;
+    adex_init(&quiet, 20.0, -70.0, -50.0, -60.0, 100.0, 2.0, 30.0, 2.0, 60.0);
+    quiet.i_ext = 0.0;
+    int spikes = 0;
+    for (int k = 1; k <= 1000; ++k) {
+        adex_integrate(&quiet, 0.1);
+        spikes += adex_check_spike(&quiet, (double)k * 0.1);
+    }
+    CHECK(spikes == 0);
+    CHECK(fabs(quiet.v + 70.0) < 0.01);
+
+    /* Misma neurona con b=0 dispara mas que con b=200 (adaptacion). */
+    int count_b0 = 0;
+    int count_b200 = 0;
+    AdEx n0;
+    AdEx n200;
+    adex_init(&n0, 20.0, -70.0, -50.0, -60.0, 100.0, 2.0, 30.0, 2.0, 0.0);
+    adex_init(&n200, 20.0, -70.0, -50.0, -60.0, 100.0, 2.0, 30.0, 2.0, 200.0);
+    n0.i_ext = 250.0;
+    n200.i_ext = 250.0;
+    for (int k = 1; k <= 1000; ++k) {
+        double t = (double)k * 0.1;
+        adex_integrate(&n0, 0.1);
+        count_b0 += adex_check_spike(&n0, t);
+        adex_integrate(&n200, 0.1);
+        count_b200 += adex_check_spike(&n200, t);
+    }
+    CHECK(count_b0 > 0);
+    CHECK(count_b200 < count_b0);
+}
+
+static void test_hh_rest_and_spikes(void)
+{
+    HodgkinHuxley rest;
+    hh_init(&rest);
+    rest.i_ext = 0.0;
+    int spikes = 0;
+    for (int k = 1; k <= 1000; ++k) {
+        hh_integrate(&rest, 0.1);
+        spikes += hh_check_spike(&rest, (double)k * 0.1);
+    }
+    CHECK(spikes == 0);
+    CHECK(fabs(rest.v + 65.0) < 1.0);
+
+    HodgkinHuxley n;
+    hh_init(&n);
+    n.i_ext = 10.0;
+    spikes = 0;
+    for (int k = 1; k <= 2000; ++k) {
+        hh_integrate(&n, 0.1);
+        spikes += hh_check_spike(&n, (double)k * 0.1);
+    }
+    CHECK(spikes >= 4);
+}
+
+static void test_multi2_soma_vs_dendrite(void)
+{
+    Multi2 soma;
+    multi2_init(&soma, 20.0, -70.0, -55.0, -75.0, 100.0,
+                20.0, -70.0, 100.0, 10.0);
+    soma.i_soma = 250.0;
+    int soma_spikes = 0;
+    for (int k = 1; k <= 1000; ++k) {
+        multi2_integrate(&soma, 0.1);
+        soma_spikes += multi2_check_spike(&soma, (double)k * 0.1);
+    }
+    CHECK(soma_spikes > 0);
+
+    Multi2 dend;
+    multi2_init(&dend, 20.0, -70.0, -55.0, -75.0, 100.0,
+                20.0, -70.0, 100.0, 10.0);
+    dend.i_dend = 250.0;
+    int dend_spikes = 0;
+    for (int k = 1; k <= 1000; ++k) {
+        multi2_integrate(&dend, 0.1);
+        dend_spikes += multi2_check_spike(&dend, (double)k * 0.1);
+    }
+    /* La entrada dendritica llega atenuada por el acoplamiento. */
+    CHECK(dend_spikes < soma_spikes);
+}
+
 int main(void)
 {
     test_lif_silent_without_current();
@@ -225,6 +308,9 @@ int main(void)
     test_izh_check_spike_direct();
     test_sim_csv_lif();
     test_sim_csv_izh();
+    test_adex_adaptation();
+    test_hh_rest_and_spikes();
+    test_multi2_soma_vs_dendrite();
 
     if (failures != 0) {
         fprintf(stderr, "%d test(s) fallaron\n", failures);

@@ -9,11 +9,18 @@ KEYWORDS = {
     "neuron": "NEURON",
     "LIF": "LIF_TYPE",
     "Izhikevich": "IZHI_TYPE",
+    "AdEx": "ADEX_TYPE",
+    "HH": "HH_TYPE",
+    "Multi": "MULTI_TYPE",
     "synapse": "SYNAPSE",
     "network": "NETWORK",
     "launch": "LAUNCH",
     "duration": "DURATION",
     "dt": "DT",
+    "solver": "SOLVER",
+    "mode": "MODE",
+    "inject": "INJECT",
+    "record": "RECORD",
     "tau_m": "TAU_M",
     "v_rest": "V_REST",
     "v_thresh": "V_THRESH",
@@ -35,7 +42,7 @@ KEYWORDS = {
 
 TOKEN_SPEC = [
     # Palabras clave (coinciden antes que IDENT por el orden en la lista)
-    ("KEYWORD",   r"(?:neuron|LIF|Izhikevich|synapse|network|launch|duration|dt|tau_m|v_rest|v_thresh|v_reset|r_m|i_ext|conductance|reversal|delay|tau_rise|tau_decay|inhibitory_fraction|inhibitory_reversal|inhibitory_conductance|inhibitory_delay|inhibitory_tau_rise|inhibitory_tau_decay)\b"),
+    ("KEYWORD",   r"(?:neuron|LIF|Izhikevich|AdEx|HH|Multi|synapse|network|launch|duration|dt|solver|mode|inject|record|tau_m|v_rest|v_thresh|v_reset|r_m|i_ext|conductance|reversal|delay|tau_rise|tau_decay|inhibitory_fraction|inhibitory_reversal|inhibitory_conductance|inhibitory_delay|inhibitory_tau_rise|inhibitory_tau_decay)\b"),
     ("NUMBER",    r"-?\d+\.?\d*"),
     ("UNIT",      r"(ms|mV|pA|nS|Hz|s|mM|MOhm)\b"),
     ("IDENT",     r"[A-Za-z_][A-Za-z0-9_]*"),

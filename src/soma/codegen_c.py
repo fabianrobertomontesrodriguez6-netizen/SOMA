@@ -11,6 +11,51 @@ from src.soma.ast_nodes import (
 # Ayudas de generación de C
 # ---------------------------------------------------------------------------
 
+_SYNAPSE_KIND_CONST = {
+    SynapseType.BASIC: "SOMA_SYNAPSE_BASIC",
+    SynapseType.CHEMICAL: "SOMA_SYNAPSE_CHEMICAL",
+    SynapseType.NMDA: "SOMA_SYNAPSE_NMDA",
+    SynapseType.GABAA: "SOMA_SYNAPSE_GABAA",
+    SynapseType.GABAB: "SOMA_SYNAPSE_GABAB",
+    SynapseType.ELECTRICAL: "SOMA_SYNAPSE_ELECTRICAL",
+}
+
+_PLASTICITY_CONST = {
+    "pairwise": "SOMA_PLASTICITY_PAIRWISE",
+    "triplet": "SOMA_PLASTICITY_TRIPLET",
+    "bcm": "SOMA_PLASTICITY_BCM",
+}
+
+_TOPOLOGY_CONST = {
+    "random": "SOMA_TOPOLOGY_RANDOM",
+    "spatial": "SOMA_TOPOLOGY_SPATIAL",
+    "smallworld": "SOMA_TOPOLOGY_SMALLWORLD",
+    "scalefree": "SOMA_TOPOLOGY_SCALE_FREE",
+    "layered": "SOMA_TOPOLOGY_LAYERED",
+}
+
+
+def _kind_const(kind):
+    try:
+        return _SYNAPSE_KIND_CONST[kind]
+    except KeyError:
+        raise ValueError(f"tipo de sinapsis no soportado: {kind!r}") from None
+
+
+def _plasticity_const(sp):
+    name = sp.get("plasticity", "pairwise")
+    try:
+        return _PLASTICITY_CONST[name]
+    except (KeyError, TypeError):
+        raise ValueError(f"plasticity no soportada: {name!r}") from None
+
+
+def _kind_tau_defaults(kind):
+    if kind in (SynapseType.NMDA, SynapseType.GABAB):
+        return 50.0, 100.0
+    return 0.5, 5.0
+
+
 def _c_identifier(name: str) -> str:
     """Devuelve un identificador C válido (saneamiento mínimo)."""
     out = []
@@ -81,6 +126,15 @@ class CodegenC:
 
     # --- main ---------------------------------------------------------------
 
+    def _spikes_flag(self) -> str:
+        return "1" if self.program.launch.mode == "spikes" else "0"
+
+    def _ext_or(self, params) -> float:
+        inject = self.program.launch.inject_pa
+        if inject is not None:
+            return float(inject)
+        return float(params.get("i_ext", 0.0))
+
     def _open_output(self, lines: list) -> None:
         out_name = _c_string(self.program.launch.output)
         lines.append(f"    FILE *out = fopen({out_name}, \"w\");")
@@ -101,11 +155,11 @@ class CodegenC:
             f"{_c_double(p.get('v_thresh', -55.0))}, "
             f"{_c_double(p.get('v_reset', -75.0))}, "
             f"{_c_double(p.get('r_m', 100.0))});",
-            f"    n.i_ext = {_c_double(p.get('i_ext', 0.0))};",
+            f"    n.i_ext = {_c_double(self._ext_or(p))};",
         ]
         self._open_output(lines)
         lines += [
-            "    int spikes = sim_run_lif(out, &n, SIM_DURATION, SIM_DT);",
+            f"    int spikes = sim_run_lif_ex(out, &n, SIM_DURATION, SIM_DT, {self._spikes_flag()});",
             "    fclose(out);",
             "    if (spikes < 0) {",
             "        return 1;",
@@ -133,11 +187,11 @@ class CodegenC:
             f"{_c_double(p.get('d', 8.0))});",
             f"    n.v = {_c_double(v0)};",
             f"    n.u = {_c_double(b * v0)};",
-            f"    n.i_ext = {_c_double(p.get('i_ext', 0.0))};",
+            f"    n.i_ext = {_c_double(self._ext_or(p))};",
         ]
         self._open_output(lines)
         lines += [
-            "    int spikes = sim_run_izh(out, &n, SIM_DURATION, SIM_DT);",
+            f"    int spikes = sim_run_izh_ex(out, &n, SIM_DURATION, SIM_DT, {self._spikes_flag()});",
             "    fclose(out);",
             "    if (spikes < 0) {",
             "        return 1;",
@@ -149,14 +203,101 @@ class CodegenC:
         ]
         return lines
 
+    def _main_single_adex(self, neuron) -> list:
+        p = neuron.params
+        lines = [
+            "int main(void)",
+            "{",
+            "    AdEx n;",
+            "    adex_init(&n, "
+            f"{_c_double(p.get('tau_m', 20.0))}, "
+            f"{_c_double(p.get('v_rest', -70.0))}, "
+            f"{_c_double(p.get('v_thresh', -50.0))}, "
+            f"{_c_double(p.get('v_reset', -60.0))}, "
+            f"{_c_double(p.get('r_m', 100.0))}, "
+            f"{_c_double(p.get('delta_t', 2.0))}, "
+            f"{_c_double(p.get('tau_w', 30.0))}, "
+            f"{_c_double(p.get('a', 2.0))}, "
+            f"{_c_double(p.get('b', 60.0))});",
+            f"    n.i_ext = {_c_double(self._ext_or(p))};",
+        ]
+        self._open_output(lines)
+        lines += [
+            f"    int spikes = sim_run_adex_ex(out, &n, SIM_DURATION, SIM_DT, {self._spikes_flag()});",
+            "    fclose(out);",
+            "    if (spikes < 0) {",
+            "        return 1;",
+            "    }",
+            "    printf(\"AdEx: %d spikes\\n\", spikes);",
+            "    return 0;",
+            "}",
+            "",
+        ]
+        return lines
+
+    def _main_single_hh(self, neuron) -> list:
+        p = neuron.params
+        lines = [
+            "int main(void)",
+            "{",
+            "    HodgkinHuxley n;",
+            "    hh_init(&n);",
+            f"    n.i_ext = {_c_double(self._ext_or(p))};",
+        ]
+        self._open_output(lines)
+        lines += [
+            f"    int spikes = sim_run_hh_ex(out, &n, SIM_DURATION, SIM_DT, {self._spikes_flag()});",
+            "    fclose(out);",
+            "    if (spikes < 0) {",
+            "        return 1;",
+            "    }",
+            "    printf(\"HodgkinHuxley: %d spikes\\n\", spikes);",
+            "    return 0;",
+            "}",
+            "",
+        ]
+        return lines
+
+    def _main_single_multi(self, neuron) -> list:
+        p = neuron.params
+        lines = [
+            "int main(void)",
+            "{",
+            "    Multi2 n;",
+            "    multi2_init(&n, "
+            f"{_c_double(p.get('tau_m', 20.0))}, "
+            f"{_c_double(p.get('v_rest', -70.0))}, "
+            f"{_c_double(p.get('v_thresh', -55.0))}, "
+            f"{_c_double(p.get('v_reset', -75.0))}, "
+            f"{_c_double(p.get('r_m', 100.0))}, "
+            f"{_c_double(p.get('tau_d', 20.0))}, "
+            f"{_c_double(p.get('v_rest_d', p.get('v_rest', -70.0)))}, "
+            f"{_c_double(p.get('r_d', 100.0))}, "
+            f"{_c_double(p.get('g_c', 10.0))});",
+            f"    n.i_soma = {_c_double(self._ext_or(p))};",
+            f"    n.i_dend = {_c_double(p.get('i_dend', 0.0))};",
+        ]
+        self._open_output(lines)
+        lines += [
+            f"    int spikes = sim_run_multi2_ex(out, &n, SIM_DURATION, SIM_DT, {self._spikes_flag()});",
+            "    fclose(out);",
+            "    if (spikes < 0) {",
+            "        return 1;",
+            "    }",
+            "    printf(\"Multi2: %d spikes\\n\", spikes);",
+            "    return 0;",
+            "}",
+            "",
+        ]
+        return lines
+
     def _main_pair(self, pre, post, synapse) -> list:
         sp = synapse.params
-        if synapse.kind == SynapseType.CHEMICAL:
-            kind_const = "SOMA_SYNAPSE_CHEMICAL"
-        elif synapse.kind == SynapseType.BASIC:
-            kind_const = "SOMA_SYNAPSE_BASIC"
-        else:  # pragma: no cover - enum cerrado
-            raise ValueError(f"tipo de sinapsis no soportado: {synapse.kind!r}")
+        kind_const = _kind_const(synapse.kind)
+        synapse_kind_for_taus = synapse.kind
+        rise_d, decay_d = _kind_tau_defaults(synapse.kind)
+        rev_d = {SynapseType.GABAA: -80.0, SynapseType.GABAB: -90.0}.get(
+            synapse.kind, 0.0)
 
         lines = [
             "int main(void)",
@@ -165,7 +306,7 @@ class CodegenC:
             "    pair_config_default(&cfg);",
             "    cfg.duration_ms = SIM_DURATION;",
             "    cfg.dt_ms = SIM_DT;",
-            f"    cfg.pre_i_ext = {_c_double(pre.params.get('i_ext', 0.0))};",
+            f"    cfg.pre_i_ext = {_c_double(self._ext_or(pre.params))};",
             f"    cfg.post_i_ext = {_c_double(post.params.get('i_ext', 0.0))};",
         ]
         for role, neuron in (("pre", pre), ("post", post)):
@@ -180,18 +321,23 @@ class CodegenC:
         lines += [
             f"    cfg.delay_ms = {_c_double(sp.get('delay', 5.0))};",
             f"    cfg.conductance_ns = {_c_double(sp.get('conductance', 50.0))};",
-            f"    cfg.reversal_mv = {_c_double(sp.get('reversal', 0.0))};",
+            f"    cfg.reversal_mv = {_c_double(sp.get('reversal', rev_d))};",
         ]
-        if kind_const == "SOMA_SYNAPSE_CHEMICAL":
+        if synapse_kind_for_taus in (SynapseType.CHEMICAL, SynapseType.NMDA,
+                                     SynapseType.GABAA, SynapseType.GABAB):
             lines += [
-                f"    cfg.tau_rise_ms = {_c_double(sp.get('tau_rise', 0.5))};",
-                f"    cfg.tau_decay_ms = {_c_double(sp.get('tau_decay', 5.0))};",
+                f"    cfg.tau_rise_ms = {_c_double(sp.get('tau_rise', rise_d))};",
+                f"    cfg.tau_decay_ms = {_c_double(sp.get('tau_decay', decay_d))};",
             ]
         lines.append(f"    cfg.synapse_kind = {kind_const};")
+        lines.append(
+            f"    cfg.dopamine = {_c_double(sp.get('dopamine', 1.0))};")
+        lines.append(
+            f"    cfg.plasticity_mode = {_plasticity_const(sp)};")
         self._open_output(lines)
         lines += [
             "    PairResult res;",
-            "    int rc = sim_run_pair(out, &cfg, &res);",
+            f"    int rc = sim_run_pair_ex(out, &cfg, &res, {self._spikes_flag()});",
             "    fclose(out);",
             "    if (rc != 0) {",
             "        return 1;",
@@ -209,10 +355,17 @@ class CodegenC:
 
     def _main_network(self, neurons, synapse) -> list:
         sp = synapse.params if synapse is not None else {}
-        if synapse is not None and synapse.kind == SynapseType.CHEMICAL:
-            kind_const = "SOMA_SYNAPSE_CHEMICAL"
+        if synapse is not None:
+            kind_const = _kind_const(synapse.kind)
+            synapse_kind_for_taus = synapse.kind
+            rise_d, decay_d = _kind_tau_defaults(synapse.kind)
+            rev_d = {SynapseType.GABAA: -80.0,
+                     SynapseType.GABAB: -90.0}.get(synapse.kind, 0.0)
         else:
             kind_const = "SOMA_SYNAPSE_BASIC"
+            synapse_kind_for_taus = SynapseType.BASIC
+            rise_d, decay_d = 0.5, 5.0
+            rev_d = 0.0
 
         lines = [
             "int main(void)",
@@ -224,7 +377,7 @@ class CodegenC:
             "    cfg.dt_ms = SIM_DT;",
             # La red del runtime usa parametros LIF base y una unica
             # corriente externa: los de la primera neurona declarada.
-            f"    cfg.i_ext_pa = {_c_double(neurons[0].params.get('i_ext', 0.0))};",
+            f"    cfg.i_ext_pa = {_c_double(self._ext_or(neurons[0].params))};",
             f"    cfg.lif_params.tau_m = {_c_double(neurons[0].params.get('tau_m', 20.0))};",
             f"    cfg.lif_params.v_rest = {_c_double(neurons[0].params.get('v_rest', -70.0))};",
             f"    cfg.lif_params.v_thresh = {_c_double(neurons[0].params.get('v_thresh', -55.0))};",
@@ -232,14 +385,19 @@ class CodegenC:
             f"    cfg.lif_params.r_m = {_c_double(neurons[0].params.get('r_m', 100.0))};",
             f"    cfg.delay_ms = {_c_double(sp.get('delay', 5.0))};",
             f"    cfg.conductance_ns = {_c_double(sp.get('conductance', 50.0))};",
-            f"    cfg.reversal_mv = {_c_double(sp.get('reversal', 0.0))};",
+            f"    cfg.reversal_mv = {_c_double(sp.get('reversal', rev_d))};",
         ]
-        if kind_const == "SOMA_SYNAPSE_CHEMICAL":
+        if synapse_kind_for_taus in (SynapseType.CHEMICAL, SynapseType.NMDA,
+                                     SynapseType.GABAA, SynapseType.GABAB):
             lines += [
-                f"    cfg.tau_rise_ms = {_c_double(sp.get('tau_rise', 0.5))};",
-                f"    cfg.tau_decay_ms = {_c_double(sp.get('tau_decay', 5.0))};",
+                f"    cfg.tau_rise_ms = {_c_double(sp.get('tau_rise', rise_d))};",
+                f"    cfg.tau_decay_ms = {_c_double(sp.get('tau_decay', decay_d))};",
             ]
         lines.append(f"    cfg.synapse_kind = {kind_const};")
+        lines.append(
+            f"    cfg.dopamine = {_c_double(sp.get('dopamine', 1.0))};")
+        lines.append(
+            f"    cfg.plasticity_mode = {_plasticity_const(sp)};")
         lines += [
             f"    cfg.inhibitory_fraction = {_c_double(sp.get('inhibitory_fraction', 0.2))};",
             f"    cfg.inhibitory_reversal_mv = {_c_double(sp.get('inhibitory_reversal', -80.0))};",
@@ -247,6 +405,17 @@ class CodegenC:
             f"    cfg.inhibitory_delay_ms = {_c_double(sp.get('inhibitory_delay', 2.0))};",
             f"    cfg.inhibitory_tau_rise_ms = {_c_double(sp.get('inhibitory_tau_rise', 0.3))};",
             f"    cfg.inhibitory_tau_decay_ms = {_c_double(sp.get('inhibitory_tau_decay', 3.0))};",
+        ]
+        topo_name = sp.get("topology", "random")
+        if topo_name not in _TOPOLOGY_CONST:
+            raise ValueError(f"topology no soportada: {topo_name!r}")
+        lines += [
+            f"    cfg.topology = {_TOPOLOGY_CONST[topo_name]};",
+            f"    cfg.topo_param = {_c_double(sp.get('topo_param', 0.0))};",
+            f"    cfg.homeo_target_hz = {_c_double(sp.get('homeo_target_hz', 0.0))};",
+            f"    cfg.homeo_eta = {_c_double(sp.get('homeo_eta', 0.1))};",
+            f"    cfg.homeo_tau_ms = {_c_double(sp.get('homeo_tau', 1000.0))};",
+            f"    cfg.prune_period_steps = {int(sp.get('prune_period', 0))};",
         ]
         # Redes de ejemplo pequenas: totalmente conectadas salvo orden.
         default_prob = 1.0 if len(neurons) <= 10 else 0.01
@@ -277,6 +446,21 @@ class CodegenC:
                 "las sentencias del cuerpo (pensar/recordar/...) aun no "
                 "estan en la via C: ejecuta con `soma vmrun` (via VM)"
             )
+        if program.launch.record is not None:
+            raise ValueError(
+                "launch record aun no soportado en la via C "
+                "(monitor de voltaje pendiente)"
+            )
+        if program.launch.solver not in ("euler", "midpoint"):
+            raise ValueError(
+                f"solver no soportado en la via C: {program.launch.solver!r} "
+                "(usa euler o midpoint)"
+            )
+        if program.launch.mode not in ("full", "spikes"):
+            raise ValueError(
+                f"mode no soportado en launch: {program.launch.mode!r} "
+                "(usa full o spikes)"
+            )
 
         neurons = program.neurons
         synapses = program.synapses
@@ -300,6 +484,12 @@ class CodegenC:
                 body = self._main_single_lif(neuron)
             elif neuron.type == NeuronType.IZHIKEVICH:
                 body = self._main_single_izh(neuron)
+            elif neuron.type == NeuronType.ADEX:
+                body = self._main_single_adex(neuron)
+            elif neuron.type == NeuronType.HH:
+                body = self._main_single_hh(neuron)
+            elif neuron.type == NeuronType.MULTI2:
+                body = self._main_single_multi(neuron)
             else:  # pragma: no cover - enum cerrado
                 raise ValueError(f"tipo de neurona no soportado: {neuron.type!r}")
         elif (

@@ -1,0 +1,16 @@
+neuron AdEx {
+    tau_m: 20ms
+    v_rest: -70mV
+    v_thresh: -50mV
+    v_reset: -60mV
+    r_m: 100MOhm
+    delta_t: 2ms
+    tau_w: 30ms
+    a: 2nS
+    b: 60pA
+    i_ext: 250pA
+}
+launch {
+    duration 100
+    dt 0.1
+}
