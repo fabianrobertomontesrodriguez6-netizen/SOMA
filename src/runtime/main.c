@@ -89,6 +89,7 @@ static void usage(FILE *out)
         "  --homeo-target HZ homeostasis de umbral a tasa objetivo (0=off)\n"
         "  --prune-period N poda estructural cada N pasos (0=off)\n"
         "  --record IDX   traza time_ms,v_mv de la neurona IDX (defecto: eventos)\n"
+        "  --event        kernel dirigido por eventos (quimica LIF pairwise)\n"
         "  --tau-m/--v-rest/--v-thresh/--v-reset/--r-m params LIF base (20/-70/-55/-75/100)\n"
         "  --noise-sigma PA sigma de ruido gaussiano por paso (0)\n"
         "  --corr-noise-frac F fraccion de varianza de ruido compartida (0)\n"
@@ -742,6 +743,8 @@ static int cmd_network(int argc, char **argv)
                 return 2;
             }
             cfg.record_idx = (int)lv;
+        } else if (strcmp(arg, "--event") == 0) {
+            cfg.event_driven = 1;
         } else if (strcmp(arg, "--spikes") == 0) {
             /* La red siempre escribe eventos; se acepta por compatibilidad. */
         } else if (strcmp(arg, "--out") == 0) {

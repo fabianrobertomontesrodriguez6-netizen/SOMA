@@ -527,6 +527,7 @@ void network_config_default(NetworkConfig *cfg)
     cfg->dopamine = 1.0;
     cfg->plasticity_mode = SOMA_PLASTICITY_PAIRWISE;
     cfg->solver = SOMA_SOLVER_EULER;
+    cfg->event_driven = 0;
     cfg->topology = SOMA_TOPOLOGY_RANDOM;
     cfg->topo_param = 0.0;
     cfg->homeo_target_hz = 0.0;
@@ -642,6 +643,222 @@ static int net_push_edge(int **pre_io, int **post_io,
     return 0;
 }
 
+/* ---- Kernel dirigido por eventos (sim_run_network, event_driven) ----
+ * Evaluacion perezosa: el voltaje de cada neurona y la conductancia de
+ * cada sinapsis solo se materializan cuando algo los toca, avanzando
+ * con la exponencial exacta de su ventana congelada (veq/tau_eff del
+ * ultimo recalculo). Los spikes se predicen analiticamente con la
+ * conductancia congelada en el ultimo recalculo; un recálculo acotado
+ * (ventana maxima de 10*dt sobre neuronas con entrada activa) acota
+ * el error de esa congelacion. Solo quimica LIF pairwise (la
+ * validacion de sim_run_network rechaza el resto de modos). */
+typedef struct {
+    double t;
+    int idx; /* sinapsis (heap de entregas) o neurona (heap de spikes) */
+    int ver; /* version de la prediccion (solo heap de spikes) */
+} NetEvItem;
+
+static int net_ev_less(const NetEvItem *a, const NetEvItem *b)
+{
+    if (a->t != b->t) return a->t < b->t;
+    if (a->idx != b->idx) return a->idx < b->idx;
+    return a->ver < b->ver;
+}
+
+static int net_ev_push(NetEvItem **arr, size_t *n, size_t *cap,
+                       NetEvItem it)
+{
+    if (*n == *cap) {
+        size_t new_cap = (*cap == 0) ? 1024 : (*cap) * 2;
+        NetEvItem *new_arr = (NetEvItem *)realloc(*arr,
+                                                  new_cap * sizeof(NetEvItem));
+        if (new_arr == NULL) return -1;
+        *arr = new_arr;
+        *cap = new_cap;
+    }
+    size_t i = (*n)++;
+    (*arr)[i] = it;
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        if (!net_ev_less(&(*arr)[i], &(*arr)[parent])) break;
+        NetEvItem tmp = (*arr)[i];
+        (*arr)[i] = (*arr)[parent];
+        (*arr)[parent] = tmp;
+        i = parent;
+    }
+    return 0;
+}
+
+static int net_ev_pop(NetEvItem **arr, size_t *n, NetEvItem *out)
+{
+    if (*n == 0) return -1;
+    *out = (*arr)[0];
+    (*arr)[0] = (*arr)[*n - 1];
+    (*n)--;
+    size_t i = 0;
+    for (;;) {
+        size_t l = 2 * i + 1;
+        size_t r = l + 1;
+        size_t smallest = i;
+        if (l < *n && net_ev_less(&(*arr)[l], &(*arr)[smallest])) {
+            smallest = l;
+        }
+        if (r < *n && net_ev_less(&(*arr)[r], &(*arr)[smallest])) {
+            smallest = r;
+        }
+        if (smallest == i) break;
+        NetEvItem tmp = (*arr)[i];
+        (*arr)[i] = (*arr)[smallest];
+        (*arr)[smallest] = tmp;
+        i = smallest;
+    }
+    return 0;
+}
+
+typedef struct {
+    const NetworkConfig *cfg;
+    LIF *neurons;
+    ChemicalSynapse *chems;
+    const unsigned char *syn_inhib;
+    const long *in_start;
+    const long *in_ids;
+    double chem_peak;
+    double chem_peak_inh;
+    double *v_last;    /* ultimo t de evaluacion por neurona */
+    double *veq;       /* equilibrio congelado por neurona */
+    double *tau_eff;   /* tau efectiva congelada por neurona */
+    double *next_spike;
+    double *last_g;    /* G total en el ultimo recalculo */
+    int *ver;
+    double *syn_last;  /* ultimo t de decaimiento por sinapsis */
+    NetEvItem *spike_heap;
+    size_t spike_n;
+    size_t spike_cap;
+    int oom;
+} NetEvCtx;
+
+static void net_ev_eval_v(NetEvCtx *ctx, int i, double t)
+{
+    if (t <= ctx->v_last[i]) return;
+    double f = exp(-(t - ctx->v_last[i]) / ctx->tau_eff[i]);
+    LIF *n = &ctx->neurons[i];
+    n->v = ctx->veq[i] + (n->v - ctx->veq[i]) * f;
+    ctx->v_last[i] = t;
+}
+
+static void net_ev_eval_syn(NetEvCtx *ctx, long e, double t)
+{
+    double d = t - ctx->syn_last[e];
+    if (d <= 0.0) return;
+    ChemicalSynapse *s = &ctx->chems[e];
+    double tau_d = ctx->syn_inhib[e] ? ctx->cfg->inhibitory_tau_decay_ms
+                                     : ctx->cfg->tau_decay_ms;
+    double tau_r = ctx->syn_inhib[e] ? ctx->cfg->inhibitory_tau_rise_ms
+                                     : ctx->cfg->tau_rise_ms;
+    s->g *= exp(-d / tau_d);
+    s->g_rise *= exp(-d / tau_r);
+    ctx->syn_last[e] = t;
+}
+
+static double net_ev_geff(NetEvCtx *ctx, long e)
+{
+    ChemicalSynapse *s = &ctx->chems[e];
+    double peak = ctx->syn_inhib[e] ? ctx->chem_peak_inh : ctx->chem_peak;
+    if (peak <= 0.0) return 0.0;
+    double geff = s->conductance * (s->w / 0.5) *
+                  (s->g - s->g_rise) / peak;
+    return geff > 0.0 ? geff : 0.0;
+}
+
+/* Recalcula equilibrio y prediccion de spike de la neurona i en t. */
+static void net_ev_recompute(NetEvCtx *ctx, int i, double t)
+{
+    const NetworkConfig *cfg = ctx->cfg;
+    LIF *n = &ctx->neurons[i];
+    net_ev_eval_v(ctx, i, t);
+    double G = 0.0;
+    double GE = 0.0;
+    for (long ix = ctx->in_start[i]; ix < ctx->in_start[i + 1]; ++ix) {
+        long e = ctx->in_ids[ix];
+        net_ev_eval_syn(ctx, e, t);
+        double geff = net_ev_geff(ctx, e);
+        G += geff;
+        GE += geff * ctx->chems[e].reversal;
+    }
+    double r_e3 = n->r_m * 1e-3;
+    double denom = 1.0 + r_e3 * G;
+    ctx->veq[i] = (n->v_rest + r_e3 * (n->i_ext + GE)) / denom;
+    ctx->tau_eff[i] = n->tau_m / denom;
+    ctx->v_last[i] = t;
+    ctx->last_g[i] = G;
+    ctx->ver[i]++;
+    ctx->next_spike[i] = INFINITY;
+    if (ctx->veq[i] > n->v_thresh && n->v < n->v_thresh) {
+        double ts = t + ctx->tau_eff[i] *
+                      log((ctx->veq[i] - n->v) /
+                          (ctx->veq[i] - n->v_thresh));
+        /* Iteracion con decaimiento: reevaluar G en ts (copias
+         * decaidas, sin mutar syn_last) y extender la prediccion si
+         * el equilibrio decaido ya no cruza o cruza mas tarde. */
+        for (int iter = 0; iter < 3 && isfinite(ts) && ts > t; ++iter) {
+            double G2 = 0.0;
+            double GE2 = 0.0;
+            for (long ix = ctx->in_start[i]; ix < ctx->in_start[i + 1];
+                 ++ix) {
+                long e = ctx->in_ids[ix];
+                ChemicalSynapse *s = &ctx->chems[e];
+                double d = ts - ctx->syn_last[e];
+                double tau_d = ctx->syn_inhib[e]
+                    ? cfg->inhibitory_tau_decay_ms : cfg->tau_decay_ms;
+                double tau_r = ctx->syn_inhib[e]
+                    ? cfg->inhibitory_tau_rise_ms : cfg->tau_rise_ms;
+                double g_ts = d > 0.0 ? s->g * exp(-d / tau_d) : s->g;
+                double gr_ts = d > 0.0 ? s->g_rise * exp(-d / tau_r)
+                                       : s->g_rise;
+                double peak = ctx->syn_inhib[e] ? ctx->chem_peak_inh
+                                                : ctx->chem_peak;
+                if (peak <= 0.0) continue;
+                double geff = s->conductance * (s->w / 0.5) *
+                              (g_ts - gr_ts) / peak;
+                if (geff <= 0.0) continue;
+                G2 += geff;
+                GE2 += geff * s->reversal;
+            }
+            double denom2 = 1.0 + r_e3 * G2;
+            double veq2 = (n->v_rest + r_e3 * (n->i_ext + GE2)) / denom2;
+            if (veq2 <= n->v_thresh) {
+                ts = INFINITY;
+                break;
+            }
+            double tau2 = n->tau_m / denom2;
+            double v_ts = ctx->veq[i] + (n->v - ctx->veq[i]) *
+                          exp(-(ts - t) / ctx->tau_eff[i]);
+            if (v_ts >= n->v_thresh) break; /* ya cruza en ts */
+            double ts2 = ts + tau2 * log((veq2 - v_ts) /
+                                         (veq2 - n->v_thresh));
+            if (!(ts2 > ts)) break;
+            ts = ts2;
+        }
+        /* ISI minimo = dt (como el chequeo por paso del tick). */
+        if (isfinite(ts) && n->t_last_spike >= 0.0 &&
+            ts < n->t_last_spike + cfg->dt_ms) {
+            ts = n->t_last_spike + cfg->dt_ms;
+        }
+        if (ts > t && isfinite(ts)) {
+            ctx->next_spike[i] = ts;
+            NetEvItem it;
+            it.t = ts;
+            it.idx = i;
+            it.ver = ctx->ver[i];
+            if (net_ev_push(&ctx->spike_heap, &ctx->spike_n,
+                            &ctx->spike_cap, it) != 0) {
+                ctx->oom = 1;
+            }
+        }
+    }
+    (void)cfg;
+}
+
 int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
 {
     if (out == 0 || cfg == 0) {
@@ -689,6 +906,20 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     if (n_inhib > n) n_inhib = n;
     const int chemical = (cfg->synapse_kind >= SOMA_SYNAPSE_CHEMICAL &&
                           cfg->synapse_kind <= SOMA_SYNAPSE_GABAB);
+    /* El kernel de eventos cubre hoy quimica LIF pairwise en estado
+     * puro; el resto de modos se rechaza explicito (no se simula en
+     * silencio con otra semantica). */
+    if (cfg->event_driven &&
+        !(cfg->synapse_kind != SOMA_SYNAPSE_BASIC &&
+          cfg->synapse_kind != SOMA_SYNAPSE_NMDA &&
+          cfg->synapse_kind != SOMA_SYNAPSE_ELECTRICAL &&
+          cfg->plasticity_mode == SOMA_PLASTICITY_PAIRWISE &&
+          cfg->solver == SOMA_SOLVER_EULER &&
+          cfg->noise_sigma_pa == 0.0 && cfg->adapt_step_pa == 0.0 &&
+          cfg->homeo_target_hz == 0.0 && cfg->prune_period_steps == 0 &&
+          cfg->record_idx < 0)) {
+        return -1;
+    }
     long steps = sim_steps(cfg->duration_ms, cfg->dt_ms);
 
     LIF *neurons = NULL;
@@ -1027,6 +1258,204 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     }
     long total_spikes = 0;
 
+    if (cfg->event_driven) {
+        NetEvCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.cfg = cfg;
+        ctx.neurons = neurons;
+        ctx.chems = chems;
+        ctx.syn_inhib = syn_inhib;
+        ctx.in_start = in_start;
+        ctx.in_ids = in_ids;
+        ctx.chem_peak = chem_peak;
+        ctx.chem_peak_inh = chem_peak_inh;
+        ctx.v_last = (double *)calloc((size_t)n, sizeof(double));
+        ctx.veq = (double *)malloc((size_t)n * sizeof(double));
+        ctx.tau_eff = (double *)malloc((size_t)n * sizeof(double));
+        ctx.next_spike = (double *)malloc((size_t)n * sizeof(double));
+        ctx.last_g = (double *)calloc((size_t)n, sizeof(double));
+        ctx.ver = (int *)calloc((size_t)n, sizeof(int));
+        ctx.syn_last = (double *)calloc((size_t)(n_syn > 0 ? n_syn : 1),
+                                        sizeof(double));
+        int *dirty_mark = (int *)calloc((size_t)n, sizeof(int));
+        int *active_list = (int *)malloc((size_t)n * sizeof(int));
+        unsigned char *in_active = (unsigned char *)calloc((size_t)n, 1);
+        int *dirty_posts = (int *)malloc((size_t)n * sizeof(int));
+        int *spiked_list = (int *)malloc((size_t)n * sizeof(int));
+        NetEvItem *deliv = NULL;
+        size_t deliv_n = 0;
+        size_t deliv_cap = 0;
+        size_t active_n = 0;
+        int ev_ok = ctx.v_last != NULL && ctx.veq != NULL &&
+                    ctx.tau_eff != NULL && ctx.next_spike != NULL &&
+                    ctx.last_g != NULL && ctx.ver != NULL &&
+                    ctx.syn_last != NULL && dirty_mark != NULL &&
+                    active_list != NULL && in_active != NULL &&
+                    dirty_posts != NULL && spiked_list != NULL;
+        double now = 0.0;
+        double duration = cfg->duration_ms;
+        double max_advance = cfg->dt_ms * 10.0;
+        double cap_end = max_advance;
+        int dirty_epoch = 0;
+        if (ev_ok) {
+            for (int i = 0; i < n; ++i) {
+                ctx.veq[i] = neurons[i].v_rest;
+                ctx.tau_eff[i] = neurons[i].tau_m;
+                ctx.next_spike[i] = INFINITY;
+            }
+            for (int i = 0; i < n && !ctx.oom; ++i) {
+                net_ev_recompute(&ctx, i, 0.0);
+            }
+            if (ctx.oom) ev_ok = 0;
+        }
+        while (ev_ok && now < duration) {
+            while (ctx.spike_n > 0) {
+                NetEvItem *top = &ctx.spike_heap[0];
+                if (top->ver == ctx.ver[top->idx] &&
+                    top->t == ctx.next_spike[top->idx]) {
+                    break;
+                }
+                NetEvItem discarded;
+                net_ev_pop(&ctx.spike_heap, &ctx.spike_n, &discarded);
+            }
+            double t_next = duration;
+            if (cap_end < t_next) t_next = cap_end;
+            if (deliv_n > 0 && deliv[0].t < t_next) t_next = deliv[0].t;
+            if (ctx.spike_n > 0 && ctx.spike_heap[0].t < t_next) {
+                t_next = ctx.spike_heap[0].t;
+            }
+            if (t_next < now) t_next = now;
+            now = t_next;
+
+            /* Entregas en este instante (lote): activar y recalcular
+             * los posts una sola vez por lote. */
+            size_t dn = 0;
+            dirty_epoch++;
+            while (deliv_n > 0 && deliv[0].t <= now + 1e-9) {
+                NetEvItem it;
+                net_ev_pop(&deliv, &deliv_n, &it);
+                long e = it.idx;
+                net_ev_eval_syn(&ctx, e, now);
+                chemical_activate(&chems[e]);
+                int post = syn_post[e];
+                if (!in_active[post]) {
+                    in_active[post] = 1;
+                    active_list[active_n++] = post;
+                }
+                if (dirty_mark[post] != dirty_epoch) {
+                    dirty_mark[post] = dirty_epoch;
+                    dirty_posts[dn++] = post;
+                }
+            }
+            for (size_t j = 0; j < dn && !ctx.oom; ++j) {
+                net_ev_recompute(&ctx, dirty_posts[j], now);
+            }
+            if (ctx.oom) ev_ok = 0;
+
+            /* Spikes debidos en este instante (lote simultaneo). */
+            size_t sn = 0;
+            while (ctx.spike_n > 0) {
+                NetEvItem *top = &ctx.spike_heap[0];
+                if (top->ver != ctx.ver[top->idx] ||
+                    top->t != ctx.next_spike[top->idx]) {
+                    NetEvItem discarded;
+                    net_ev_pop(&ctx.spike_heap, &ctx.spike_n, &discarded);
+                    continue;
+                }
+                if (top->t > now + 1e-9) break;
+                NetEvItem it;
+                net_ev_pop(&ctx.spike_heap, &ctx.spike_n, &it);
+                int i = it.idx;
+                ctx.next_spike[i] = INFINITY;
+                ctx.ver[i]++;
+                spiked_list[sn++] = i;
+            }
+            size_t an = 0;
+            for (size_t si = 0; si < sn && ev_ok; ++si) {
+                int s = spiked_list[si];
+                net_ev_eval_v(&ctx, s, now);
+                if (neurons[s].v < neurons[s].v_thresh - 1e-7) {
+                    /* La congelacion no cruzo al evaluar: reprogramar. */
+                    net_ev_recompute(&ctx, s, now);
+                    continue;
+                }
+                neurons[s].v = neurons[s].v_reset;
+                neurons[s].t_last_spike = now;
+                fprintf(out, "%.6f,%d\n", now, s);
+                total_spikes++;
+                spiked_list[an++] = s;
+                for (long ix = in_start[s]; ix < in_start[s + 1]; ++ix) {
+                    long e = in_ids[ix];
+                    int pre = syn_pre[e];
+                    if (last_pre[pre] >= 0.0) {
+                        chemical_stdp_scaled(&chems[e], last_pre[pre], now,
+                                             cfg->dopamine);
+                    }
+                }
+                for (long e = out_start[s]; e < out_start[s + 1]; ++e) {
+                    int post = syn_post[e];
+                    if (last_post[post] >= 0.0) {
+                        chemical_stdp_scaled(&chems[e], now,
+                                             last_post[post], cfg->dopamine);
+                    }
+                    double delay_e = syn_inhib[e]
+                        ? cfg->inhibitory_delay_ms : cfg->delay_ms;
+                    NetEvItem dit;
+                    dit.t = now + delay_e;
+                    dit.idx = (int)e;
+                    dit.ver = 0;
+                    if (net_ev_push(&deliv, &deliv_n, &deliv_cap, dit) != 0) {
+                        ev_ok = 0;
+                    }
+                }
+            }
+            sn = an;
+            for (size_t si = 0; si < sn; ++si) {
+                last_pre[spiked_list[si]] = now;
+                last_post[spiked_list[si]] = now;
+            }
+            for (size_t si = 0; si < sn && !ctx.oom; ++si) {
+                net_ev_recompute(&ctx, spiked_list[si], now);
+            }
+            if (ctx.oom) ev_ok = 0;
+
+            /* Recalculo acotado: al agotar la ventana, refrescar las
+             * predicciones de neuronas con entrada aun activa (la
+             * congelacion caduca: las conductancias decaen). */
+            if (ev_ok && now >= cap_end - 1e-12 && now < duration) {
+                cap_end = now + max_advance;
+                size_t w = 0;
+                for (size_t ai = 0; ai < active_n && !ctx.oom; ++ai) {
+                    int i = active_list[ai];
+                    net_ev_recompute(&ctx, i, now);
+                    if (ctx.last_g[i] > 1e-12) {
+                        active_list[w++] = i;
+                    } else {
+                        in_active[i] = 0;
+                    }
+                }
+                active_n = w;
+                if (ctx.oom) ev_ok = 0;
+            }
+        }
+        free(ctx.v_last);
+        free(ctx.veq);
+        free(ctx.tau_eff);
+        free(ctx.next_spike);
+        free(ctx.last_g);
+        free(ctx.ver);
+        free(ctx.syn_last);
+        free(ctx.spike_heap);
+        free(deliv);
+        free(dirty_mark);
+        free(active_list);
+        free(in_active);
+        free(dirty_posts);
+        free(spiked_list);
+        if (!ev_ok) goto fail;
+        goto event_done;
+    }
+
     for (long k = 1; k <= steps; ++k) {
         double t = (double)k * cfg->dt_ms;
         memset(i_syn, 0, (size_t)n * sizeof(double));
@@ -1222,6 +1651,7 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         }
     }
 
+event_done:
     if (result != NULL) {
         result->n_neurons = n;
         result->n_synapses = n_syn;

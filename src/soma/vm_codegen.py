@@ -401,6 +401,10 @@ def soma_vm_text(soma_text: str) -> str:
             raise ValueError(
                 "network VM: noise_sigma/corr_noise_frac/adapt_step "
                 "no soportados en VM aun (usa la via C con soma run)")
+        if float(sp_net.get("event_driven", 0.0)) != 0.0:
+            raise ValueError(
+                "network VM: event_driven no soportado en VM "
+                "(usa la via C con soma run)")
         base = neurons[0].params
         het_rng = _Rng(((1 * 0x9E3779B97F4A7C15) ^ 0xA0761D6477A8D3D9) & _MASK64)
         if het_rng.state == 0:

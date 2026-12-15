@@ -435,6 +435,7 @@ class CodegenC:
             f"    cfg.corr_noise_frac = {_c_double(sp.get('corr_noise_frac', 0.0))};",
             f"    cfg.adapt_step_pa = {_c_double(sp.get('adapt_step', 0.0))};",
             f"    cfg.adapt_tau_ms = {_c_double(sp.get('adapt_tau', 100.0))};",
+            f"    cfg.event_driven = {int(sp.get('event_driven', 0))};",
         ]
         # Redes de ejemplo pequenas: totalmente conectadas salvo orden.
         default_prob = 1.0 if len(neurons) <= 10 else 0.01

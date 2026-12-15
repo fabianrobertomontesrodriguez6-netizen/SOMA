@@ -167,6 +167,11 @@ if "$BIN" network --n 50 --corr-noise-frac 1.5 --out "$OUT_DIR/net_corr_bad.csv"
 [ "$(head -1 "$OUT_DIR/net_mid.csv")" = "time_ms,neuron" ]
 if "$BIN" network --solver bogus --out "$OUT_DIR/net_solver_bad.csv" 2>/dev/null; then exit 1; fi
 
+# Kernel de eventos: corre en quimica esparsa; basic se rechaza explicito
+"$BIN" network --n 100 --duration 200 --conductance 2 --driven-frac 0.05 --inhibitory-conductance 2 --event --out "$OUT_DIR/net_event.csv" >/dev/null
+[ "$(head -1 "$OUT_DIR/net_event.csv")" = "time_ms,neuron" ]
+if "$BIN" network --n 50 --kind basic --event --out "$OUT_DIR/net_event_bad.csv" 2>/dev/null; then exit 1; fi
+
 # Scripts recuperados de la BD en sandbox (hijo con BD solo lectura)
 "$BIN" script-save "$OUT_DIR/soma.db" demo2 examples/vm_synapse_demo.txt >/dev/null
 info1=$("$BIN" script-info "$OUT_DIR/soma.db" demo2)

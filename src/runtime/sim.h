@@ -162,6 +162,9 @@ typedef struct {
     double dopamine;       /* factor modulador del STDP (defecto 1) */
     int plasticity_mode;   /* SOMA_PLASTICITY_* */
     int solver;            /* SOMA_SOLVER_* (defecto Euler) */
+    int event_driven;      /* 1 = kernel de eventos (quimica LIF
+                              pairwise, sin ruido/adaptacion/homeostasis/
+                              poda/record; ver sim.c) */
     int topology;          /* SOMA_TOPOLOGY_* */
     double topo_param;     /* sigma (spatial) / beta (smallworld) /
                               m (scalefree) / capas (layered); <=0 = defecto */

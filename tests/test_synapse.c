@@ -1137,6 +1137,62 @@ static void test_solver_pair_network(void)
     fclose(f);
 }
 
+static void test_event_network(void)
+{
+    /* Configuracion esparsa (la del bench de red): eventos y tick
+     * coinciden exactamente en el total de spikes. */
+    NetworkConfig cfg;
+    network_config_default(&cfg);
+    cfg.n_neurons = 100;
+    cfg.duration_ms = 200.0;
+    cfg.dt_ms = 0.1;
+    cfg.conductance_ns = 2.0;
+    cfg.driven_fraction = 0.05;
+    cfg.inhibitory_conductance_ns = 2.0;
+    cfg.seed = 1;
+
+    NetworkResult tick_res;
+    NetworkResult ev_res1;
+    NetworkResult ev_res2;
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &cfg, &tick_res) == 0);
+    fclose(f);
+    NetworkConfig ev = cfg;
+    ev.event_driven = 1;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &ev, &ev_res1) == 0);
+    fclose(f);
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &ev, &ev_res2) == 0);
+    fclose(f);
+    CHECK(ev_res1.total_spikes == ev_res2.total_spikes);
+    CHECK(ev_res1.total_spikes > 0);
+    CHECK(ev_res1.total_spikes == tick_res.total_spikes);
+
+    /* Modos fuera del alcance del kernel de eventos: rechazo -1. */
+    NetworkConfig bad = ev;
+    bad.synapse_kind = SOMA_SYNAPSE_BASIC;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    NetworkResult dummy;
+    CHECK(sim_run_network(f, &bad, &dummy) != 0);
+    fclose(f);
+    bad = ev;
+    bad.noise_sigma_pa = 10.0;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &bad, &dummy) != 0);
+    fclose(f);
+}
+
 int main(void)
 {
     test_lif_integrate_i();
@@ -1156,6 +1212,7 @@ int main(void)
     test_homeostasis_and_pruning();
     test_correlated_noise();
     test_solver_pair_network();
+    test_event_network();
     test_pair_basic_delayed();
     test_pair_chemical_delayed();
 
