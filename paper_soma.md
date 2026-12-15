@@ -2,11 +2,13 @@
   <img src="assets/logo.png" alt="Logo de Soma" width="180">
 </p>
 
-# Soma: Una Lenguaje para Simulación Neuronal
+# Soma: Un Lenguaje para Simulación Neuronal
+
+**Fabián Roberto Montes Rodríguez**
 
 ## Resumen
 
-Soma es un lenguaje de simulación neuronal de código abierto que proporciona un sustrato C de alto rendimiento para la modelado de poblaciones de neuronas, con un frontend Python para especificar simulaciones en un formato legible y declarativo.
+Soma es un lenguaje de simulación neuronal de código abierto que proporciona un sustrato C de alto rendimiento para el modelado de poblaciones de neuronas, con un frontend Python para especificar simulaciones en un formato legible y declarativo.
 
 ## Arquitectura
 
@@ -74,11 +76,11 @@ soma_sim two --kind basic --delay 5 --duration 100 --dt 0.1 --out run_two.csv
 
 | Fase | Estado |
 |------|--------|
-| M1 - Cuerpo de episodio | ✅ Hecho |
-| M2 - Red LIF con sinapsis | ✅ Hecho (basic), chemical needs parameter tuning |
-| M3 - Frontend Soma | ⏳ En progreso (codegen C con bugs de scope) |
-| M4 - Benchmarks de red | ⏳ Planificado |
-| M5 - Paper workshop | ⏳ En preparación |
+| M1 - Cuerpo de episodio | Hecho |
+| M2 - Red LIF con sinapsis | Hecho (basic y chemical con retardo, STDP) |
+| M3 - Frontend Soma | Hecho (lexer/parser, codegen C y VM, `soma run`/`vmrun`) |
+| M4 - Benchmarks de red | Hecho (`benchmarks/`, comparativas NumPy/PyTorch/Brian2) |
+| M5 - Paper workshop | PDF y vídeo hechos; pendiente el envío al workshop |
 
 ## Conclusión
 
