@@ -47,7 +47,8 @@ está bloqueado por PEP 668, no tocarlo.
 - Ruido correlado (`corr_noise_frac`), barrido cortical hecho
   (conclusión: no ensancha la ventana; banda útil 115–130 pA).
 - Bench 100k medido: marginal 17.5 ms/paso con ~10⁶ sinapsis;
-  generación O(N²) ~49 s aparte.
+  generación O(N²) ~49 s aparte. Informe de máxima potencia de esta
+  PC: `../Documentos/BENCHMARK_maximo_SOMA.md`.
 - Validación externa: Brian2 (18.2 vs 18.3 ms) y NEURON 9.0.2
   (Δv=0.023 mV, Δcruce=0.05 ms) — `benchmarks/bench_neuron.py`.
 - Tablas del prototipo también literales: `scripts`/`script_versions`
