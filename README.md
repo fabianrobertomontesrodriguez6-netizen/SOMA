@@ -1,0 +1,104 @@
+# Soma
+
+**Lenguaje para simulación neuronal biofísica que compila a C.**
+
+Soma v0.2 trata con células excitables que se comunican mediante sinapsis con
+dinámica química, retardo y plasticidad. El sustrato de rendimiento es C; el
+frontend del lenguaje será Python y generará C (Fase 3).
+
+El plan completo y las notas de diseño están en
+[`NOTAS_COMPLETAS.md`](NOTAS_COMPLETAS.md).
+
+## Estado actual
+
+| Fase | Entregable | Estado |
+|---|---|---|
+| **Fase 0** | Estructura del proyecto + "Soma alive" | ✅ |
+| **Fase 1** | Neurona LIF e Izhikevich en C, tests y `run.csv` | ✅ |
+| **Fase 2** | Sinapsis con retardo + AMPA (doble exponencial) | ⏳ |
+| **Fase 3** | Lexer + parser + AST + codegen C (`.soma` end-to-end) | ⏳ |
+| **Fase 4** | Redes, STDP, `launch`, benchmarks | ⏳ |
+| **Fase 5** | v0.1 pública: docs, ejemplos, paper, demo | ⏳ |
+
+## Requisitos
+
+- `gcc` o `clang`
+- `make`
+- `bash` y `awk` (para los tests de CLI)
+
+Python 3 será necesario a partir de la Fase 3.
+
+## Uso rápido
+
+```sh
+make                      # compila build/soma_sim
+./build/soma_sim alive    # -> Soma alive
+
+# Neurona LIF: 100 ms, corriente 250 pA, salida run.csv
+./build/soma_sim lif
+
+# Izhikevich: 200 ms con I=10, salida run_izh.csv
+./build/soma_sim izh --i-ext 10 --duration 200 --out run_izh.csv
+
+# Tests: unitarios + CLI de punta a punta (genera run.csv)
+make test
+
+# Ambos demos
+make demo
+```
+
+### CLI
+
+```
+soma_sim alive
+soma_sim lif [--tau-m MS] [--v-rest MV] [--v-thresh MV] [--v-reset MV]
+             [--r-m MOHM] [--i-ext PA] [--duration MS] [--dt MS] [--out FILE]
+soma_sim izh [--a N] [--b N] [--c MV] [--d N] [--v0 MV]
+             [--i-ext VALOR] [--duration MS] [--dt MS] [--out FILE]
+```
+
+`--out -` escribe el CSV a stdout (el resumen va a stderr).
+
+### Formato del CSV
+
+```
+time_ms,v_mv,spike
+0.000000,-70.000000,0
+0.100000,-69.875000,0
+...
+```
+
+En la fila del spike `spike=1` y `v_mv` muestra el potencial ya reseteado.
+
+## Unidades y notas de modelo
+
+- Tiempo en ms, voltaje en mV, corriente en pA, resistencia en MOhm.
+- LIF: `v[t+1] = v[t] + (dt/tau_m) * (R_m*I - (v[t] - v_rest))`, con
+  `R_m*I` convertido a mV (`1 MOhm * 1 pA = 1e-3 mV`). Por defecto
+  `r_m = 100 MOhm`, de modo que `250 pA` produce 25 mV de excitación
+  y cruza el umbral de `-55 mV` desde `-70 mV`. Con `0 pA` no dispara.
+- Izhikevich: `dv = 0.04v² + 5v + 140 - u + I`, `du = a(bv - u)`,
+  integrado con Runge-Kutta de orden 2 (punto medio); al cruzar `v >= 30 mV`
+  se resetea `v = c` y `u += d`. Valores por defecto: `a=0.02, b=0.2,
+  c=-65, d=8, v0=-70, I=10`.
+
+## Estructura
+
+```
+src/
+  runtime/
+    neuron.h/c     LIF e Izhikevich (API y ecuaciones)
+    sim.h/c        Bucle de simulación y escritura del CSV
+    main.c         CLI soma_sim
+  soma/            Frontend del lenguaje en Python (Fase 3)
+examples/          Programas .soma (Fase 3)
+tests/
+  test_neuron.c    Tests unitarios en C
+  test_cli.sh      Tests de integración del CLI
+Makefile
+NOTAS_COMPLETAS.md Plan y notas de referencia
+```
+
+## Licencia
+
+Código MIT; especificación CC BY 4.0 (ver [`LICENSE`](LICENSE)).

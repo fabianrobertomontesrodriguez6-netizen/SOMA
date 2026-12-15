@@ -1,0 +1,13 @@
+neuron LIF { tau_m: 20ms, v_rest: -70mV, v_thresh: -55mV, v_reset: -75mV, r_m: 100MOhm, i_ext: 250pA }
+neuron LIF { tau_m: 20ms, v_rest: -70mV, v_thresh: -55mV, v_reset: -75mV, r_m: 100MOhm, i_ext: 0pA }
+synapse chemical {
+    delay: 5ms
+    conductance: 50nS
+    reversal: 0mV
+    tau_rise: 0.5ms
+    tau_decay: 10ms
+}
+launch {
+    duration 100
+    dt 0.1
+}

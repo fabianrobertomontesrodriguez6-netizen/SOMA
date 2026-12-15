@@ -1,0 +1,12 @@
+neuron Izhikevich {
+    a: 0.02
+    b: 0.2
+    c: -65
+    d: 8
+    v0: -70
+    i_ext: 10
+}
+launch {
+    duration 200
+    dt 0.1
+}

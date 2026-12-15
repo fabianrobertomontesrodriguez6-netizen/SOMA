@@ -1,0 +1,11 @@
+neuron LIF { tau_m: 20ms, v_rest: -70mV, v_thresh: -55mV, v_reset: -75mV, r_m: 100MOhm, i_ext: 250pA }
+neuron LIF { tau_m: 20ms, v_rest: -70mV, v_thresh: -55mV, v_reset: -75mV, r_m: 100MOhm, i_ext: 0pA }
+synapse basic {
+    delay: 5ms
+    conductance: 1000nS
+    reversal: 0mV
+}
+launch {
+    duration 100
+    dt 0.1
+}

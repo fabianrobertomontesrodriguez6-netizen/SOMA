@@ -1,0 +1,210 @@
+"""Tests del frontend Python de Soma (lexer, parser, codegen C y `soma run`).
+
+Ejecutar:  python3 tests/test_frontend.py
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from src.soma.lexer import tokenize  # noqa: E402
+from src.soma.parser import parse_soma  # noqa: E402
+from src.soma.ast_nodes import NeuronType, SynapseType  # noqa: E402
+
+EXAMPLES = ROOT / "examples"
+
+
+def read_example(name):
+    return (EXAMPLES / name).read_text(encoding="utf-8")
+
+
+def run_soma_cli(*args):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT / "src")
+    with tempfile.TemporaryDirectory(prefix="soma_test_") as tmp:
+        result = subprocess.run(
+            [sys.executable, "-m", "soma", *args],
+            capture_output=True, text=True, cwd=tmp, env=env, timeout=120,
+        )
+        csv_path = Path(tmp) / "run.csv"
+        csv_lines = (
+            csv_path.read_text(encoding="utf-8").splitlines()
+            if csv_path.exists() else []
+        )
+    return result, csv_lines
+
+
+class TestLexer(unittest.TestCase):
+    def numbers(self, texto):
+        tokens, _, _ = tokenize(texto)
+        return tokens
+
+    def test_negative_numbers_keep_sign(self):
+        toks = self.numbers("v_rest: -70mV v_thresh: -55.5mV")
+        vals = [t.value for t in toks if t.type == "NUMBER"]
+        self.assertEqual(vals, [-70.0, -55.5])
+
+    def test_arrow_is_still_arrow(self):
+        toks = self.numbers("a -> b")
+        self.assertIn("ARROW", [t.type for t in toks])
+
+    def test_keyword_prefixes_are_idents(self):
+        toks = self.numbers("synapses neuron1 neurons")
+        self.assertEqual([t.type for t in toks], ["IDENT", "IDENT", "IDENT"])
+        self.assertEqual([t.value for t in toks],
+                         ["synapses", "neuron1", "neurons"])
+
+    def test_units_attached_to_numbers(self):
+        toks = self.numbers("tau_m: 20ms i_ext: 250pA r_m: 100MOhm")
+        units = [t.value for t in toks if t.type == "UNIT"]
+        self.assertEqual(units, ["ms", "pA", "MOhm"])
+
+
+class TestParser(unittest.TestCase):
+    def test_neuron_example_signs_and_launch(self):
+        prog = parse_soma(read_example("neuron_example.soma"))
+        self.assertEqual(len(prog.neurons), 1)
+        n = prog.neurons[0]
+        self.assertEqual(n.type, NeuronType.LIF)
+        self.assertEqual(n.params["v_rest"], -70.0)
+        self.assertEqual(n.params["v_thresh"], -55.0)
+        self.assertEqual(n.params["v_reset"], -75.0)
+        self.assertEqual(n.params["tau_m"], 20.0)
+        self.assertEqual(n.params["i_ext"], 250.0)
+        self.assertEqual(prog.launch.duration_ms, 100.0)
+        self.assertEqual(prog.launch.dt_ms, 0.1)
+
+    def test_izhikevich_params_and_launch(self):
+        prog = parse_soma(read_example("example2_neuron_izhikevich.soma"))
+        n = prog.neurons[0]
+        self.assertEqual(n.type, NeuronType.IZHIKEVICH)
+        self.assertEqual(n.params["a"], 0.02)
+        self.assertEqual(n.params["b"], 0.2)
+        self.assertEqual(n.params["c"], -65.0)
+        self.assertEqual(n.params["d"], 8.0)
+        self.assertEqual(n.params["v0"], -70.0)
+        self.assertEqual(n.params["i_ext"], 10.0)
+        # El launch no debe caer a los defaults (100/0.1).
+        self.assertEqual(prog.launch.duration_ms, 200.0)
+        self.assertEqual(prog.launch.dt_ms, 0.1)
+
+    def test_two_basic(self):
+        prog = parse_soma(read_example("example3_two_basic.soma"))
+        self.assertEqual(len(prog.neurons), 2)
+        self.assertEqual(prog.neurons[0].params["i_ext"], 250.0)
+        self.assertEqual(prog.neurons[1].params["i_ext"], 0.0)
+        self.assertEqual(len(prog.synapses), 1)
+        syn = prog.synapses[0]
+        self.assertEqual(syn.kind, SynapseType.BASIC)
+        self.assertEqual(syn.params["delay"], 5.0)
+        self.assertEqual(syn.params["conductance"], 1000.0)
+        self.assertEqual(syn.params["reversal"], 0.0)
+
+    def test_two_chemical(self):
+        prog = parse_soma(read_example("example4_two_chemical.soma"))
+        syn = prog.synapses[0]
+        self.assertEqual(syn.kind, SynapseType.CHEMICAL)
+        self.assertEqual(syn.params["tau_rise"], 0.5)
+        self.assertEqual(syn.params["tau_decay"], 10.0)
+
+    def test_synapse_inhibitory_params(self):
+        prog = parse_soma(
+            "synapse chemical { inhibitory_fraction: 0.5 "
+            "inhibitory_reversal: -80mV inhibitory_conductance: 150nS "
+            "inhibitory_delay: 2ms inhibitory_tau_rise: 0.3ms "
+            "inhibitory_tau_decay: 3ms }"
+        )
+        syn = prog.synapses[0]
+        self.assertEqual(syn.kind, SynapseType.CHEMICAL)
+        self.assertEqual(syn.params["inhibitory_fraction"], 0.5)
+        self.assertEqual(syn.params["inhibitory_reversal"], -80.0)
+        self.assertEqual(syn.params["inhibitory_conductance"], 150.0)
+        self.assertEqual(syn.params["inhibitory_delay"], 2.0)
+        self.assertEqual(syn.params["inhibitory_tau_rise"], 0.3)
+        self.assertEqual(syn.params["inhibitory_tau_decay"], 3.0)
+
+    def test_network_parses(self):
+        prog = parse_soma(read_example("example5_network.soma"))
+        self.assertEqual(len(prog.neurons), 3)
+        self.assertEqual(len(prog.networks), 1)
+
+
+class TestSomaRun(unittest.TestCase):
+    def test_run_neuron_example(self):
+        result, lines = run_soma_cli("run", str(EXAMPLES / "neuron_example.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(lines[0], "time_ms,v_mv,spike")
+        self.assertEqual(lines[1], "0.000000,-70.000000,0")
+        # r_m=10 MOhm con i_ext=250 pA no alcanza el umbral: 0 spikes.
+        spikes = [l for l in lines[1:] if l.endswith(",1")]
+        self.assertEqual(spikes, [])
+
+    def test_run_example1_lif_spikes(self):
+        result, lines = run_soma_cli("run", str(EXAMPLES / "example1_neuron.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("LIF: 4 spikes", result.stdout)
+        spike_times = [l.split(",")[0] for l in lines[1:] if l.endswith(",1")]
+        self.assertEqual(len(spike_times), 4)
+        self.assertEqual(spike_times[0], "18.300000")
+
+    def test_run_example2_izhikevich_spikes(self):
+        result, lines = run_soma_cli(
+            "run", str(EXAMPLES / "example2_neuron_izhikevich.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Izhikevich: 5 spikes", result.stdout)
+        spikes = [l for l in lines[1:] if l.endswith(",1")]
+        self.assertEqual(len(spikes), 5)
+
+    def test_run_example3_basic_pair(self):
+        result, lines = run_soma_cli(
+            "run", str(EXAMPLES / "example3_two_basic.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pre 4 spikes, post 4 spikes", result.stdout)
+        first_pre = next(l.split(",")[0] for l in lines[1:]
+                         if l.split(",")[4] == "1")
+        first_post = next(l.split(",")[0] for l in lines[1:]
+                          if l.split(",")[5] == "1")
+        self.assertGreaterEqual(float(first_post) - float(first_pre), 4.999)
+
+    def test_run_example4_chemical_pair_delay(self):
+        result, lines = run_soma_cli(
+            "run", str(EXAMPLES / "example4_two_chemical.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first_pre = float(next(l.split(",")[0] for l in lines[1:]
+                               if l.split(",")[4] == "1"))
+        first_post = float(next(l.split(",")[0] for l in lines[1:]
+                                if l.split(",")[5] == "1"))
+        # Con delay=5ms el post no puede disparar antes de ~pre+delay.
+        self.assertGreaterEqual(first_post, first_pre + 5.0 * 0.9)
+
+    def test_run_network_example(self):
+        result, lines = run_soma_cli(
+            "run", str(EXAMPLES / "example5_network.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("network:", result.stdout)
+        self.assertIn("3 neuronas, 6 sinapsis", result.stdout)
+        self.assertEqual(lines[0], "time_ms,neuron")
+        self.assertGreater(len(lines), 1)
+        for row in lines[1:]:
+            t, neuron = row.split(",")
+            self.assertGreaterEqual(float(t), 0.0)
+            self.assertIn(int(neuron), (0, 1, 2))
+
+    def test_check_command(self):
+        result, _ = run_soma_cli(
+            "check", str(EXAMPLES / "example3_two_basic.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK: 2 neurona(s), 1 sinapsis", result.stdout)
+
+    def test_run_missing_file(self):
+        result, _ = run_soma_cli("run", "/no/existe.soma")
+        self.assertEqual(result.returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

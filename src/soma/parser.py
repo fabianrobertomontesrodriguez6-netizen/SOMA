@@ -1,0 +1,340 @@
+# -*- coding: utf-8 -*-
+
+# Parser recursivo descendente para el lenguaje Soma.
+
+from __future__ import annotations
+
+from src.soma.ast_nodes import Program, Neuron, Synapse, Network, Launch, NeuronType, SynapseType
+
+
+class Token:
+    def __init__(self, type_: str, value: object, line: int, column: int):
+        self.type = type_
+        self.value = value
+        self.line = line
+        self.column = column
+
+    def __repr__(self):
+        return f"Token({self.type}, {self.value!r}, l{self.line}:c{self.column})"
+
+
+class SyntaxError(Exception):
+    def __init__(self, message: str, line: int, column: int):
+        self.message = message
+        self.line = line
+        self.column = column
+        super().__init__(f"Sintaxis error l{line}:c{column}: {message}")
+
+
+class Parser:
+    def __init__(self, tokens: list[Token]):
+        self.tokens = tokens
+        self.pos = 0
+        self.len = len(tokens)
+        self._neuron_count = 0
+
+    def _peek(self):
+        if self.pos < self.len:
+            return self.tokens[self.pos]
+        return None
+
+    def _peek_at(self, offset):
+        idx = self.pos + offset
+        if 0 <= idx < self.len:
+            return self.tokens[idx]
+        return None
+
+    def _consume(self, token_type=None):
+        if self.pos >= self.len:
+            raise SyntaxError("Se alcanzó el final inesperado del input", 0, 0)
+        tok = self.tokens[self.pos]
+        if token_type and tok.type != token_type:
+            raise SyntaxError(
+                f"Se esperaba {token_type}, got {tok.type}",
+                tok.line, tok.column,
+            )
+        self.pos += 1
+        return tok
+
+    def _expect(self, token_type, message=None):
+        tok = self._peek()
+        if tok is None or tok.type != token_type:
+            line = self._peek().line if self._peek() else 0
+            col = self._peek().column if self._peek() else 0
+            raise SyntaxError(message or f"Se esperaba {token_type}", line, col)
+        self.pos += 1
+        return tok
+
+    def _expect_ident(self):
+        tok = self._expect("IDENT")
+        return tok.value
+
+    def _expect_number(self):
+        tok = self._expect("NUMBER")
+        return float(tok.value)
+
+    # Lista de keywords para neuronas
+    NEURON_KEYWORDS = {"neuron", "LIF", "Izhikevich"}
+    SYNAPSE_KEYWORDS = {"synapse"}
+    NETWORK_KEYWORDS = {"network"}
+    LAUNCH_KEYWORDS = {"launch"}
+
+    def parse(self) -> Program:
+        """Parsea todo el programa y retorna un objeto Program."""
+        program = Program()
+        
+        while self.pos < self.len:
+            tok = self._peek()
+            
+            # Chequear palabra clave neuron
+            if tok.type == "KEYWORD" and tok.value in self.NEURON_KEYWORDS:
+                # Consumir el keyword NEURON/LIF/Izhikevich
+                self._consume("KEYWORD")
+                neuron = self._parse_neuron()
+                program.neurons.append(neuron)
+            
+            # Chequear palabra clave sinapsis
+            elif tok.type == "KEYWORD" and tok.value in self.SYNAPSE_KEYWORDS:
+                self._consume("KEYWORD")
+                synapse = self._parse_synapse()
+                program.synapses.append(synapse)
+
+            # Chequear palabra clave network
+            elif tok.type == "KEYWORD" and tok.value in self.NETWORK_KEYWORDS:
+                self._consume("KEYWORD")
+                network = self._parse_network()
+                program.networks.append(network)
+            
+            # Chequear palabra clave launch
+            elif tok.type == "KEYWORD" and tok.value in self.LAUNCH_KEYWORDS:
+                # Consumir el keyword LAUNCH
+                self._consume("KEYWORD")
+                launch = self._parse_launch()
+                program.launch = launch
+            
+            # Token desconocido: saltarlo para no bloquear
+            else:
+                self._consume()
+        
+        return program
+
+    # ------------------------------------------------------------------
+    # Parsing de neurona: formato NEURON tipo { params }
+    # ------------------------------------------------------------------
+
+    def _parse_neuron(self) -> Neuron:
+        """Parsea NEURON LIF { tau_m: 20ms, v_rest: -70mV, ... }"""
+        # Ya consumimos NEURON (o LIF) en el caller; el próximo token es el tipo.
+        # Formato: NEURON LIF { tau_m: 20ms, v_rest: -70mV, v_thresh: -55mV,
+        #             v_reset: -75mV, r_m: 10MOhm, i_ext: 250pA }
+        
+        # Consumir el tipo (LIF o Izhikevich)
+        explicit_type = None
+        tipo_tok = self._peek()
+        if tipo_tok.type == "KEYWORD" and tipo_tok.value in ("LIF", "Izhikevich"):
+            explicit_type = tipo_tok.value
+            self._consume("KEYWORD")
+        # Si no hay tipo explícito, defaults a LIF (lo manejaremos después)
+        
+        # Ahora el siguiente token debería ser LBRACE
+        self._consume("LBRACE")
+        
+        # Parsear parámetros dentro de las llaves
+        params = {}
+        while self._peek() and self._peek().type != "RBRACE":
+            tok = self._peek()
+            
+            # Parámetros con formato KEYWORD: NUMBER UNIT
+            if tok.type == "KEYWORD" and tok.value in (
+                "tau_m", "v_rest", "v_thresh", "v_reset", "r_m", "i_ext",
+                "conductance", "reversal", "delay", "tau_rise", "tau_decay"
+            ):
+                var_name = tok.value
+                self._consume("KEYWORD")
+                # Esperar dos puntos
+                if self._peek() and self._peek().type == "COLON":
+                    self._consume("COLON")
+                    # Valor numérico con unit opcional
+                    if self._peek() and self._peek().type == "NUMBER":
+                        val = float(self._consume("NUMBER").value)
+                        if self._peek() and self._peek().type == "UNIT":
+                            self._consume("UNIT")
+                        params[var_name] = val
+                    else:
+                        # Si no hay número, el parámetro toma un default interno
+                        pass
+                else:
+                    raise SyntaxError(
+                        "Se esperaba dos puntos después del nombre de la variable",
+                        tok.line, tok.column,
+                    )
+            # Parámetro IDENT con valor (p. ej. Izhikevich: a: 0.02, c: -65)
+            # o flag booleano sin valor si no sigue un ':'.
+            elif tok.type == "IDENT":
+                var_name = tok.value
+                self._consume("IDENT")
+                nxt = self._peek()
+                if nxt is not None and nxt.type == "COLON":
+                    self._consume("COLON")
+                    if self._peek() and self._peek().type == "NUMBER":
+                        val = float(self._consume("NUMBER").value)
+                        if self._peek() and self._peek().type == "UNIT":
+                            self._consume("UNIT")
+                        params[var_name] = val
+                    else:
+                        params[var_name] = True
+                else:
+                    params[var_name] = True
+            else:
+                # Saltar token inesperado dentro de las llaves
+                self._consume()
+        
+        # Consumir RBRACE
+        self._consume("RBRACE")
+        
+        # Determinar tipo de neurona: el explícito manda; si no, heurística.
+        if explicit_type == "Izhikevich":
+            ntype = NeuronType.IZHIKEVICH
+        elif explicit_type == "LIF":
+            ntype = NeuronType.LIF
+        elif "tau_m" not in params and "a" in params:
+            ntype = NeuronType.IZHIKEVICH
+        else:
+            ntype = NeuronType.LIF
+
+        # Nombre único por orden de declaración: neuron0, neuron1, ...
+        name = f"neuron{self._neuron_count}"
+        self._neuron_count += 1
+
+        return Neuron(name=name, type=ntype, params=params)
+
+    # ------------------------------------------------------------------
+    # Parsing de sinapsis: formato SYNAPSE { params }
+    # ------------------------------------------------------------------
+
+    def _parse_synapse(self) -> Synapse:
+        """Parsea SYNAPSE { conductance: 50nS, reversal: 0mV, delay: 5ms }"""
+        # El keyword SYNAPSE ya fue consumido en parse().
+        # Formato: SYNAPSE [basic|chemical] { params }
+        kind = SynapseType.BASIC
+        tok = self._peek()
+        if tok.type == "IDENT" and tok.value in ("basic", "chemical"):
+            kind = SynapseType.CHEMICAL if tok.value == "chemical" else SynapseType.BASIC
+            self._consume("IDENT")
+            tok = self._peek()
+
+        if tok is not None and tok.type == "LBRACE":
+            self._consume("LBRACE")
+            # Parámetros dentro de llaves
+            params = {}
+            while self._peek() and self._peek().type != "RBRACE":
+                tok = self._peek()
+                if tok.type == "KEYWORD" and tok.value in (
+                    "conductance", "reversal", "delay", "tau_rise", "tau_decay",
+                    "inhibitory_fraction", "inhibitory_reversal",
+                    "inhibitory_conductance", "inhibitory_delay",
+                    "inhibitory_tau_rise", "inhibitory_tau_decay",
+                ):
+                    var_name = tok.value
+                    self._consume("KEYWORD")
+                    if self._peek() and self._peek().type == "COLON":
+                        self._consume("COLON")
+                        if self._peek() and self._peek().type == "NUMBER":
+                            val = float(self._consume("NUMBER").value)
+                            if self._peek() and self._peek().type == "UNIT":
+                                self._consume("UNIT")
+                            params[var_name] = val
+                        else:
+                            params[var_name] = val
+                    else:
+                        raise SyntaxError("Se esperaba dos puntos después del nombre de la variable", tok.line, tok.column)
+                elif tok.type == "IDENT":
+                    var_name = tok.value
+                    self._consume("IDENT")
+                    params[var_name] = True
+                else:
+                    self._consume()
+            self._consume("RBRACE")
+            # pre/post se resuelven por orden de declaracion en el codegen.
+            return Synapse(kind=kind, pre_neuron="pre", post_neuron="post", params=params)
+        else:
+            tok = self._peek()
+            line = tok.line if tok else 0
+            col = tok.column if tok else 0
+            raise SyntaxError("Se esperaba '{' en la definicion de synapse", line, col)
+
+    # ------------------------------------------------------------------
+    # Parsing de network
+    # ------------------------------------------------------------------
+
+    def _parse_network(self) -> Network:
+        # Consumir NETWORK keyword (ya fue consumido en parse)
+        name_tok = self._peek()
+        if name_tok and name_tok.type == "IDENT":
+            name = self._consume("IDENT").value
+        else:
+            name = "default_network"
+        self._consume("LBRACE")
+        neurons = []
+        synapses = []
+        while self._peek() and self._peek().type != "RBRACE":
+            tok = self._peek()
+            if tok.type == "IDENT":
+                neurons.append(tok.value)
+                self._consume("IDENT")
+            elif tok.type == "KEYWORD" and tok.value == "synapse":
+                syn = self._parse_synapse()
+                synapses.append(syn)
+            else:
+                self._consume()
+        self._consume("RBRACE")
+        return Network(name=name, neurons=neurons, synapses=synapses)
+
+    # ------------------------------------------------------------------
+    # Parsing de launch
+    # ------------------------------------------------------------------
+
+    def _parse_launch(self) -> Launch:
+        """Parsea LAUNCH { duration 100 dt 0.1 } (':' entre clave y valor opcional)."""
+        self._expect("LBRACE")
+        duration = 100.0
+        dt = 0.1
+        positional = []
+
+        while self._peek() and self._peek().type != "RBRACE":
+            tok = self._peek()
+            if tok.type == "KEYWORD" and tok.value in ("duration", "dt"):
+                key = tok.value
+                self._consume("KEYWORD")
+                if self._peek() and self._peek().type == "COLON":
+                    self._consume("COLON")
+                val = self._expect_number()
+                if self._peek() and self._peek().type == "UNIT":
+                    self._consume("UNIT")
+                if key == "duration":
+                    duration = val
+                else:
+                    dt = val
+            elif tok.type == "NUMBER":
+                # Forma posicional heredada: LAUNCH { 100 0.1 }
+                positional.append(float(self._consume("NUMBER").value))
+                if self._peek() and self._peek().type == "UNIT":
+                    self._consume("UNIT")
+            else:
+                self._consume()
+
+        if positional:
+            duration = positional[0]
+            if len(positional) > 1:
+                dt = positional[1]
+
+        self._expect("RBRACE")
+        return Launch(duration_ms=duration, dt_ms=dt)
+
+
+def parse_soma(texto: str) -> Program:
+    """Dado el texto de un archivo .soma, retorna un objeto Program."""
+    from src.soma.lexer import tokenize
+    tokens, _, _ = tokenize(texto)
+    parser = Parser(tokens)
+    return parser.parse()

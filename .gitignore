@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+*.o
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.pytest_cache/
+run.csv
+run_*.csv

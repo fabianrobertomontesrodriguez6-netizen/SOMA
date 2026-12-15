@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="$ROOT/build/soma_sim"
+OUT_DIR="$ROOT/build/tmp"
+mkdir -p "$OUT_DIR"
+cd "$ROOT"
+
+alive="$("$BIN" alive)"
+[ "$alive" = "Soma alive" ]
+
+# LIF con 250 pA debe disparar
+"$BIN" lif --i-ext 250 --duration 100 --dt 0.1 --out run.csv >/dev/null
+spikes=$(awk -F, 'NR>1 && $3==1 {n++} END {print n+0}' run.csv)
+[ "$spikes" -gt 0 ]
+
+# LIF con 0 pA no debe disparar
+"$BIN" lif --i-ext 0 --duration 100 --dt 0.1 --out "$OUT_DIR/lif_silent.csv" >/dev/null
+silent=$(awk -F, 'NR>1 && $3==1 {n++} END {print n+0}' "$OUT_DIR/lif_silent.csv")
+[ "$silent" -eq 0 ]
+
+# Izhikevich con I=10 debe disparar
+"$BIN" izh --i-ext 10 --duration 200 --dt 0.1 --out "$OUT_DIR/izh.csv" >/dev/null
+izh_spikes=$(awk -F, 'NR>1 && $3==1 {n++} END {print n+0}' "$OUT_DIR/izh.csv")
+[ "$izh_spikes" -gt 0 ]
+
+# Izhikevich con I=0 no debe disparar
+"$BIN" izh --i-ext 0 --duration 200 --dt 0.1 --out "$OUT_DIR/izh_silent.csv" >/dev/null
+izh_silent=$(awk -F, 'NR>1 && $3==1 {n++} END {print n+0}' "$OUT_DIR/izh_silent.csv")
+[ "$izh_silent" -eq 0 ]
+
+# Par de neuronas con sinapsis quimica (AMPA)
+"$BIN" two --kind chemical --delay 5 --duration 100 --dt 0.1 --out "$OUT_DIR/two_chem.csv" >/dev/null
+chem_pre=$(awk -F, 'NR>1 && $5==1 {print $1; exit}' "$OUT_DIR/two_chem.csv")
+chem_post=$(awk -F, 'NR>1 && $6==1 {print $1; exit}' "$OUT_DIR/two_chem.csv")
+[ -n "$chem_pre" ]
+[ -n "$chem_post" ]
+# Chemical synapse: el retardo manda igual que en basic
+awk -v pre="$chem_pre" -v post="$chem_post" 'BEGIN { exit !(post - pre >= 4.999) }'
+awk -F, 'NR>1 && $4+0 > 0 {found=1} END {exit !found}' "$OUT_DIR/two_chem.csv"
+
+# Par de neuronas con sinapsis basica
+"$BIN" two --kind basic --delay 5 --duration 100 --dt 0.1 --out "$OUT_DIR/two_basic.csv" >/dev/null
+basic_pre=$(awk -F, 'NR>1 && $5==1 {print $1; exit}' "$OUT_DIR/two_basic.csv")
+basic_post=$(awk -F, 'NR>1 && $6==1 {print $1; exit}' "$OUT_DIR/two_basic.csv")
+[ -n "$basic_pre" ]
+[ -n "$basic_post" ]
+awk -v pre="$basic_pre" -v post="$basic_post" 'BEGIN { exit !(post - pre >= 4.999) }'
+
+# Modo --spikes: solo una fila por spike (time_ms), sin traza de voltaje
+"$BIN" lif --i-ext 250 --duration 100 --dt 0.1 --spikes --out "$OUT_DIR/lif_spikes.csv" >/dev/null
+[ "$(head -1 "$OUT_DIR/lif_spikes.csv")" = "time_ms" ]
+lif_spike_rows=$(awk 'NR>1 {n++} END {print n+0}' "$OUT_DIR/lif_spikes.csv")
+[ "$lif_spike_rows" -eq "$spikes" ]
+
+"$BIN" two --kind basic --delay 5 --duration 100 --dt 0.1 --spikes --out "$OUT_DIR/two_basic_spikes.csv" >/dev/null
+sp_pre=$(awk -F, 'NR>1 && $2==1 {print $1; exit}' "$OUT_DIR/two_basic_spikes.csv")
+sp_post=$(awk -F, 'NR>1 && $3==1 {print $1; exit}' "$OUT_DIR/two_basic_spikes.csv")
+[ -n "$sp_pre" ] && [ -n "$sp_post" ]
+awk -v pre="$sp_pre" -v post="$sp_post" 'BEGIN { exit !(post - pre >= 4.999) }'
+
+# --spikes: silencios solo dejan la cabecera; activos, una fila por spike
+"$BIN" lif --i-ext 0 --duration 100 --dt 0.1 --spikes --out "$OUT_DIR/lif_silent_spikes.csv" >/dev/null
+[ "$(wc -l < "$OUT_DIR/lif_silent_spikes.csv")" -eq 1 ]
+"$BIN" izh --i-ext 10 --duration 200 --dt 0.1 --spikes --out "$OUT_DIR/izh_spikes.csv" >/dev/null
+izh_spike_rows=$(awk 'NR>1 {n++} END {print n+0}' "$OUT_DIR/izh_spikes.csv")
+[ "$izh_spike_rows" -eq "$izh_spikes" ]
+
+# Equivalencia exacta: tiempos --spikes == tiempos spike=1 del CSV completo
+diff <(awk -F, 'NR>1 && $3==1 {print $1}' run.csv) \
+     <(tail -n +2 "$OUT_DIR/lif_spikes.csv") >/dev/null
+
+# Par chemical en modo spikes: sumas por columna = spikes pre/post conocidos
+"$BIN" two --kind chemical --delay 5 --duration 100 --dt 0.1 --spikes --out "$OUT_DIR/two_chem_spikes.csv" >/dev/null
+chem_sp=$(awk -F, 'NR>1 {pre+=$2; post+=$3} END {print pre","post}' "$OUT_DIR/two_chem_spikes.csv")
+[ "$chem_sp" = "4,20" ]
+
+# --out - manda los spikes a stdout y el resumen a stderr
+[ "$("$BIN" lif --i-ext 250 --duration 100 --dt 0.1 --spikes --out - 2>/dev/null | head -1)" = "time_ms" ]
+
+# Red: eventos time_ms,neuron; conteo de sinapsis determinista por semilla
+net_out=$("$BIN" network --n 100 --duration 100 --dt 0.1 --p 0.1 --seed 1 --out "$OUT_DIR/network.csv")
+echo "$net_out" | grep -q "100 neuronas, 960 sinapsis"
+[ "$(head -1 "$OUT_DIR/network.csv")" = "time_ms,neuron" ]
+awk -F, 'NR>1 { if ($2 < 0 || $2 >= 100) exit 1; if ($1 < prev) exit 1; prev=$1; n++ } END { exit !(n > 0) }' "$OUT_DIR/network.csv"
+# Par inhibidor (reversal -80): el post nunca dispara
+"$BIN" two --kind chemical --reversal -80 --duration 100 --dt 0.1 --out "$OUT_DIR/two_inh.csv" >/dev/null
+inh_post=$(awk -F, 'NR>1 && $6==1 {n++} END {print n+0}' "$OUT_DIR/two_inh.csv")
+[ "$inh_post" -eq 0 ]
+
+# Opciones invalidas de red -> error
+if "$BIN" network --n 10 --p 1.5 --out "$OUT_DIR/bad.csv" 2>/dev/null; then exit 1; fi
+if "$BIN" network --bogus 2>/dev/null; then exit 1; fi
+
+echo "CLI OK: LIF 250pA=$spikes spikes, LIF 0pA=0, Izh I=10 $izh_spikes spikes, Izh I=0 0"
+echo "CLI OK: two chemical pre=$chem_pre post=$chem_post; basic pre=$basic_pre post=$basic_post"
