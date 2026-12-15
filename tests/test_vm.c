@@ -39,6 +39,9 @@ int sqlite3_prepare_v2(sqlite3 *db, const char *sql, int nbyte,
                        sqlite3_stmt **stmt, const char **tail);
 long long sqlite3_column_int64(sqlite3_stmt *stmt, int col);
 int sqlite3_step(sqlite3_stmt *stmt);
+int sqlite3_exec(sqlite3 *db, const char *sql,
+                 int (*callback)(void *, int, char **, char **),
+                 void *arg, char **errmsg);
 int sqlite3_finalize(sqlite3_stmt *stmt);
 
 static long query_count(const char *db_path, const char *sql)
@@ -1192,7 +1195,7 @@ static void test_vm_engram_metadata(void)
     CHECK(run_text(vm, "POP\nMEM_RECALL \"uno\"\nHALT\n") == 0);
     CHECK(run_text(vm, "POP\nHALT\n") == 0);
     CHECK(query_count(tmpl,
-        "SELECT COUNT(*) FROM engrams WHERE text='uno'"
+        "SELECT COUNT(*) FROM engrams WHERE contenido='uno'"
         " AND veces_acceso>=2;") == 1);
     /* Alias literales del Apendice B (columnas generadas). */
     CHECK(query_count(tmpl,
@@ -1203,7 +1206,66 @@ static void test_vm_engram_metadata(void)
         "SELECT COUNT(*) FROM sessions WHERE brain_id='cuerpo1'"
         " AND estado='cerrada';") == 1);
     CHECK(query_count(tmpl,
-        "SELECT COUNT(*) FROM sessions WHERE session_id='1';") == 1);
+        "SELECT COUNT(*) FROM sessions WHERE id='1';") == 1);
+    vm_destroy(vm);
+    unlink(tmpl);
+}
+
+static void test_vm_literal_migration(void)
+{
+    char tmpl[] = "/tmp/soma_vm_literal_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    /* BD del corte anterior: brains(name)/sessions(brain,closed)/
+     * engrams(text,score), sin tablas hijas del registro. */
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(tmpl, &db) == 0);
+    if (db == NULL) return;
+    char *err = NULL;
+    int rc = sqlite3_exec(db,
+        "CREATE TABLE brains(name TEXT PRIMARY KEY,"
+        " created_ms REAL NOT NULL, version INTEGER DEFAULT 0);"
+        "INSERT INTO brains VALUES('viejo', 123.0, 3);"
+        "CREATE TABLE sessions(id INTEGER PRIMARY KEY,"
+        " brain TEXT NOT NULL, version INTEGER NOT NULL,"
+        " opened_ms REAL NOT NULL,"
+        " closed INTEGER NOT NULL DEFAULT 0);"
+        "INSERT INTO sessions VALUES(7, 'viejo', 3, 100.0, 0);"
+        "CREATE TABLE engrams(id INTEGER PRIMARY KEY,"
+        " text TEXT NOT NULL, score REAL NOT NULL);"
+        "INSERT INTO engrams VALUES(1, 'hola viejo', 0.8);",
+        NULL, NULL, &err);
+    CHECK(rc == 0);
+    sqlite3_close(db);
+
+    /* Al abrir, la VM migra a la forma fisica literal. */
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) {
+        unlink(tmpl);
+        return;
+    }
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM brains WHERE id='viejo' AND version=3"
+        " AND dim_embedding=64;") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM sessions WHERE id='7'"
+        " AND brain_id='viejo' AND estado='abierta'"
+        " AND version_inicio=3;") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM engrams WHERE contenido='hola viejo'"
+        " AND saliencia>0.7;") == 1);
+    /* La sesion migrada sigue abierta: reabrir el cuerpo conflicta. */
+    CHECK(run_text(vm, "SESSION_OPEN \"viejo\"\nHALT\n") == -1);
+    /* El engrama migrado es recuperable (vector de backfill). */
+    CHECK(run_text(vm, "MEM_RECALL \"hola\"\nHALT\n") == 0);
+    double top = 0.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 0.8, 1e-12);
     vm_destroy(vm);
     unlink(tmpl);
 }
@@ -1227,6 +1289,7 @@ int main(void)
     test_vm_voltage_record_tick();
     test_vm_call_locals_builtins();
     test_vm_engram_metadata();
+    test_vm_literal_migration();
     test_bad_program();
 
     if (failures != 0) {

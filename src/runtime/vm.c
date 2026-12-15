@@ -484,7 +484,7 @@ static void vm_backfill_vectors(sqlite3 *db)
 {
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db,
-            "SELECT e.id, e.text FROM engrams e "
+            "SELECT e.id, e.contenido FROM engrams e "
             "LEFT JOIN engram_vectors v ON v.engram_id=e.id "
             "WHERE v.engram_id IS NULL;",
             -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
@@ -581,7 +581,7 @@ static void vm_embed_ensure_current(sqlite3 *db)
     if (current) return;
 
     stmt = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT id, text FROM engrams;",
+    if (sqlite3_prepare_v2(db, "SELECT id, contenido FROM engrams;",
                            -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
         return;
     }
@@ -635,6 +635,220 @@ static void vm_embed_ensure_current(sqlite3 *db)
     }
 }
 
+/* --- Migraciones a la forma fisica literal del Apendice B ----------
+ * Se ejecutan al abrir una BD escribible, antes del CREATE del esquema
+ * vigente. Idempotentes: si la tabla ya es literal no hacen nada.
+ * hidden de table_xinfo: 0 normal, 2 = columna generada VIRTUAL. */
+static int vm_table_column(sqlite3 *db, const char *table, const char *col,
+                           int *hidden_out)
+{
+    char sql[128];
+    snprintf(sql, sizeof(sql), "PRAGMA table_xinfo(%s);", table);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
+        stmt == NULL) {
+        return 0;
+    }
+    int found = 0;
+    int rc = sqlite3_step(stmt);
+    while (rc == VM_SQLITE_ROW) {
+        const char *name = sqlite3_column_text(stmt, 1);
+        if (name != NULL && strcmp(name, col) == 0) {
+            if (hidden_out != NULL) {
+                *hidden_out = (int)sqlite3_column_int64(stmt, 6);
+            }
+            found = 1;
+            break;
+        }
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+/* engrams: text/score (prototipo) -> contenido/saliencia (fisicos). */
+static int vm_migrate_engrams_literal(sqlite3 *db)
+{
+    int hidden = 0;
+    int has_text = vm_table_column(db, "engrams", "text", NULL);
+    if (!has_text) return 0;
+    if (vm_table_column(db, "engrams", "contenido", &hidden) && hidden == 2) {
+        vm_exec_quiet(db, "ALTER TABLE engrams DROP COLUMN contenido;");
+    }
+    if (vm_table_column(db, "engrams", "saliencia", &hidden) && hidden == 2) {
+        vm_exec_quiet(db, "ALTER TABLE engrams DROP COLUMN saliencia;");
+    }
+    vm_exec_quiet(db,
+                  "ALTER TABLE engrams RENAME COLUMN text TO contenido;");
+    vm_exec_quiet(db,
+                  "ALTER TABLE engrams RENAME COLUMN score TO saliencia;");
+    return vm_table_column(db, "engrams", "contenido", NULL) ? 0 : -1;
+}
+
+/* brains/sessions (y sus hijos del registro) a la forma literal:
+ * brains(id,nombre,version,dim_embedding,creado_en,actualizado_en) y
+ * sessions(id TEXT,brain_id,inicio,fin,estado,version_inicio,pid,host),
+ * con FK de bodies/layers/synapses/plasticity_rules a brains(id) y
+ * metrics.session_id TEXT a sessions(id). Rebuild transaccional con
+ * FK apagadas durante el movimiento (copiahasta las filas). */
+static int vm_migrate_core_literal(sqlite3 *db)
+{
+    if (!vm_table_column(db, "brains", "name", NULL)) return 0;
+    static const char script[] =
+        "BEGIN;"
+        "CREATE TABLE brains_new("
+        " id TEXT PRIMARY KEY, nombre TEXT NOT NULL,"
+        " version INTEGER NOT NULL DEFAULT 1,"
+        " dim_embedding INTEGER NOT NULL DEFAULT 64"
+        "  CHECK (dim_embedding BETWEEN 8 AND 4096),"
+        " creado_en TEXT NOT NULL, actualizado_en TEXT NOT NULL);"
+        "INSERT INTO brains_new(id, nombre, version, dim_embedding,"
+        " creado_en, actualizado_en)"
+        " SELECT name, name, COALESCE(version,0), 64,"
+        " CAST(created_ms AS TEXT), CAST(created_ms AS TEXT) FROM brains;"
+        "DROP TABLE brains;"
+        "ALTER TABLE brains_new RENAME TO brains;"
+        "CREATE TABLE sessions_new("
+        " id TEXT PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(id),"
+        " inicio TEXT NOT NULL, fin TEXT,"
+        " estado TEXT NOT NULL DEFAULT 'abierta'"
+        "  CHECK (estado IN ('abierta','cerrada','abortada')),"
+        " version_inicio INTEGER NOT NULL, pid INTEGER, host TEXT);"
+        "INSERT INTO sessions_new(id, brain_id, inicio, fin, estado,"
+        " version_inicio, pid, host)"
+        " SELECT CAST(id AS TEXT), brain, CAST(opened_ms AS TEXT),"
+        " CASE WHEN closed=1 THEN CAST(opened_ms AS TEXT) END,"
+        " CASE WHEN closed=1 THEN 'cerrada' ELSE 'abierta' END,"
+        " version, NULL, NULL FROM sessions;"
+        "DROP TABLE sessions;"
+        "ALTER TABLE sessions_new RENAME TO sessions;"
+        "CREATE TABLE bodies_new("
+        " id TEXT PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(id),"
+        " nombre TEXT NOT NULL, programa TEXT NOT NULL,"
+        " hash_programa TEXT NOT NULL,"
+        " activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0,1)),"
+        " UNIQUE (brain_id, nombre));"
+        "INSERT INTO bodies_new(id, brain_id, nombre, programa,"
+        " hash_programa, activo)"
+        " SELECT id, brain_id, nombre, programa, hash_programa, activo"
+        " FROM bodies;"
+        "DROP TABLE bodies;"
+        "ALTER TABLE bodies_new RENAME TO bodies;"
+        "CREATE TABLE layers_new("
+        " id INTEGER PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(id)"
+        "  ON DELETE CASCADE,"
+        " nombre TEXT NOT NULL,"
+        " n_neuronas INTEGER NOT NULL CHECK (n_neuronas > 0),"
+        " modelo TEXT NOT NULL DEFAULT 'LIF',"
+        " params_json TEXT NOT NULL DEFAULT '{}',"
+        " UNIQUE (brain_id, nombre));"
+        "INSERT INTO layers_new(id, brain_id, nombre, n_neuronas, modelo,"
+        " params_json)"
+        " SELECT id, brain_id, nombre, n_neuronas, modelo, params_json"
+        " FROM layers;"
+        "DROP TABLE layers;"
+        "ALTER TABLE layers_new RENAME TO layers;"
+        "CREATE TABLE plasticity_rules_new("
+        " id INTEGER PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(id)"
+        "  ON DELETE CASCADE,"
+        " nombre TEXT NOT NULL,"
+        " params_json TEXT NOT NULL DEFAULT '{}',"
+        " UNIQUE (brain_id, nombre));"
+        "INSERT INTO plasticity_rules_new(id, brain_id, nombre,"
+        " params_json)"
+        " SELECT id, brain_id, nombre, params_json FROM plasticity_rules;"
+        "DROP TABLE plasticity_rules;"
+        "ALTER TABLE plasticity_rules_new RENAME TO plasticity_rules;"
+        "CREATE TABLE synapses_new("
+        " id INTEGER PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(id)"
+        "  ON DELETE CASCADE,"
+        " pre INTEGER NOT NULL REFERENCES neurons(id)"
+        "  ON DELETE CASCADE,"
+        " post INTEGER NOT NULL REFERENCES neurons(id)"
+        "  ON DELETE CASCADE,"
+        " peso REAL NOT NULL DEFAULT 0.0,"
+        " retardo_ms REAL NOT NULL DEFAULT 1.0"
+        "  CHECK (retardo_ms >= 0),"
+        " regla TEXT NOT NULL DEFAULT 'STDP',"
+        " params_json TEXT NOT NULL DEFAULT '{}',"
+        " UNIQUE (pre, post));"
+        "INSERT INTO synapses_new(id, brain_id, pre, post, peso,"
+        " retardo_ms, regla, params_json)"
+        " SELECT id, brain_id, pre, post, peso, retardo_ms, regla,"
+        " params_json FROM synapses;"
+        "DROP TABLE synapses;"
+        "ALTER TABLE synapses_new RENAME TO synapses;"
+        "CREATE TABLE metrics_new("
+        " id INTEGER PRIMARY KEY,"
+        " session_id TEXT REFERENCES sessions(id),"
+        " nombre TEXT NOT NULL, valor REAL NOT NULL,"
+        " unidad TEXT, ts REAL NOT NULL);"
+        "INSERT INTO metrics_new(id, session_id, nombre, valor, unidad,"
+        " ts)"
+        " SELECT id, CAST(session_id AS TEXT), nombre, valor, unidad, ts"
+        " FROM metrics;"
+        "DROP TABLE metrics;"
+        "ALTER TABLE metrics_new RENAME TO metrics;"
+        "COMMIT;";
+    /* DBs muy viejas pueden no tener las tablas hijas del registro:
+     * se crean vacias con la forma vieja para que el rebuild copie
+     * cero filas sin fallar. */
+    vm_exec_quiet(db,
+        "CREATE TABLE IF NOT EXISTS sessions("
+        " id INTEGER PRIMARY KEY, brain TEXT NOT NULL,"
+        " version INTEGER NOT NULL, opened_ms REAL NOT NULL,"
+        " closed INTEGER NOT NULL DEFAULT 0);"
+        "CREATE TABLE IF NOT EXISTS bodies("
+        " id TEXT PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(name),"
+        " nombre TEXT NOT NULL, programa TEXT NOT NULL,"
+        " hash_programa TEXT NOT NULL,"
+        " activo INTEGER NOT NULL DEFAULT 1,"
+        " UNIQUE (brain_id, nombre));"
+        "CREATE TABLE IF NOT EXISTS layers("
+        " id INTEGER PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(name),"
+        " nombre TEXT NOT NULL, n_neuronas INTEGER NOT NULL,"
+        " modelo TEXT NOT NULL DEFAULT 'LIF',"
+        " params_json TEXT NOT NULL DEFAULT '{}',"
+        " UNIQUE (brain_id, nombre));"
+        "CREATE TABLE IF NOT EXISTS plasticity_rules("
+        " id INTEGER PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(name),"
+        " nombre TEXT NOT NULL,"
+        " params_json TEXT NOT NULL DEFAULT '{}',"
+        " UNIQUE (brain_id, nombre));"
+        "CREATE TABLE IF NOT EXISTS synapses("
+        " id INTEGER PRIMARY KEY,"
+        " brain_id TEXT NOT NULL REFERENCES brains(name),"
+        " pre INTEGER NOT NULL, post INTEGER NOT NULL,"
+        " peso REAL NOT NULL DEFAULT 0.0,"
+        " retardo_ms REAL NOT NULL DEFAULT 1.0,"
+        " regla TEXT NOT NULL DEFAULT 'STDP',"
+        " params_json TEXT NOT NULL DEFAULT '{}',"
+        " UNIQUE (pre, post));"
+        "CREATE TABLE IF NOT EXISTS metrics("
+        " id INTEGER PRIMARY KEY, session_id INTEGER,"
+        " nombre TEXT NOT NULL, valor REAL NOT NULL,"
+        " unidad TEXT, ts REAL NOT NULL);");
+    vm_exec_quiet(db, "PRAGMA foreign_keys=OFF;");
+    char *err = NULL;
+    int rc = sqlite3_exec(db, script, NULL, NULL, &err);
+    if (err != NULL) sqlite3_free(err);
+    if (rc != VM_SQLITE_OK) {
+        vm_exec_quiet(db, "ROLLBACK;");
+        vm_exec_quiet(db, "PRAGMA foreign_keys=ON;");
+        return -1;
+    }
+    vm_exec_quiet(db, "PRAGMA foreign_keys=ON;");
+    return 0;
+}
+
 static Vm *vm_create_internal(const char *db_path, int readonly)
 {
     Vm *vm = (Vm *)calloc(1, sizeof(Vm));
@@ -656,12 +870,20 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
         return NULL;
     }
     if (!readonly) {
+        /* Forma fisica literal: migra DBs de cortes anteriores antes
+         * de crear el esquema vigente (idempotente en DBs nuevas). */
+        if (vm_migrate_engrams_literal(vm->db) != 0 ||
+            vm_migrate_core_literal(vm->db) != 0) {
+            sqlite3_close(vm->db);
+            free(vm);
+            return NULL;
+        }
         char *err = NULL;
         int rc = sqlite3_exec(vm->db,
             "CREATE TABLE IF NOT EXISTS engrams ("
             " id INTEGER PRIMARY KEY,"
-            " text TEXT NOT NULL," /* contenido (nombre del prototipo) */
-            " score REAL NOT NULL," /* saliencia */
+            " contenido TEXT NOT NULL,"
+            " saliencia REAL NOT NULL,"
             " brain_id TEXT NOT NULL DEFAULT 'default',"
             " tipo TEXT NOT NULL DEFAULT 'episodica'"
             "  CHECK (tipo IN ('episodica','semantica','procedimental',"
@@ -669,11 +891,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " procedencia TEXT,"
             " veces_acceso INTEGER NOT NULL DEFAULT 0,"
             " ultimo_acceso REAL,"
-            " creado_en REAL NOT NULL DEFAULT 0,"
-            /* Nombres literales del diseño como columnas generadas
-             * (alias de lectura sobre text/score del prototipo). */
-            " contenido TEXT GENERATED ALWAYS AS (text) VIRTUAL,"
-            " saliencia REAL GENERATED ALWAYS AS (score) VIRTUAL);"
+            " creado_en REAL NOT NULL DEFAULT 0);"
             "CREATE TABLE IF NOT EXISTS scripts ("
             " id INTEGER PRIMARY KEY,"
             " name TEXT NOT NULL UNIQUE,"
@@ -720,16 +938,12 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " nmda INTEGER DEFAULT 0,"
             " PRIMARY KEY(brain, pre_idx, post_idx));"
             "CREATE TABLE IF NOT EXISTS sessions ("
-            " id INTEGER PRIMARY KEY, brain TEXT NOT NULL,"
-            " version INTEGER NOT NULL, opened_ms REAL NOT NULL,"
-            " closed INTEGER NOT NULL DEFAULT 0,"
-            /* Forma literal del diseño como alias generados. */
-            " brain_id TEXT GENERATED ALWAYS AS (brain) VIRTUAL,"
-            " session_id TEXT GENERATED ALWAYS AS (CAST(id AS TEXT))"
-            "  VIRTUAL,"
-            " estado TEXT GENERATED ALWAYS AS"
-            "  (CASE WHEN closed=1 THEN 'cerrada' ELSE 'abierta' END)"
-            "  VIRTUAL);"
+            " id TEXT PRIMARY KEY,"
+            " brain_id TEXT NOT NULL REFERENCES brains(id),"
+            " inicio TEXT NOT NULL, fin TEXT,"
+            " estado TEXT NOT NULL DEFAULT 'abierta'"
+            "  CHECK (estado IN ('abierta','cerrada','abortada')),"
+            " version_inicio INTEGER NOT NULL, pid INTEGER, host TEXT);"
             "CREATE TABLE IF NOT EXISTS script_versions ("
             " id INTEGER PRIMARY KEY, name TEXT NOT NULL,"
             " version INTEGER NOT NULL, body TEXT NOT NULL,"
@@ -743,28 +957,33 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " query TEXT NOT NULL, score REAL NOT NULL,"
             " at_ms REAL NOT NULL);"
             "CREATE TABLE IF NOT EXISTS brains ("
-            " name TEXT PRIMARY KEY, created_ms REAL NOT NULL);"
+            " id TEXT PRIMARY KEY, nombre TEXT NOT NULL,"
+            " version INTEGER NOT NULL DEFAULT 1,"
+            " dim_embedding INTEGER NOT NULL DEFAULT 64"
+            "  CHECK (dim_embedding BETWEEN 8 AND 4096),"
+            " creado_en TEXT NOT NULL, actualizado_en TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS engram_vectors ("
             " engram_id INTEGER PRIMARY KEY,"
             " dim INTEGER NOT NULL, vec BLOB NOT NULL);"
-            /* --- Tablas del Apéndice B con semántica propia (corte
-             * actual): registro declarativo del snapshot (bodies/
-             * layers/neurons/synapses/plasticity_rules), observabilidad
-             * (metrics/audit_log) e índices de recuperación. Las claves
-             * brains(name) del prototipo sustituyen a brains(id) del
-             * diseño; los ts son REAL ms como en el resto del esquema. */
+            /* --- Tablas del Apéndice B con semántica propia: registro
+             * declarativo del snapshot (bodies/layers/neurons/
+             * synapses/plasticity_rules), observabilidad
+             * (metrics/audit_log) e índices de recuperación. Forma
+             * fisica literal en brains/sessions/engrams; los ts de
+             * las tablas del prototipo siguen REAL ms (desviacion
+             * declarada frente al TEXT del diseño en esas tablas). */
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             " version INTEGER PRIMARY KEY, aplicada_en REAL NOT NULL);"
             "CREATE TABLE IF NOT EXISTS bodies ("
             " id TEXT PRIMARY KEY,"
-            " brain_id TEXT NOT NULL REFERENCES brains(name),"
+            " brain_id TEXT NOT NULL REFERENCES brains(id),"
             " nombre TEXT NOT NULL, programa TEXT NOT NULL,"
             " hash_programa TEXT NOT NULL,"
             " activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0,1)),"
             " UNIQUE (brain_id, nombre));"
             "CREATE TABLE IF NOT EXISTS layers ("
             " id INTEGER PRIMARY KEY,"
-            " brain_id TEXT NOT NULL REFERENCES brains(name)"
+            " brain_id TEXT NOT NULL REFERENCES brains(id)"
             "   ON DELETE CASCADE,"
             " nombre TEXT NOT NULL,"
             " n_neuronas INTEGER NOT NULL CHECK (n_neuronas > 0),"
@@ -780,7 +999,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " UNIQUE (layer_id, indice));"
             "CREATE TABLE IF NOT EXISTS synapses ("
             " id INTEGER PRIMARY KEY,"
-            " brain_id TEXT NOT NULL REFERENCES brains(name)"
+            " brain_id TEXT NOT NULL REFERENCES brains(id)"
             "   ON DELETE CASCADE,"
             " pre INTEGER NOT NULL REFERENCES neurons(id)"
             "   ON DELETE CASCADE,"
@@ -797,19 +1016,19 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " ON synapses(brain_id);"
             "CREATE TABLE IF NOT EXISTS plasticity_rules ("
             " id INTEGER PRIMARY KEY,"
-            " brain_id TEXT NOT NULL REFERENCES brains(name)"
+            " brain_id TEXT NOT NULL REFERENCES brains(id)"
             "   ON DELETE CASCADE,"
             " nombre TEXT NOT NULL,"
             " params_json TEXT NOT NULL DEFAULT '{}',"
             " UNIQUE (brain_id, nombre));"
             "CREATE TABLE IF NOT EXISTS metrics ("
             " id INTEGER PRIMARY KEY,"
-            " session_id INTEGER REFERENCES sessions(id),"
+            " session_id TEXT REFERENCES sessions(id),"
             " nombre TEXT NOT NULL, valor REAL NOT NULL,"
             " unidad TEXT, ts REAL NOT NULL);"
             "CREATE TABLE IF NOT EXISTS audit_log ("
             " id INTEGER PRIMARY KEY, ts REAL NOT NULL,"
-            " session_id INTEGER,"
+            " session_id TEXT,"
             " actor TEXT NOT NULL, accion TEXT NOT NULL,"
             " objeto TEXT, detalle_json TEXT NOT NULL DEFAULT '{}');"
             "CREATE TABLE IF NOT EXISTS engram_dims ("
@@ -830,15 +1049,15 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             "CREATE TRIGGER trg_engrams_fts_ai"
             " AFTER INSERT ON engrams BEGIN"
             " INSERT INTO engrams_fts(rowid, contenido)"
-            " VALUES(new.id, new.text); END;"
+            " VALUES(new.id, new.contenido); END;"
             "CREATE TRIGGER trg_engrams_fts_ad"
             " AFTER DELETE ON engrams BEGIN"
             " DELETE FROM engrams_fts WHERE rowid=old.id; END;"
             "CREATE TRIGGER trg_engrams_fts_au"
-            " AFTER UPDATE OF text ON engrams BEGIN"
+            " AFTER UPDATE OF contenido ON engrams BEGIN"
             " DELETE FROM engrams_fts WHERE rowid=old.id;"
             " INSERT INTO engrams_fts(rowid, contenido)"
-            " VALUES(new.id, new.text); END;",
+            " VALUES(new.id, new.contenido); END;",
             NULL, NULL, &err);
         if (rc != VM_SQLITE_OK) {
             if (err != NULL) sqlite3_free(err);
@@ -859,7 +1078,6 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 "ALTER TABLE snapshot_neurons ADD COLUMN izh_v REAL DEFAULT -70.0;",
                 "ALTER TABLE snapshot_neurons ADD COLUMN izh_u REAL DEFAULT 0.0;",
                 "ALTER TABLE snapshot_synapses ADD COLUMN is_basic INTEGER DEFAULT 0;",
-                "ALTER TABLE brains ADD COLUMN version INTEGER DEFAULT 0;",
                 "ALTER TABLE consolidations ADD COLUMN replayed INTEGER DEFAULT 0;",
                 "ALTER TABLE scripts ADD COLUMN parent_hash TEXT;",
                 "ALTER TABLE scripts ADD COLUMN author TEXT;",
@@ -892,11 +1110,6 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 "ALTER TABLE engrams ADD COLUMN veces_acceso INTEGER NOT NULL DEFAULT 0;",
                 "ALTER TABLE engrams ADD COLUMN ultimo_acceso REAL;",
                 "ALTER TABLE engrams ADD COLUMN creado_en REAL NOT NULL DEFAULT 0;",
-                "ALTER TABLE engrams ADD COLUMN contenido TEXT GENERATED ALWAYS AS (text) VIRTUAL;",
-                "ALTER TABLE engrams ADD COLUMN saliencia REAL GENERATED ALWAYS AS (score) VIRTUAL;",
-                "ALTER TABLE sessions ADD COLUMN brain_id TEXT GENERATED ALWAYS AS (brain) VIRTUAL;",
-                "ALTER TABLE sessions ADD COLUMN session_id TEXT GENERATED ALWAYS AS (CAST(id AS TEXT)) VIRTUAL;",
-                "ALTER TABLE sessions ADD COLUMN estado TEXT GENERATED ALWAYS AS (CASE WHEN closed=1 THEN 'cerrada' ELSE 'abierta' END) VIRTUAL;",
             };
             for (size_t i = 0; i < sizeof(migrations) / sizeof(migrations[0]); ++i) {
                 char *merr = NULL;
@@ -913,7 +1126,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             char *ferr = NULL;
             sqlite3_exec(vm->db,
                 "INSERT INTO engrams_fts(rowid, contenido) "
-                "SELECT id, text FROM engrams "
+                "SELECT id, contenido FROM engrams "
                 "WHERE id NOT IN (SELECT rowid FROM engrams_fts);",
                 NULL, NULL, &ferr);
             if (ferr != NULL) sqlite3_free(ferr);
@@ -1029,7 +1242,7 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
     }
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO engrams(text, score, brain_id, tipo, procedencia,"
+        "INSERT INTO engrams(contenido, saliencia, brain_id, tipo, procedencia,"
         " veces_acceso, creado_en) VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
@@ -1079,7 +1292,7 @@ static int vm_mem_recall(Vm *vm, const char *query, double *out)
     snprintf(pattern, sizeof(pattern), "%%%s%%", query);
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "SELECT id, score FROM engrams WHERE text LIKE ?1 "
+        "SELECT id, saliencia FROM engrams WHERE contenido LIKE ?1 "
         "ORDER BY id DESC LIMIT 1;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
@@ -1133,7 +1346,9 @@ static void vm_audit_event(Vm *vm, const char *actor, const char *accion,
     if (rc != VM_SQLITE_OK || stmt == NULL) return;
     sqlite3_bind_double(stmt, 1, vm->time_ms);
     if (vm->session_id != 0) {
-        sqlite3_bind_double(stmt, 2, (double)vm->session_id);
+        char idbuf[32];
+        snprintf(idbuf, sizeof(idbuf), "%ld", vm->session_id);
+        sqlite3_bind_text(stmt, 2, idbuf, -1, VM_SQLITE_TRANSIENT);
     } else {
         sqlite3_bind_null(stmt, 2);
     }
@@ -1161,7 +1376,9 @@ static void vm_record_metric(Vm *vm, const char *nombre, double valor,
         "VALUES(?1, ?2, ?3, ?4, ?5);", -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) return;
     if (vm->session_id != 0) {
-        sqlite3_bind_double(stmt, 1, (double)vm->session_id);
+        char idbuf[32];
+        snprintf(idbuf, sizeof(idbuf), "%ld", vm->session_id);
+        sqlite3_bind_text(stmt, 1, idbuf, -1, VM_SQLITE_TRANSIENT);
     } else {
         sqlite3_bind_null(stmt, 1);
     }
@@ -1400,7 +1617,7 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
     /* --- Etapa 2: reordenamiento de candidatos con el score completo  */
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "SELECT e.text, v.vec FROM engrams e "
+        "SELECT e.contenido, v.vec FROM engrams e "
         "LEFT JOIN engram_vectors v ON v.engram_id=e.id WHERE e.id=?1;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
@@ -1897,13 +2114,18 @@ static int vm_snapshot_register(Vm *vm, const char *brain)
     int rc;
 
     rc = sqlite3_prepare_v2(vm->db,
-        "INSERT OR IGNORE INTO brains(name, created_ms, version) "
-        "VALUES(?1, ?2, 0);", -1, &stmt, NULL);
+        "INSERT OR IGNORE INTO brains(id, nombre, version,"
+        " dim_embedding, creado_en, actualizado_en)"
+        " VALUES(?1, ?1, 0, 64, ?2, ?2);", -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: registrar cerebro");
     }
     sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 2, vm->time_ms);
+    {
+        char tbuf[64];
+        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        sqlite3_bind_text(stmt, 2, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
@@ -2533,13 +2755,14 @@ static int vm_session_open(Vm *vm, const char *brain)
         return vm_fail(vm, "ya hay una sesion abierta");
     }
     /* Conflicto tambien al abrir: otra sesion (VM/proceso) con este
-     * cuerpo sigue abierta (closed=0); se falla antes de tocar nada.
+     * cuerpo sigue abierta (estado='abierta'); se falla antes de nada.
      * El bloqueo optimista al commitear sigue protegiendo la carrera
      * entre la apertura y el commit. */
     {
         sqlite3_stmt *chk = NULL;
         int crc = sqlite3_prepare_v2(vm->db,
-            "SELECT COUNT(*) FROM sessions WHERE brain=?1 AND closed=0;",
+            "SELECT COUNT(*) FROM sessions WHERE brain_id=?1"
+            " AND estado='abierta';",
             -1, &chk, NULL);
         if (crc == VM_SQLITE_OK && chk != NULL) {
             sqlite3_bind_text(chk, 1, brain, -1, VM_SQLITE_TRANSIENT);
@@ -2558,20 +2781,23 @@ static int vm_session_open(Vm *vm, const char *brain)
     /* Bloqueo optimista: la version vive en brains; abrir sesion lee la
      * version actual y TX_COMMIT solo avanza si nadie la movio. */
     sqlite3_stmt *stmt = NULL;
+    char time_text[64];
+    snprintf(time_text, sizeof(time_text), "%.6f", vm->time_ms);
     int rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO brains(name, created_ms, version) VALUES(?1, ?2, 0) "
-        "ON CONFLICT(name) DO NOTHING;",
+        "INSERT INTO brains(id, nombre, version, dim_embedding,"
+        " creado_en, actualizado_en) VALUES(?1, ?1, 0, 64, ?2, ?2) "
+        "ON CONFLICT(id) DO NOTHING;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare sesion");
     }
     sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 2, vm->time_ms);
+    sqlite3_bind_text(stmt, 2, time_text, -1, VM_SQLITE_TRANSIENT);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 
     rc = sqlite3_prepare_v2(vm->db,
-        "SELECT version FROM brains WHERE name=?1;",
+        "SELECT version FROM brains WHERE id=?1;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare sesion");
@@ -2583,22 +2809,45 @@ static int vm_session_open(Vm *vm, const char *brain)
     }
     sqlite3_finalize(stmt);
 
+    /* id TEXT de sesion: siguiente entero libre (las filas migradas
+     * conservan su id numerico como texto). */
+    long new_session_id = 1;
     rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO sessions(brain, version, opened_ms, closed) "
-        "VALUES(?1, ?2, ?3, 0);",
+        "SELECT COALESCE(MAX(CAST(id AS INTEGER)),0)+1 FROM sessions;",
+        -1, &stmt, NULL);
+    if (rc == VM_SQLITE_OK && stmt != NULL) {
+        if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
+            new_session_id = (long)sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+    }
+    char session_id_text[32];
+    snprintf(session_id_text, sizeof(session_id_text), "%ld",
+             new_session_id);
+    char host[256];
+    if (gethostname(host, sizeof(host)) != 0) {
+        snprintf(host, sizeof(host), "unknown");
+    }
+    rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO sessions(id, brain_id, inicio, estado,"
+        " version_inicio, pid, host)"
+        " VALUES(?1, ?2, ?3, 'abierta', ?4, ?5, ?6);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare sesion");
     }
-    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 2, (double)version);
-    sqlite3_bind_double(stmt, 3, vm->time_ms);
+    sqlite3_bind_text(stmt, 1, session_id_text, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, brain, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, time_text, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 4, (double)version);
+    sqlite3_bind_double(stmt, 5, (double)getpid());
+    sqlite3_bind_text(stmt, 6, host, -1, VM_SQLITE_TRANSIENT);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
         return vm_fail(vm, "sqlite: abrir sesion");
     }
-    vm->session_id = (long)sqlite3_last_insert_rowid(vm->db);
+    vm->session_id = new_session_id;
     vm->session_version = version;
     free(vm->session_brain);
     vm->session_brain = (char *)malloc(strlen(brain) + 1);
@@ -2623,11 +2872,19 @@ static int vm_session_close(Vm *vm)
     }
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "UPDATE sessions SET closed=1 WHERE id=?1;", -1, &stmt, NULL);
+        "UPDATE sessions SET estado='cerrada', fin=?2 WHERE id=?1;",
+        -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: cerrar sesion");
     }
-    sqlite3_bind_double(stmt, 1, (double)vm->session_id);
+    {
+        char id_text[32];
+        char fin_text[64];
+        snprintf(id_text, sizeof(id_text), "%ld", vm->session_id);
+        snprintf(fin_text, sizeof(fin_text), "%.6f", vm->time_ms);
+        sqlite3_bind_text(stmt, 1, id_text, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, fin_text, -1, VM_SQLITE_TRANSIENT);
+    }
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
@@ -2969,7 +3226,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_pop(vm, &a) != 0) return -1;
             sqlite3_stmt *stmt = NULL;
             int rc = sqlite3_prepare_v2(vm->db,
-                "DELETE FROM engrams WHERE score < ?1;", -1, &stmt, NULL);
+                "DELETE FROM engrams WHERE saliencia < ?1;", -1, &stmt, NULL);
             if (rc != VM_SQLITE_OK || stmt == NULL) {
                 return vm_fail(vm, "sqlite: prepare FORGET");
             }
@@ -2988,7 +3245,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             long merged = 0;
             if (vm_exec_count(vm,
                     "DELETE FROM engrams WHERE id NOT IN "
-                    "(SELECT MAX(id) FROM engrams GROUP BY text);",
+                    "(SELECT MAX(id) FROM engrams GROUP BY contenido);",
                     &merged) != 0) {
                 return -1;
             }
@@ -3183,7 +3440,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             char sql[256];
             snprintf(sql, sizeof(sql),
-                     "SELECT score FROM engrams WHERE text LIKE ?1 "
+                     "SELECT saliencia FROM engrams WHERE contenido LIKE ?1 "
                      "ORDER BY id DESC LIMIT %ld;", k);
             char pattern[512];
             snprintf(pattern, sizeof(pattern), "%%%s%%", in->text);
@@ -3229,8 +3486,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                  * leida al abrir; si otro proceso commiteo antes, abortar. */
                 sqlite3_stmt *stmt = NULL;
                 int rc = sqlite3_prepare_v2(vm->db,
-                    "UPDATE brains SET version=version+1 "
-                    "WHERE name=?1 AND version=?2;",
+                    "UPDATE brains SET version=version+1,"
+                    " actualizado_en=?3 WHERE id=?1 AND version=?2;",
                     -1, &stmt, NULL);
                 if (rc != VM_SQLITE_OK || stmt == NULL) {
                     return vm_fail(vm, "sqlite: prepare version");
@@ -3238,6 +3495,12 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 sqlite3_bind_text(stmt, 1, vm->session_brain, -1,
                                   VM_SQLITE_TRANSIENT);
                 sqlite3_bind_double(stmt, 2, (double)vm->session_version);
+                {
+                    char tbuf[64];
+                    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+                    sqlite3_bind_text(stmt, 3, tbuf, -1,
+                                      VM_SQLITE_TRANSIENT);
+                }
                 rc = sqlite3_step(stmt);
                 long changed = (long)sqlite3_changes(vm->db);
                 sqlite3_finalize(stmt);
@@ -4164,7 +4427,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (cap > 0) {
                 sqlite3_stmt *upd = NULL;
                 rc = sqlite3_prepare_v2(vm->db,
-                    "UPDATE engrams SET score=MIN(1.0, score + 0.05 * ?2) "
+                    "UPDATE engrams SET saliencia=MIN(1.0, saliencia + 0.05 * ?2) "
                     "WHERE id=?1;", -1, &upd, NULL);
                 if (rc != VM_SQLITE_OK || upd == NULL) {
                     free(sel_ids);
