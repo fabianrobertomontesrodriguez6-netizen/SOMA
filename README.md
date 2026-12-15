@@ -6,6 +6,10 @@
 
 **Lenguaje para simulación neuronal biofísica que compila a C.**
 
+**Repo:** https://github.com/fabianrobertomontesrodriguez6-netizen/SOMA ·
+**Demo (video ~1:48):** [`assets/demo.mp4`](assets/demo.mp4) ·
+**Paper (borrador PDF):** [`paper_soma.pdf`](paper_soma.pdf)
+
 Soma v0.2 trata con células excitables que se comunican mediante sinapsis con
 dinámica química, retardo y plasticidad. El sustrato de rendimiento es C; el
 frontend del lenguaje será Python y generará C (Fase 3).
@@ -22,7 +26,7 @@ El plan completo y las notas de diseño están en
 | **Fase 2** | Sinapsis con retardo + AMPA (doble exponencial) | ✅ |
 | **Fase 3** | Lexer + parser + AST + codegen C (`.soma` end-to-end, `soma run`) | ✅ |
 | **Fase 4** | Redes, STDP, `launch`, benchmarks (`make bench`) | ✅ |
-| **Fase 5** | v0.1 pública: docs, ejemplos, paper, demo | 🟡 borrador de paper y ejemplos listos; falta formato/entrega y video |
+| **Fase 5** | v0.1 pública: docs, ejemplos, paper, demo | ✅ repo público, paper PDF y video demo; falta envío a workshop |
 
 ## Requisitos
 
