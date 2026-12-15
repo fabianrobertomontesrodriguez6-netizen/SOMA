@@ -508,6 +508,7 @@ void network_config_default(NetworkConfig *cfg)
     cfg->tau_spread = 0.3;
     cfg->conductance_spread = 0.5;
     cfg->noise_sigma_pa = 0.0;
+    cfg->corr_noise_frac = 0.0;
     cfg->adapt_step_pa = 0.0;
     cfg->adapt_tau_ms = 100.0;
     cfg->seed = 1;
@@ -618,7 +619,9 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         cfg->tau_spread < 0.0 || cfg->tau_spread > 0.9 ||
         cfg->conductance_spread < 0.0 || cfg->conductance_spread > 0.95 ||
         cfg->lif_params.tau_m <= 0.0 || cfg->lif_params.r_m <= 0.0 ||
-        cfg->noise_sigma_pa < 0.0 || cfg->adapt_step_pa < 0.0 ||
+        cfg->noise_sigma_pa < 0.0 ||
+        cfg->corr_noise_frac < 0.0 || cfg->corr_noise_frac > 1.0 ||
+        cfg->adapt_step_pa < 0.0 ||
         (cfg->adapt_step_pa > 0.0 && cfg->adapt_tau_ms <= 0.0) ||
         cfg->homeo_target_hz < 0.0 || cfg->homeo_eta < 0.0 ||
         (cfg->homeo_target_hz > 0.0 && cfg->homeo_tau_ms <= 0.0) ||
@@ -972,6 +975,11 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         homeo_decay = exp(-cfg->dt_ms / cfg->homeo_tau_ms);
     }
     double bcm_decay = exp(-cfg->dt_ms / 20.0);
+    /* Ruido correlado: varianza total constante sigma^2 repartida entre
+     * componente independiente (1-f) y compartida por paso (f). Con
+     * f=0 no se sortea componente compartida: flujo identico al previo. */
+    double noise_indep_scale = sqrt(1.0 - cfg->corr_noise_frac);
+    double noise_shared_scale = sqrt(cfg->corr_noise_frac);
 
     if (cfg->record_idx >= 0) {
         fprintf(out, "time_ms,v_mv\n");
@@ -1026,6 +1034,9 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
             }
         }
 
+        double shared_noise = (cfg->noise_sigma_pa > 0.0 &&
+                               cfg->corr_noise_frac > 0.0)
+            ? gauss_next(&noise_rng) : 0.0;
         int n_spiked = 0;
         for (int i = 0; i < n; ++i) {
             double i_total = neurons[i].i_ext + i_syn[i];
@@ -1034,7 +1045,9 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
                 i_total -= adapt[i];
             }
             if (cfg->noise_sigma_pa > 0.0) {
-                i_total += cfg->noise_sigma_pa * gauss_next(&noise_rng);
+                i_total += cfg->noise_sigma_pa *
+                    (noise_indep_scale * gauss_next(&noise_rng) +
+                     noise_shared_scale * shared_noise);
             }
             if (cfg->homeo_target_hz > 0.0) {
                 rate_est[i] *= homeo_decay;

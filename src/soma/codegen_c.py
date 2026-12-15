@@ -422,6 +422,10 @@ class CodegenC:
             f"    cfg.prune_period_steps = {int(sp.get('prune_period', 0))};",
             f"    cfg.prune_w_threshold = {_c_double(sp.get('prune_w_threshold', 0.05))};",
             f"    cfg.record_idx = {self.program.launch.record if self.program.launch.record is not None else -1};",
+            f"    cfg.noise_sigma_pa = {_c_double(sp.get('noise_sigma', 0.0))};",
+            f"    cfg.corr_noise_frac = {_c_double(sp.get('corr_noise_frac', 0.0))};",
+            f"    cfg.adapt_step_pa = {_c_double(sp.get('adapt_step', 0.0))};",
+            f"    cfg.adapt_tau_ms = {_c_double(sp.get('adapt_tau', 100.0))};",
         ]
         # Redes de ejemplo pequenas: totalmente conectadas salvo orden.
         default_prob = 1.0 if len(neurons) <= 10 else 0.01

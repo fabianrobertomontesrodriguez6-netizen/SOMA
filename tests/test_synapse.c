@@ -1029,6 +1029,66 @@ static void test_homeostasis_and_pruning(void)
     CHECK(pruned.total_spikes < unpruned.total_spikes);
 }
 
+static void test_correlated_noise(void)
+{
+    NetworkConfig cfg;
+    network_config_default(&cfg);
+    cfg.n_neurons = 100;
+    cfg.duration_ms = 200.0;
+    cfg.dt_ms = 0.1;
+    cfg.i_ext_pa = 115.0;
+    cfg.driven_fraction = 1.0;
+    cfg.connect_prob = 0.01;
+    cfg.conductance_ns = 1.5;
+    cfg.inhibitory_conductance_ns = 4.5;
+    cfg.noise_sigma_pa = 150.0;
+    cfg.adapt_step_pa = 25.0;
+    cfg.adapt_tau_ms = 80.0;
+    cfg.seed = 1;
+
+    NetworkResult r_indep1;
+    NetworkResult r_indep2;
+    NetworkResult r_corr1;
+    NetworkResult r_corr2;
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &cfg, &r_indep1) == 0);
+    fclose(f);
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &cfg, &r_indep2) == 0);
+    fclose(f);
+    CHECK(r_indep1.total_spikes == r_indep2.total_spikes);
+    CHECK(r_indep1.total_spikes > 0);
+
+    NetworkConfig cc = cfg;
+    cc.corr_noise_frac = 0.5;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &cc, &r_corr1) == 0);
+    fclose(f);
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &cc, &r_corr2) == 0);
+    fclose(f);
+    CHECK(r_corr1.total_spikes == r_corr2.total_spikes);
+    CHECK(r_corr1.total_spikes > 0);
+
+    /* Fraccion fuera de [0,1]: configuracion invalida. */
+    NetworkConfig bad = cfg;
+    bad.corr_noise_frac = 1.5;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    NetworkResult dummy;
+    CHECK(sim_run_network(f, &bad, &dummy) != 0);
+    fclose(f);
+}
+
 int main(void)
 {
     test_lif_integrate_i();
@@ -1046,6 +1106,7 @@ int main(void)
     test_triplet_bcm_unit();
     test_topologies_counts();
     test_homeostasis_and_pruning();
+    test_correlated_noise();
     test_pair_basic_delayed();
     test_pair_chemical_delayed();
 

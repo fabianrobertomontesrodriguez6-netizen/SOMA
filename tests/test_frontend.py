@@ -518,6 +518,19 @@ class TestVmCodegen(unittest.TestCase):
             self.assertEqual(result.returncode, 1, mode)
             self.assertIn("record", result.stdout + result.stderr)
 
+    def test_network_noise_params_c_path_and_vm_rejection(self):
+        text = self._network_text(
+            "random", 0.0,
+            extra=("noise_sigma: 150 corr_noise_frac: 0.5 "
+                   "adapt_step: 25 adapt_tau: 80"))
+        c_result, c_lines = self._run_text("run", text)
+        self.assertEqual(c_result.returncode, 0,
+                         c_result.stdout + c_result.stderr)
+        self.assertGreater(len(c_lines), 1)
+        vm_result, _ = self._run_text("vmrun", text)
+        self.assertEqual(vm_result.returncode, 1)
+        self.assertIn("no soportados en VM", vm_result.stdout + vm_result.stderr)
+
     def test_vmrun_example4_chemical_pair(self):
         result, _ = run_soma_cli(
             "vmrun", str(EXAMPLES / "example4_two_chemical.soma"))

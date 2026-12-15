@@ -137,6 +137,9 @@ typedef struct {
     double tau_spread;
     double conductance_spread;
     double noise_sigma_pa;  /* sigma del ruido gaussiano por neurona/paso (0=off) */
+    double corr_noise_frac; /* fraccion [0,1] de varianza compartida por
+                               paso entre neuronas (ruido correlado);
+                               0 = independiente (defecto) */
     double adapt_step_pa;   /* corriente de adaptacion que suma cada spike (0=off) */
     double adapt_tau_ms;    /* decaimiento de la adaptacion */
     unsigned long seed;    /* RNG determinista de la conectividad */

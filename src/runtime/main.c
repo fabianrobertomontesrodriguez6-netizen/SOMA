@@ -91,6 +91,7 @@ static void usage(FILE *out)
         "  --record IDX   traza time_ms,v_mv de la neurona IDX (defecto: eventos)\n"
         "  --tau-m/--v-rest/--v-thresh/--v-reset/--r-m params LIF base (20/-70/-55/-75/100)\n"
         "  --noise-sigma PA sigma de ruido gaussiano por paso (0)\n"
+        "  --corr-noise-frac F fraccion de varianza de ruido compartida (0)\n"
         "  --adapt-step PA adaptacion por spike en pA (0)\n"
         "  --adapt-tau MS constante de la adaptacion (100)\n"
         "  --delay MS       retardo sinaptico (5)\n"
@@ -658,6 +659,12 @@ static int cmd_network(int argc, char **argv)
             if (next_double(argc, argv, &i, arg, &cfg.lif_params.r_m) != 0) return 2;
         } else if (strcmp(arg, "--noise-sigma") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.noise_sigma_pa) != 0) return 2;
+        } else if (strcmp(arg, "--corr-noise-frac") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.corr_noise_frac) != 0) return 2;
+            if (cfg.corr_noise_frac < 0.0 || cfg.corr_noise_frac > 1.0) {
+                fprintf(stderr, "error: --corr-noise-frac fuera de [0,1]\n");
+                return 2;
+            }
         } else if (strcmp(arg, "--adapt-step") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.adapt_step_pa) != 0) return 2;
         } else if (strcmp(arg, "--adapt-tau") == 0) {

@@ -395,6 +395,12 @@ def soma_vm_text(soma_text: str) -> str:
         # heterogeneidad por neurona/sinapsis con su propio RNG y
         # reparto inhibidor uniforme, para que VM y via C coincidan.
         sp_net = syn.params if syn is not None else {}
+        if (float(sp_net.get("noise_sigma", 0.0)) > 0.0
+                or float(sp_net.get("corr_noise_frac", 0.0)) > 0.0
+                or float(sp_net.get("adapt_step", 0.0)) > 0.0):
+            raise ValueError(
+                "network VM: noise_sigma/corr_noise_frac/adapt_step "
+                "no soportados en VM aun (usa la via C con soma run)")
         base = neurons[0].params
         het_rng = _Rng(((1 * 0x9E3779B97F4A7C15) ^ 0xA0761D6477A8D3D9) & _MASK64)
         if het_rng.state == 0:

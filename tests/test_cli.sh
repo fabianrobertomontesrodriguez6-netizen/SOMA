@@ -156,6 +156,11 @@ if printf 'abc\n' | "$BIN" vm "$OUT_DIR/input_prog.txt" 2>/dev/null; then exit 1
 [ "$(wc -l < "$OUT_DIR/net_record.csv")" -eq 101 ]
 if "$BIN" network --n 10 --record 99 --out "$OUT_DIR/net_record_bad.csv" 2>/dev/null; then exit 1; fi
 
+# Ruido correlado: corre con fraccion valida y rechaza fuera de [0,1]
+"$BIN" network --n 50 --duration 50 --noise-sigma 150 --corr-noise-frac 0.5 --out "$OUT_DIR/net_corr.csv" >/dev/null
+[ "$(head -1 "$OUT_DIR/net_corr.csv")" = "time_ms,neuron" ]
+if "$BIN" network --n 50 --corr-noise-frac 1.5 --out "$OUT_DIR/net_corr_bad.csv" 2>/dev/null; then exit 1; fi
+
 # Scripts recuperados de la BD en sandbox (hijo con BD solo lectura)
 "$BIN" script-save "$OUT_DIR/soma.db" demo2 examples/vm_synapse_demo.txt >/dev/null
 info1=$("$BIN" script-info "$OUT_DIR/soma.db" demo2)
