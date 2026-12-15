@@ -43,6 +43,142 @@ def _is_inhibitory(idx, n, n_inhib):
         return True
     return (idx + 1) * n_inhib // n > idx * n_inhib // n
 
+
+_TOPOLOGIES = ("random", "spatial", "smallworld", "scalefree", "layered")
+
+
+def _round_half_away(value):
+    """Espejo de llround() para valores >= 0 (prob * n)."""
+    return math.floor(value + 0.5) if value >= 0 else math.ceil(value - 0.5)
+
+
+def _generate_edges(n, prob, topology, topo_param):
+    """Genera la lista de aristas (pre, post) espejando sim_run_network.
+
+    Mismo orden de consumo del RNG de conectividad que sim.c:
+    random/spatial/layered sortean un uniforme por par ordenado (sin
+    sortear en la diagonal); smallworld sortea beta (+ candidato si
+    recablea) por vecino; scalefree sortea hasta m destinos únicos por
+    neurona nueva con probabilidad proporcional al grado."""
+    if topology is None:
+        topology = "random"
+    if topology not in _TOPOLOGIES:
+        raise ValueError(f"topology no soportada en VM: {topology!r}")
+    prob = float(prob)
+    topo_param = float(topo_param)
+    if not (0.0 <= prob <= 1.0):
+        raise ValueError(f"connect_prob fuera de [0,1]: {prob!r}")
+    rng = _Rng(1 | 1)
+    edges = []
+    if topology == "smallworld":
+        kk = _round_half_away(prob * n)
+        if kk < 2:
+            kk = 2
+        half = kk // 2
+        if half < 1:
+            half = 1
+        beta = topo_param if topo_param > 0.0 else 0.1
+        for i in range(n):
+            for off in range(1, half + 1):
+                j = (i + off) % n
+                if rng.uniform() < beta:
+                    cand = int(rng.uniform() * n)
+                    if 0 <= cand < n and cand != i:
+                        j = cand
+                edges.append((i, j))
+    elif topology == "scalefree":
+        m = int(topo_param) if topo_param >= 1.0 else 2
+        if m > n - 1:
+            m = n - 1
+        deg = [0] * n
+        init_nodes = min(m + 1, n)
+        for a in range(init_nodes):
+            for b in range(init_nodes):
+                if a == b:
+                    continue
+                edges.append((a, b))
+                deg[a] += 1
+                deg[b] += 1
+        for v in range(init_nodes, n):
+            chosen = []
+            picked = 0
+            while picked < m:
+                total = sum(deg[u] for u in range(v))
+                if total <= 0:
+                    break
+                r = rng.uniform() * total
+                pick = v - 1
+                cum = 0
+                for u in range(v):
+                    cum += deg[u]
+                    if r < cum:
+                        pick = u
+                        break
+                if pick not in chosen:
+                    chosen.append(pick)
+                    picked += 1
+            for t in chosen:
+                edges.append((v, t))
+                deg[v] += 1
+                deg[t] += 1
+    else:
+        sigma = topo_param if topo_param > 0.0 else 0.1
+        layers = int(topo_param) if topo_param >= 1.0 else 4
+        for i in range(n):
+            for j in range(n):
+                if i == j:
+                    continue
+                u = rng.uniform()
+                if topology == "spatial":
+                    d = abs(i - j) / n if n else 0.0
+                    if d > 0.5:
+                        d = 1.0 - d
+                    accept = u < prob * math.exp(-d / sigma)
+                elif topology == "layered":
+                    accept = (j * layers // n == i * layers // n + 1
+                              and u < prob)
+                else:
+                    accept = u < prob
+                if accept:
+                    edges.append((i, j))
+    return edges
+
+
+_PLASTICITY_MODE = {"pairwise": 0, "triplet": 1, "bcm": 2}
+
+
+def _emit_dynamics(lines, sp, *, network):
+    """Emite SET_PLASTICITY (+ homeostasis/poda en red) si el programa
+    los pide; valida valores como el runtime para no divergir en silencio."""
+    if "plasticity" in sp:
+        name = sp["plasticity"]
+        if name not in _PLASTICITY_MODE:
+            raise ValueError(f"plasticity no soportada en VM: {name!r}")
+        lines.append(f"PUSH_CONST {float(_PLASTICITY_MODE[name])!r}")
+        lines.append("SET_PLASTICITY")
+    if not network:
+        return
+    if any(k in sp for k in ("homeo_target_hz", "homeo_eta", "homeo_tau")):
+        target = float(sp.get("homeo_target_hz", 0.0))
+        eta = float(sp.get("homeo_eta", 0.1))
+        tau = float(sp.get("homeo_tau", 1000.0))
+        if target < 0.0 or eta < 0.0 or (target > 0.0 and tau <= 0.0):
+            raise ValueError("homeostasis VM: target/eta/tau invalidos")
+        if target > 0.0:
+            lines.append(f"PUSH_CONST {target!r}")
+            lines.append(f"PUSH_CONST {eta!r}")
+            lines.append(f"PUSH_CONST {tau!r}")
+            lines.append("SET_HOMEOSTASIS")
+    if "prune_period" in sp or "prune_w_threshold" in sp:
+        period_f = float(sp.get("prune_period", 0))
+        threshold = float(sp.get("prune_w_threshold", 0.05))
+        if period_f < 0 or period_f != int(period_f) or threshold < 0.0:
+            raise ValueError("poda VM: periodo/umbral invalidos")
+        if int(period_f) > 0:
+            lines.append(f"PUSH_CONST {float(int(period_f))!r}")
+            lines.append(f"PUSH_CONST {threshold!r}")
+            lines.append("SET_PRUNING")
+
 _DEFAULT_LIF = {
     "tau_m": 20.0,
     "v_rest": -70.0,
@@ -57,15 +193,53 @@ def _steps(program):
 
 
 def _emit_neuron(lines, neuron, i_ext_override=None):
-    """Emite la creacion de una neurona (LIF por defecto/con parametros o Izh)."""
+    """Emite la creacion de una neurona (LIF/Izhikevich/AdEx/HH/Multi)."""
+    params = neuron.params
+    i_ext = (float(i_ext_override) if i_ext_override is not None
+             else float(params.get("i_ext", 0.0)))
+    if neuron.type == NeuronType.ADEX:
+        # Pila VM: i_ext, tau_m, v_rest, v_thresh, v_reset, r_m,
+        # delta_t, tau_w, a, b (el tope se consume primero).
+        for v in (i_ext,
+                  float(params.get("tau_m", 20.0)),
+                  float(params.get("v_rest", -70.0)),
+                  float(params.get("v_thresh", -50.0)),
+                  float(params.get("v_reset", -60.0)),
+                  float(params.get("r_m", 100.0)),
+                  float(params.get("delta_t", 2.0)),
+                  float(params.get("tau_w", 30.0)),
+                  float(params.get("a", 2.0)),
+                  float(params.get("b", 60.0))):
+            lines.append(f"PUSH_CONST {float(v)!r}")
+        lines.append("NEW_NEURON_ADEX")
+        return
+    if neuron.type == NeuronType.HH:
+        lines.append(f"PUSH_CONST {i_ext!r}")
+        lines.append("NEW_NEURON_HH")
+        return
+    if neuron.type == NeuronType.MULTI2:
+        # Pila VM: i_soma, i_dend, tau_m, v_rest, v_thresh, v_reset,
+        # r_m, tau_d, v_rest_d, r_d, g_c.
+        v_rest = float(params.get("v_rest", -70.0))
+        for v in (i_ext,
+                  float(params.get("i_dend", 0.0)),
+                  float(params.get("tau_m", 20.0)),
+                  v_rest,
+                  float(params.get("v_thresh", -55.0)),
+                  float(params.get("v_reset", -75.0)),
+                  float(params.get("r_m", 100.0)),
+                  float(params.get("tau_d", 20.0)),
+                  float(params.get("v_rest_d", v_rest)),
+                  float(params.get("r_d", 100.0)),
+                  float(params.get("g_c", 10.0))):
+            lines.append(f"PUSH_CONST {float(v)!r}")
+        lines.append("NEW_NEURON_MULTI2")
+        return
     if neuron.type not in (NeuronType.LIF, NeuronType.IZHIKEVICH):
         raise ValueError(
             f"neurona {neuron.type.value} no soportada en VM aun "
             "(usa la via C con soma run)"
         )
-    params = neuron.params
-    i_ext = (float(i_ext_override) if i_ext_override is not None
-             else float(params.get("i_ext", 0.0)))
     if neuron.type == NeuronType.IZHIKEVICH:
         # Orden de pila VM: v0, a, b, c, d, i_ext (el tope se consume primero).
         lines.append(f"PUSH_CONST {float(params.get('v0', -70.0))!r}")
@@ -128,7 +302,10 @@ def _emit_body(lines, statements):
                 f"MEM_RECALL_HYBRID {_quoted(stmt.text)} {_num(stmt.value2)}")
             lines.append("PRINT")
         elif kind == "replay":
-            lines.append("MEM_REPLAY")
+            if stmt.value is None:
+                lines.append("MEM_REPLAY")
+            else:
+                lines.append(f"MEM_REPLAY {_num(stmt.value)}")
             lines.append("POP")
         elif kind == "olvidar":
             lines.append(f"PUSH_CONST {_num(stmt.value)}")
@@ -169,10 +346,17 @@ def soma_vm_text(soma_text: str) -> str:
             f"solver no soportado en VM: {program.launch.solver!r} "
             "(el tick VM es Euler)"
         )
+    if program.launch.dt_ms <= 0.0:
+        raise ValueError("launch dt debe ser positivo en la VM")
     neurons = program.neurons
     synapses = program.synapses
     has_body = bool(program.body)
     lines: list[str] = []
+    if program.launch.dt_ms != 0.1:
+        # Antes de crear neuronas/sinapsis: los factores de decaimiento
+        # sinaptico se precomputan con el dt de la VM al crearlas.
+        lines.append(f"PUSH_CONST {float(program.launch.dt_ms)!r}")
+        lines.append("SET_DT")
 
     if program.networks:
         if not (1 <= len(neurons) <= 64):
@@ -180,6 +364,11 @@ def soma_vm_text(soma_text: str) -> str:
         if len(synapses) > 1:
             raise ValueError("network VM: como maximo 1 sinapsis plantilla")
         syn = synapses[0] if synapses else None
+        if any(n.type != NeuronType.LIF for n in neurons):
+            raise ValueError(
+                "network VM: solo se soportan neuronas LIF "
+                "(otros tipos van por la via C con soma run)"
+            )
         # Replicar la generacion de sim_run_network (misma semilla=1):
         # heterogeneidad por neurona/sinapsis con su propio RNG y
         # reparto inhibidor uniforme, para que VM y via C coincidan.
@@ -191,6 +380,7 @@ def soma_vm_text(soma_text: str) -> str:
         if "dopamine" in sp_net:
             lines.append(f"PUSH_CONST {float(sp_net['dopamine'])!r}")
             lines.append("SET_DOPAMINE")
+        _emit_dynamics(lines, sp_net, network=True)
         for _ in neurons:
             tau_factor = 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.3
             ext_factor = max(0.05, 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.5)
@@ -204,61 +394,81 @@ def soma_vm_text(soma_text: str) -> str:
             lines.append(f"PUSH_CONST {float(base.get('r_m', 100.0))!r}")
             lines.append("NEW_NEURON_PARAMS")
             lines.append("POP")
-        if syn is not None:
-            sp = syn.params
-            cond_base = float(sp.get("conductance", 50.0))
-            delay = float(sp.get("delay", 5.0))
-            rise = float(sp.get("tau_rise", 50.0 if syn.kind in (
-                SynapseType.NMDA, SynapseType.GABAB) else 0.5))
-            decay = float(sp.get("tau_decay", 100.0 if syn.kind in (
-                SynapseType.NMDA, SynapseType.GABAB) else 5.0))
-            rev_exc = float(sp.get("reversal", -80.0 if syn.kind == SynapseType.GABAA
-                                   else -90.0 if syn.kind == SynapseType.GABAB
-                                   else 0.0))
-            inh_frac = float(sp.get("inhibitory_fraction", 0.2))
-            inh_rev = float(sp.get("inhibitory_reversal", -80.0))
-            inh_cond = float(sp.get("inhibitory_conductance", 50.0))
-            inh_delay = float(sp.get("inhibitory_delay", 2.0))
-            inh_rise = float(sp.get("inhibitory_tau_rise", 0.3))
-            inh_decay = float(sp.get("inhibitory_tau_decay", 3.0))
-            n_neur = len(neurons)
-            n_inhib = int(math.ceil(inh_frac * n_neur))
-            prob = float(sp.get(
-                "connect_prob", 1.0 if n_neur <= 10 else 0.01))
-            conn_rng = _Rng(1 | 1)
-            for i in range(n_neur):
-                for j in range(n_neur):
-                    if i == j:
-                        continue
-                    if conn_rng.uniform() >= prob:
-                        continue
-                    cond_factor = max(
-                        0.05, 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.5)
-                    inhib = _is_inhibitory(i, n_neur, n_inhib)
-                    cond = (inh_cond if inhib else cond_base) * cond_factor
-                    rev = inh_rev if inhib else rev_exc
-                    delay_e = inh_delay if inhib else delay
-                    rise_e = inh_rise if inhib else rise
-                    decay_e = inh_decay if inhib else decay
-                    lines.append(f"PUSH_CONST {i}.0")
-                    lines.append(f"PUSH_CONST {j}.0")
-                    lines.append(f"PUSH_CONST {cond!r}")
-                    if syn.kind == SynapseType.ELECTRICAL:
-                        lines.append("NEW_SYNAPSE_GAP")
-                        continue
-                    lines.append(f"PUSH_CONST {delay_e!r}")
-                    if syn.kind in (SynapseType.CHEMICAL, SynapseType.NMDA,
-                                    SynapseType.GABAA, SynapseType.GABAB):
-                        lines.append(f"PUSH_CONST {rise_e!r}")
-                        lines.append(f"PUSH_CONST {decay_e!r}")
-                        lines.append(f"PUSH_CONST {rev!r}")
-                        if syn.kind == SynapseType.NMDA and not inhib:
-                            lines.append("NEW_SYNAPSE_NMDA_REV")
-                        else:
-                            lines.append("NEW_SYNAPSE_TAUS_REV")
-                    else:
-                        lines.append(f"PUSH_CONST {rev!r}")
-                        lines.append("NEW_SYNAPSE_BASIC_REV")
+        # Sin sinapsis plantilla, la via C usa el defecto basic/50nS/5ms
+        # de network_config_default; la VM replica ese mismo defecto.
+        sp = sp_net
+        syn_kind = syn.kind if syn is not None else SynapseType.BASIC
+        cond_base = float(sp.get("conductance", 50.0))
+        delay = float(sp.get("delay", 5.0))
+        rise = float(sp.get("tau_rise", 50.0 if syn_kind in (
+            SynapseType.NMDA, SynapseType.GABAB) else 0.5))
+        decay = float(sp.get("tau_decay", 100.0 if syn_kind in (
+            SynapseType.NMDA, SynapseType.GABAB) else 5.0))
+        rev_exc = float(sp.get("reversal", -80.0 if syn_kind == SynapseType.GABAA
+                               else -90.0 if syn_kind == SynapseType.GABAB
+                               else 0.0))
+        # Presets GABA del nucleo (sim.c): en aristas no inhibidoras fijan
+        # reversal (y en GABA-B tambien los taus), ignorando lo declarado.
+        if syn_kind == SynapseType.GABAA:
+            rev_exc = -80.0
+        elif syn_kind == SynapseType.GABAB:
+            rev_exc = -90.0
+            rise = 50.0
+            decay = 100.0
+        inh_frac = float(sp.get("inhibitory_fraction", 0.2))
+        if not (0.0 <= inh_frac <= 1.0):
+            raise ValueError(
+                f"inhibitory_fraction fuera de [0,1]: {inh_frac!r}")
+        inh_rev = float(sp.get("inhibitory_reversal", -80.0))
+        inh_cond = float(sp.get("inhibitory_conductance", 50.0))
+        inh_delay = float(sp.get("inhibitory_delay", 2.0))
+        inh_rise = float(sp.get("inhibitory_tau_rise", 0.3))
+        inh_decay = float(sp.get("inhibitory_tau_decay", 3.0))
+        n_neur = len(neurons)
+        n_inhib = int(math.ceil(inh_frac * n_neur))
+        prob = float(sp.get(
+            "connect_prob", 1.0 if n_neur <= 10 else 0.01))
+        edges = _generate_edges(
+            n_neur, prob, sp.get("topology", "random"),
+            sp.get("topo_param", 0.0))
+        if len(edges) > 4096:
+            raise ValueError(
+                "network VM: demasiadas sinapsis para la VM "
+                f"({len(edges)} > 4096)"
+            )
+        for (i, j) in edges:
+            cond_factor = max(
+                0.05, 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.5)
+            inhib = _is_inhibitory(i, n_neur, n_inhib)
+            if syn_kind == SynapseType.ELECTRICAL:
+                # En el nucleo la electrica usa siempre la conductancia
+                # excitadora base (sin rama inhibidora).
+                cond = cond_base * cond_factor
+            else:
+                cond = (inh_cond if inhib else cond_base) * cond_factor
+            rev = inh_rev if inhib else rev_exc
+            delay_e = inh_delay if inhib else delay
+            rise_e = inh_rise if inhib else rise
+            decay_e = inh_decay if inhib else decay
+            lines.append(f"PUSH_CONST {float(i)!r}")
+            lines.append(f"PUSH_CONST {float(j)!r}")
+            lines.append(f"PUSH_CONST {cond!r}")
+            if syn_kind == SynapseType.ELECTRICAL:
+                lines.append("NEW_SYNAPSE_GAP")
+                continue
+            lines.append(f"PUSH_CONST {delay_e!r}")
+            if syn_kind in (SynapseType.CHEMICAL, SynapseType.NMDA,
+                            SynapseType.GABAA, SynapseType.GABAB):
+                lines.append(f"PUSH_CONST {rise_e!r}")
+                lines.append(f"PUSH_CONST {decay_e!r}")
+                lines.append(f"PUSH_CONST {rev!r}")
+                if syn_kind == SynapseType.NMDA and not inhib:
+                    lines.append("NEW_SYNAPSE_NMDA_REV")
+                else:
+                    lines.append("NEW_SYNAPSE_TAUS_REV")
+            else:
+                lines.append(f"PUSH_CONST {rev!r}")
+                lines.append("NEW_SYNAPSE_BASIC_REV")
         if not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")
@@ -292,6 +502,7 @@ def soma_vm_text(soma_text: str) -> str:
         if "dopamine" in sp:
             lines.append(f"PUSH_CONST {float(sp['dopamine'])!r}")
             lines.append("SET_DOPAMINE")
+        _emit_dynamics(lines, sp, network=False)
         _emit_neuron(lines, neurons[0], program.launch.inject_pa)
         _emit_neuron(lines, neurons[1], program.launch.inject_pa)
         # Pila: [pre=0, post=1]; la sinapsis consume post/pre tras
@@ -310,9 +521,15 @@ def soma_vm_text(soma_text: str) -> str:
             rise_d = {"nmda": 50.0, "gabab": 50.0}.get(syn.kind.value, 0.5)
             decay_d = {"nmda": 100.0, "gabab": 100.0}.get(syn.kind.value, 5.0)
             rev_d = {"gabaa": -80.0, "gabab": -90.0}.get(syn.kind.value, rev)
+            rise_e = float(sp.get("tau_rise", rise_d))
+            decay_e = float(sp.get("tau_decay", decay_d))
+            if syn.kind == SynapseType.GABAB:
+                # Preset del nucleo: taus lentos fijos (ver sim_run_pair).
+                rise_e = 50.0
+                decay_e = 100.0
             lines.append(f"PUSH_CONST {delay!r}")
-            lines.append(f"PUSH_CONST {float(sp.get('tau_rise', rise_d))!r}")
-            lines.append(f"PUSH_CONST {float(sp.get('tau_decay', decay_d))!r}")
+            lines.append(f"PUSH_CONST {rise_e!r}")
+            lines.append(f"PUSH_CONST {decay_e!r}")
             lines.append(f"PUSH_CONST {rev_d!r}")
             if syn.kind == SynapseType.NMDA:
                 lines.append("NEW_SYNAPSE_NMDA_REV")

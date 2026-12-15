@@ -65,6 +65,21 @@ extern "C" {
  *                        a stdout y push(rc) (0 ok, 1 timeout, -1 error)
  *   MEM_LINK          -> pop peso, pop id2, pop id1; inserta enlace
  *                        asociativo engram_links y push(1)
+ *   SET_DT            -> pop dt_ms (>0); paso de integracion de la VM
+ *                        (defecto 0.1; debe fijarse antes de crear
+ *                        sinapsis para que sus decaimientos usen ese dt)
+ *   NEW_NEURON_ADEX   -> pop b,a,tau_w,delta_t,r_m,v_reset,v_thresh,
+ *                        v_rest,tau_m,i_ext; crea AdEx (push indice)
+ *   NEW_NEURON_HH     -> pop i_ext (uA/cm2); crea Hodgkin-Huxley
+ *   NEW_NEURON_MULTI2 -> pop g_c,r_d,v_rest_d,tau_d,r_m,v_reset,
+ *                        v_thresh,v_rest,tau_m,i_dend,i_soma; crea el
+ *                        bicompartimental (la corriente sinaptica entra
+ *                        por la dendrita; EXCITE suma al soma)
+ *   SET_PLASTICITY    -> pop modo (0 pairwise, 1 triplet, 2 BCM)
+ *   SET_HOMEOSTASIS   -> pop tau_ms, eta, target_hz; homeostasis de
+ *                        umbral LIF (target=0 la apaga)
+ *   SET_PRUNING       -> pop umbral_w, periodo_pasos; poda periodica
+ *                        de sinapsis chemical debiles (0 apaga)
  *   PRINT            -> pop y printf("%g\n")
  *   HALT             -> fin del programa (rc=0)
  *
@@ -117,7 +132,14 @@ typedef enum {
     VM_NEW_SYNAPSE_TAUS_REV,
     VM_NEW_SYNAPSE_GAP,
     VM_NEW_SYNAPSE_NMDA_REV,
-    VM_SET_DOPAMINE
+    VM_SET_DOPAMINE,
+    VM_SET_DT,
+    VM_NEW_NEURON_ADEX,
+    VM_NEW_NEURON_HH,
+    VM_NEW_NEURON_MULTI2,
+    VM_SET_PLASTICITY,
+    VM_SET_HOMEOSTASIS,
+    VM_SET_PRUNING
 } VmOpcode;
 
 typedef struct {
@@ -137,6 +159,17 @@ void vm_destroy(Vm *vm);
 /* Guarda (upsert por nombre) un script de la VM en la tabla scripts.
  * 0 ok, -1 error. */
 int vm_script_save(Vm *vm, const char *name, const char *body);
+/* Como vm_script_save pero con procedencia explicita: author (NULL =
+ * $SOMA_AUTHOR o "unknown") y parent_hash (NULL = hash de la version
+ * anterior del mismo script, o NULL si es la primera). */
+int vm_script_save_ex(Vm *vm, const char *name, const char *body,
+                      const char *author, const char *parent_hash);
+/* Procedencia de la version vigente del script: 0 ok (los buffers se
+ * rellenan con "" si un campo es NULL), -1 si no existe. */
+int vm_script_info(Vm *vm, const char *name, int *out_version,
+                   char *hash, size_t hash_cap,
+                   char *parent_hash, size_t parent_cap,
+                   char *author, size_t author_cap);
 /* Version actual del script (0 ok via out; -1 si no existe). */
 int vm_script_version(Vm *vm, const char *name, int *out_version);
 

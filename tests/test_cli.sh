@@ -131,6 +131,15 @@ echo "$hyb_out" | awk 'NR==1{first=$1} NR==2{second=$1} NR==3{count=$1} END { ex
 
 # Scripts recuperados de la BD en sandbox (hijo con BD solo lectura)
 "$BIN" script-save "$OUT_DIR/soma.db" demo2 examples/vm_synapse_demo.txt >/dev/null
+info1=$("$BIN" script-info "$OUT_DIR/soma.db" demo2)
+[ "$(echo "$info1" | sed -n 1p)" = "version=1" ]
+[ "$(echo "$info1" | sed -n 4p)" = "author=unknown" ]
+hash1=$(echo "$info1" | sed -n 2p | cut -d= -f2)
+"$BIN" script-save "$OUT_DIR/soma.db" demo2 examples/vm_synapse_demo.txt alice >/dev/null
+info2=$("$BIN" script-info "$OUT_DIR/soma.db" demo2)
+[ "$(echo "$info2" | sed -n 1p)" = "version=2" ]
+[ "$(echo "$info2" | sed -n 3p)" = "parent_hash=$hash1" ]
+[ "$(echo "$info2" | sed -n 4p)" = "author=alice" ]
 [ "$("$BIN" script-run "$OUT_DIR/soma.db" demo2)" = "20" ]
 printf 'JUMP 0\n' > "$OUT_DIR/loop.txt"
 "$BIN" script-save "$OUT_DIR/soma.db" bucle "$OUT_DIR/loop.txt" >/dev/null

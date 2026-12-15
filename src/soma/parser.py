@@ -463,7 +463,16 @@ class Parser:
                 limite = self._parse_number_value()
             return BodyStatement(kind=kw, text=text, value2=limite)
         if kw == "replay":
-            return BodyStatement(kind=kw)
+            limite = None
+            nxt = self._peek()
+            if nxt is not None and nxt.type == "IDENT" and nxt.value == "limite":
+                self._consume("IDENT")
+                if self._peek() and self._peek().type == "EQ":
+                    self._consume("EQ")
+                limite = self._parse_number_value()
+            elif nxt is not None and nxt.type == "NUMBER":
+                limite = self._parse_number_value()
+            return BodyStatement(kind=kw, value=limite)
         if kw == "recuperar":
             text = self._parse_string_value()
             limite = None

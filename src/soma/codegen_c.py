@@ -416,6 +416,7 @@ class CodegenC:
             f"    cfg.homeo_eta = {_c_double(sp.get('homeo_eta', 0.1))};",
             f"    cfg.homeo_tau_ms = {_c_double(sp.get('homeo_tau', 1000.0))};",
             f"    cfg.prune_period_steps = {int(sp.get('prune_period', 0))};",
+            f"    cfg.prune_w_threshold = {_c_double(sp.get('prune_w_threshold', 0.05))};",
         ]
         # Redes de ejemplo pequenas: totalmente conectadas salvo orden.
         default_prob = 1.0 if len(neurons) <= 10 else 0.01

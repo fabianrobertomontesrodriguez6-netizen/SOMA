@@ -95,10 +95,10 @@ En la fila del spike `spike=1` y `v_mv` muestra el potencial ya reseteado.
 ```
 src/
   runtime/
-    neuron.h/c     LIF e Izhikevich (API y ecuaciones)
-    sim.h/c        Simulación (neurona, par, red E/I) y salida CSV/eventos
-    vm.h/c         VM de pila mínima + memoria SQLite de engramas
-    main.c         CLI soma_sim (lif/izh/two/network/vm)
+    neuron.h/c     LIF, Izhikevich, AdEx, Hodgkin-Huxley y Multi2 (API y ecuaciones)
+    sim.h/c        Simulación (neurona, par, red E/I con topologías/plasticidad) y salida CSV/eventos
+    vm.h/c         VM de pila + memoria SQLite de engramas (5 modelos, triplet/BCM/homeostasis/poda, replay muestreado)
+    main.c         CLI soma_sim (lif/izh/adex/hh/multi/two/network/vm/script-info)
   soma/            Frontend del lenguaje en Python (lexer, parser, codegen C y VM)
 assets/            Logo de Soma (logo.webp original, logo.png 512px)
 benchmarks/        Benchmarks de red y comparativa NumPy/PyTorch

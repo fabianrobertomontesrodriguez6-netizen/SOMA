@@ -209,10 +209,23 @@ class TestSomaRun(unittest.TestCase):
             spikes = [l for l in lines[1:] if l.endswith(",1")]
             self.assertGreater(len(spikes), 0, name)
 
-    def test_vmrun_adex_rejected_clearly(self):
-        result, _ = run_soma_cli("vmrun", str(EXAMPLES / "example_adex.soma"))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("no soportada en VM", result.stdout + result.stderr)
+    def test_vmrun_new_models_match_c_counts(self):
+        # AdEx/HH/Multi ya corren en la VM: mismo conteo que la via C.
+        expected = {
+            "example_adex.soma": "2",
+            "example_hh.soma": "4",
+            "example_multi.soma": "2",
+        }
+        for name, count in expected.items():
+            c_result, c_lines = run_soma_cli("run", str(EXAMPLES / name))
+            self.assertEqual(c_result.returncode, 0,
+                             c_result.stdout + c_result.stderr)
+            c_spikes = len([l for l in c_lines[1:] if l.endswith(",1")])
+            self.assertEqual(c_spikes, int(count), name)
+            vm_result, _ = run_soma_cli("vmrun", str(EXAMPLES / name))
+            self.assertEqual(vm_result.returncode, 0,
+                             vm_result.stdout + vm_result.stderr)
+            self.assertEqual(vm_result.stdout.strip(), count, name)
 
     def test_run_with_body_is_rejected_in_c_path(self):
         result, _ = run_soma_cli("run", str(EXAMPLES / "vm_body_demo.soma"))
@@ -322,6 +335,18 @@ class TestVmCodegen(unittest.TestCase):
         self.assertIn('MEM_RECALL_HYBRID "gato" 3.0', text)
         self.assertIn("MEM_REPLAY", text)
 
+    def test_replay_sample_limit_parses_and_compiles(self):
+        from src.soma.vm_codegen import soma_vm_text
+
+        prog = parse_soma(
+            "neuron LIF { i_ext: 250pA }\nreplay limite = 3\n")
+        self.assertEqual(len(prog.body), 1)
+        self.assertEqual(prog.body[0].kind, "replay")
+        self.assertEqual(prog.body[0].value, 3.0)
+        text = soma_vm_text(
+            "neuron LIF { i_ext: 250pA }\nreplay limite = 3\n")
+        self.assertIn("MEM_REPLAY 3.0", text)
+
     def test_vmrun_network_matches_c_path(self):
         # La VM replica la generacion de sim_run_network (semilla 1):
         # mismos conteos por neurona que `soma run` (9/9/18, total 36).
@@ -329,6 +354,103 @@ class TestVmCodegen(unittest.TestCase):
             "vmrun", str(EXAMPLES / "example5_network.soma"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.strip().splitlines(), ["9", "9", "18"])
+
+    def _run_text(self, mode, text):
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".soma", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            return run_soma_cli(mode, path)
+        finally:
+            Path(path).unlink(missing_ok=True)
+
+    @staticmethod
+    def _network_text(topology="random", topo_param=0.0, n=8, extra=""):
+        neuron = ("neuron LIF { tau_m: 20ms, v_rest: -70mV, "
+                  "v_thresh: -55mV, v_reset: -75mV, r_m: 100MOhm, "
+                  "i_ext: 250pA }")
+        names = ", ".join(f"neuron{i + 1}" for i in range(n))
+        return (
+            "\n".join([neuron] * n)
+            + "\nsynapse chemical { delay: 5ms, conductance: 50nS, "
+              "reversal: 0mV, tau_rise: 0.5ms, tau_decay: 5ms, "
+              f"connect_prob: 0.5, topology: {topology}, "
+              f"topo_param: {topo_param} {extra} }}\n"
+            + f"network default {{ neurons [{names}] "
+              "synapses [synapse1] }\n"
+            + "launch { duration 100 dt 0.1 }\n"
+        )
+
+    def _assert_c_vm_network_equal(self, text, n=8):
+        c_result, c_lines = self._run_text("run", text)
+        self.assertEqual(c_result.returncode, 0,
+                         c_result.stdout + c_result.stderr)
+        c_counts = [0] * n
+        for row in c_lines[1:]:
+            _t, neuron = row.split(",")
+            c_counts[int(neuron)] += 1
+        vm_result, _ = self._run_text("vmrun", text)
+        self.assertEqual(vm_result.returncode, 0,
+                         vm_result.stdout + vm_result.stderr)
+        vm_counts = [int(x)
+                     for x in vm_result.stdout.strip().splitlines()]
+        self.assertEqual(vm_counts, c_counts)
+        self.assertEqual(sum(vm_counts),
+                         int(c_result.stdout.split()[-2]))
+
+    def test_vmrun_network_topologies_match_c(self):
+        # Las 5 topologias: la VM genera exactamente la misma red que
+        # sim_run_network (mismos conteos por neurona, no solo totales).
+        cases = [
+            ("random", 0.0),
+            ("spatial", 0.1),
+            ("layered", 4),
+            ("smallworld", 0.1),
+            ("scalefree", 2),
+        ]
+        for topology, param in cases:
+            with self.subTest(topology=topology):
+                self._assert_c_vm_network_equal(
+                    self._network_text(topology, param))
+
+    def test_vmrun_network_dynamics_match_c(self):
+        # Triplet y poda+homeostasis: dinamicas nuevas de la VM con los
+        # mismos conteos que la via C en la misma red.
+        self._assert_c_vm_network_equal(
+            self._network_text("random", 0.0, extra="plasticity: triplet"))
+        self._assert_c_vm_network_equal(
+            self._network_text(
+                "random", 0.0,
+                extra="plasticity: bcm"))
+        self._assert_c_vm_network_equal(
+            self._network_text(
+                "random", 0.0,
+                extra=("homeo_target_hz: 10 homeo_eta: 0.5 "
+                       "homeo_tau: 1000 prune_period: 100 "
+                       "prune_w_threshold: 0.6")))
+
+    def test_vmrun_unknown_topology_rejected(self):
+        from src.soma.vm_codegen import soma_vm_text
+
+        with self.assertRaises(ValueError) as ctx:
+            soma_vm_text(self._network_text("bogus", 0.0))
+        self.assertIn("topology", str(ctx.exception))
+
+    def test_vmrun_variable_dt(self):
+        text = read_example("example1_neuron.soma").replace(
+            "dt 0.1", "dt 0.05")
+        from src.soma.vm_codegen import soma_vm_text
+
+        self.assertIn("SET_DT", soma_vm_text(text))
+        vm_result, _ = self._run_text("vmrun", text)
+        self.assertEqual(vm_result.returncode, 0,
+                         vm_result.stdout + vm_result.stderr)
+        c_result, c_lines = self._run_text("run", text)
+        self.assertEqual(c_result.returncode, 0,
+                         c_result.stdout + c_result.stderr)
+        c_spikes = len([l for l in c_lines[1:] if l.endswith(",1")])
+        self.assertEqual(vm_result.stdout.strip(), str(c_spikes))
 
     def test_vmrun_example4_chemical_pair(self):
         result, _ = run_soma_cli(

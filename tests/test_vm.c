@@ -492,8 +492,9 @@ static void test_hybrid_replay_optimistic(void)
     CHECK(run_text(vm, "POP\nHALT\n") == 0);
     vm_destroy(vm);
 
-    /* Optimista: A commitea y avanza la version; B, abierto antes,
-     * debe fallar al commitear con error de conflicto. */
+    /* Sesiones: B no puede abrir el mismo cuerpo mientras A la tiene
+     * abierta (conflicto al abrir). A commitea (optimista), cierra, y
+     * entonces B abre sobre la version nueva y tambien commitea. */
     Vm *va = vm_create(tmpl);
     Vm *vb = vm_create(tmpl);
     CHECK(va != NULL && vb != NULL);
@@ -504,18 +505,249 @@ static void test_hybrid_replay_optimistic(void)
         return;
     }
     CHECK(run_text(va, "SESSION_OPEN \"shared\"\nHALT\n") == 0);
-    CHECK(run_text(vb, "SESSION_OPEN \"shared\"\nHALT\n") == 0);
+    CHECK(run_text(vb, "SESSION_OPEN \"shared\"\nHALT\n") == -1);
+    CHECK(strstr(vm_error(vb), "conflicto") != NULL);
     CHECK(run_text(va, "TX_BEGIN\nHALT\n") == 0);
     CHECK(run_text(va, "PUSH_CONST 0.5\nMEM_STORE \"deA\"\nHALT\n") == 0);
     CHECK(run_text(va, "TX_COMMIT\nHALT\n") == 0);
+    CHECK(run_text(va, "SESSION_CLOSE\nHALT\n") == 0);
+    CHECK(run_text(vb, "SESSION_OPEN \"shared\"\nHALT\n") == 0);
     CHECK(run_text(vb, "TX_BEGIN\nHALT\n") == 0);
     CHECK(run_text(vb, "PUSH_CONST 0.5\nMEM_STORE \"deB\"\nHALT\n") == 0);
-    CHECK(run_text(vb, "TX_COMMIT\nHALT\n") == -1);
-    CHECK(strstr(vm_error(vb), "conflicto") != NULL);
-    CHECK(run_text(va, "SESSION_CLOSE\nHALT\n") == 0);
+    CHECK(run_text(vb, "TX_COMMIT\nHALT\n") == 0);
     CHECK(run_text(vb, "SESSION_CLOSE\nHALT\n") == 0);
     vm_destroy(va);
     vm_destroy(vb);
+    unlink(tmpl);
+}
+
+static double vm_pair_post_spikes(const char *prefix)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return -1.0;
+    char prog[512];
+    snprintf(prog, sizeof(prog),
+        "%s"
+        "PUSH_CONST 250\nNEW_NEURON\n"
+        "PUSH_CONST 0\nNEW_NEURON\n"
+        "PUSH_CONST 50\nPUSH_CONST 5\nNEW_SYNAPSE\n"
+        "PUSH_CONST 5000\nTICK\n"
+        "PUSH_CONST 1\nSPIKES\nHALT\n", prefix);
+    CHECK(run_text(vm, prog) == 0);
+    double top = -1.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    vm_destroy(vm);
+    return top;
+}
+
+static void test_vm_new_models_and_dt(void)
+{
+    /* AdEx (250 pA, defaults del ejemplo): 2 spikes en 100 ms, como la C. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 250\nPUSH_CONST 20\nPUSH_CONST -70\n"
+            "PUSH_CONST -50\nPUSH_CONST -60\nPUSH_CONST 100\n"
+            "PUSH_CONST 2\nPUSH_CONST 30\nPUSH_CONST 2\nPUSH_CONST 60\n"
+            "NEW_NEURON_ADEX\nPOP\n"
+            "PUSH_CONST 1000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+        double top = 0.0;
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 2.0, 1e-12);
+        vm_destroy(vm);
+    }
+    /* Hodgkin-Huxley: i_ext=10 uA/cm2 -> 4 spikes en 200 ms. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 10\nNEW_NEURON_HH\nPOP\n"
+            "PUSH_CONST 2000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+        double top = 0.0;
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 4.0, 1e-12);
+        vm_destroy(vm);
+    }
+    /* Multi2: entrada somatica 250 pA -> 2 spikes en 100 ms. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 250\nPUSH_CONST 0\nPUSH_CONST 20\n"
+            "PUSH_CONST -70\nPUSH_CONST -55\nPUSH_CONST -75\n"
+            "PUSH_CONST 100\nPUSH_CONST 20\nPUSH_CONST -70\n"
+            "PUSH_CONST 100\nPUSH_CONST 10\n"
+            "NEW_NEURON_MULTI2\nPOP\n"
+            "PUSH_CONST 1000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+        double top = 0.0;
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 2.0, 1e-12);
+        vm_destroy(vm);
+    }
+    /* SET_DT: con dt=0.05, 2000 pasos = 100 ms -> los mismos 4 spikes. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 0.05\nSET_DT\n"
+            "PUSH_CONST 250\nNEW_NEURON\nPOP\n"
+            "PUSH_CONST 2000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+        double top = 0.0;
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 4.0, 1e-12);
+        vm_destroy(vm);
+
+        Vm *bad = vm_create(NULL);
+        CHECK(bad != NULL);
+        if (bad != NULL) {
+            CHECK(run_text(bad, "PUSH_CONST 0\nSET_DT\nHALT\n") == -1);
+            vm_destroy(bad);
+        }
+    }
+}
+
+static void test_vm_plasticity_homeo_pruning(void)
+{
+    double pairwise = vm_pair_post_spikes("");
+    double triplet = vm_pair_post_spikes("PUSH_CONST 1\nSET_PLASTICITY\n");
+    double bcm = vm_pair_post_spikes("PUSH_CONST 2\nSET_PLASTICITY\n");
+    CHECK(pairwise > 0.0);
+    CHECK(triplet > pairwise);
+    CHECK(bcm < pairwise);
+
+    /* Poda con umbral 0.6 > w inicial (0.5): en el paso 100 se poda la
+     * unica sinapsis antes del primer spike pre (18.3 ms) -> post = 0. */
+    double pruned = vm_pair_post_spikes(
+        "PUSH_CONST 100\nPUSH_CONST 0.6\nSET_PRUNING\n");
+    CHECK_NEAR(pruned, 0.0, 1e-12);
+
+    /* Homeostasis: misma neurona sola 2000 ms, con y sin objetivo 10 Hz. */
+    double plain = 0.0;
+    double homeo = 0.0;
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 250\nNEW_NEURON\nPOP\n"
+            "PUSH_CONST 20000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &plain) == 0);
+        vm_destroy(vm);
+    }
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 10\nPUSH_CONST 0.5\nPUSH_CONST 1000\n"
+            "SET_HOMEOSTASIS\n"
+            "PUSH_CONST 250\nNEW_NEURON\nPOP\n"
+            "PUSH_CONST 20000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &homeo) == 0);
+        vm_destroy(vm);
+    }
+    CHECK(plain > 0.0);
+    CHECK(homeo > 0.0);
+    CHECK(homeo < plain);
+}
+
+static void test_vm_sampled_replay_provenance_snapshot(void)
+{
+    char tmpl[] = "/tmp/soma_vm_wave_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    char prog[256];
+    for (int i = 0; i < 20; ++i) {
+        snprintf(prog, sizeof(prog),
+                 "PUSH_CONST 0.5\nMEM_STORE \"item%02d\"\nHALT\n", i);
+        CHECK(run_text(vm, prog) == 0);
+        snprintf(prog, sizeof(prog), "MEM_RECALL \"item%02d\"\nHALT\n", i);
+        CHECK(run_text(vm, prog) == 0);
+        CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    }
+    /* Muestra de 3: exactamente 3 engramas reforzados a 0.55. */
+    CHECK(run_text(vm, "MEM_REPLAY 3\nHALT\n") == 0);
+    double top = 0.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 3.0, 1e-12);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    int reinforced = 0;
+    for (int i = 0; i < 20; ++i) {
+        snprintf(prog, sizeof(prog), "MEM_RECALL \"item%02d\"\nHALT\n", i);
+        CHECK(run_text(vm, prog) == 0);
+        double score = 0.0;
+        CHECK(vm_stack_top(vm, &score) == 0);
+        CHECK(run_text(vm, "POP\nHALT\n") == 0);
+        if (score > 0.5) {
+            reinforced++;
+            CHECK_NEAR(score, 0.55, 1e-12);
+        } else {
+            CHECK_NEAR(score, 0.5, 1e-12);
+        }
+    }
+    CHECK(reinforced == 3);
+
+    /* Procedencia: v1 alice (sin padre), v2 bob (padre = hash v1),
+     * v3 con padre explicito. */
+    char hash[64];
+    char parent[64];
+    char author[128];
+    int version = 0;
+    CHECK(vm_script_save_ex(vm, "prov", "body-v1", "alice", NULL) == 0);
+    CHECK(vm_script_info(vm, "prov", &version, hash, sizeof(hash),
+                         parent, sizeof(parent), author, sizeof(author)) == 0);
+    CHECK(version == 1);
+    CHECK(strcmp(author, "alice") == 0);
+    CHECK(parent[0] == '\0');
+    char hash_v1[64];
+    snprintf(hash_v1, sizeof(hash_v1), "%s", hash);
+    CHECK(vm_script_save_ex(vm, "prov", "body-v2", "bob", NULL) == 0);
+    CHECK(vm_script_info(vm, "prov", &version, hash, sizeof(hash),
+                         parent, sizeof(parent), author, sizeof(author)) == 0);
+    CHECK(version == 2);
+    CHECK(strcmp(author, "bob") == 0);
+    CHECK(strcmp(parent, hash_v1) == 0);
+    CHECK(strcmp(hash, hash_v1) != 0);
+    CHECK(vm_script_save_ex(vm, "prov", "body-v3", "carol", "deadbeef") == 0);
+    CHECK(vm_script_info(vm, "prov", &version, hash, sizeof(hash),
+                         parent, sizeof(parent), author, sizeof(author)) == 0);
+    CHECK(version == 3);
+    CHECK(strcmp(parent, "deadbeef") == 0);
+
+    /* Snapshot de AdEx: el conteo persiste tras recargar en otra VM. */
+    CHECK(run_text(vm,
+        "PUSH_CONST 250\nPUSH_CONST 20\nPUSH_CONST -70\n"
+        "PUSH_CONST -50\nPUSH_CONST -60\nPUSH_CONST 100\n"
+        "PUSH_CONST 2\nPUSH_CONST 30\nPUSH_CONST 2\nPUSH_CONST 60\n"
+        "NEW_NEURON_ADEX\nPOP\n"
+        "PUSH_CONST 1000\nTICK\n"
+        "SNAPSHOT_SAVE \"adex1\"\nHALT\n") == 0);
+    vm_destroy(vm);
+
+    Vm *vm2 = vm_create(tmpl);
+    CHECK(vm2 != NULL);
+    if (vm2 == NULL) {
+        unlink(tmpl);
+        return;
+    }
+    CHECK(run_text(vm2,
+        "SNAPSHOT_LOAD \"adex1\"\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm2, &top) == 0);
+    CHECK_NEAR(top, 2.0, 1e-12);
+    vm_destroy(vm2);
     unlink(tmpl);
 }
 
@@ -530,6 +762,9 @@ int main(void)
     test_snapshot_session_tx_list();
     test_vm_v2_ops();
     test_hybrid_replay_optimistic();
+    test_vm_new_models_and_dt();
+    test_vm_plasticity_homeo_pruning();
+    test_vm_sampled_replay_provenance_snapshot();
     test_bad_program();
 
     if (failures != 0) {

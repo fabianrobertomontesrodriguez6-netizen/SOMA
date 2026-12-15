@@ -22,7 +22,8 @@ static void usage(FILE *out)
         "  soma_sim hh [opciones] (i-ext en uA/cm2)\n"
         "  soma_sim multi [opciones]\n"
         "  soma_sim vm PROGRAMA.txt [DB]   VM de pila + memoria SQLite\n"
-        "  soma_sim script-save DB NOMBRE PROGRAMA.txt  guardar script en BD\n"
+        "  soma_sim script-save DB NOMBRE PROGRAMA.txt [AUTOR]  guardar script en BD (autor: $SOMA_AUTHOR si se omite)\n"
+        "  soma_sim script-info DB NOMBRE               version/hash/padre/autor del script\n"
         "  soma_sim script-run DB NOMBRE [TIMEOUT_S]    ejecutar script recuperado en sandbox (proceso hijo, BD solo lectura)\n"
         "\n"
         "Opciones comunes:\n"
@@ -860,7 +861,7 @@ static char *read_entire_file(const char *path)
 static int cmd_script_save(int argc, char **argv)
 {
     if (argc < 5) {
-        fprintf(stderr, "Uso: soma_sim script-save DB NOMBRE PROGRAMA.txt\n");
+        fprintf(stderr, "Uso: soma_sim script-save DB NOMBRE PROGRAMA.txt [AUTOR]\n");
         return 2;
     }
     char *body = read_entire_file(argv[4]);
@@ -874,7 +875,8 @@ static int cmd_script_save(int argc, char **argv)
         free(body);
         return 1;
     }
-    int rc = vm_script_save(vm, argv[3], body);
+    int rc = vm_script_save_ex(vm, argv[3], body,
+                               (argc >= 6) ? argv[5] : NULL, NULL);
     vm_destroy(vm);
     free(body);
     if (rc != 0) {
@@ -882,6 +884,36 @@ static int cmd_script_save(int argc, char **argv)
         return 1;
     }
     printf("script guardado: %s\n", argv[3]);
+    return 0;
+}
+
+static int cmd_script_info(int argc, char **argv)
+{
+    if (argc < 4) {
+        fprintf(stderr, "Uso: soma_sim script-info DB NOMBRE\n");
+        return 2;
+    }
+    Vm *vm = vm_create(argv[2]);
+    if (vm == NULL) {
+        fprintf(stderr, "error: no se pudo abrir la base de datos\n");
+        return 1;
+    }
+    int version = 0;
+    char hash[64];
+    char parent[64];
+    char author[256];
+    int rc = vm_script_info(vm, argv[3], &version,
+                            hash, sizeof(hash), parent, sizeof(parent),
+                            author, sizeof(author));
+    vm_destroy(vm);
+    if (rc != 0) {
+        fprintf(stderr, "error: script no encontrado: %s\n", argv[3]);
+        return 1;
+    }
+    printf("version=%d\n", version);
+    printf("hash=%s\n", hash);
+    printf("parent_hash=%s\n", parent);
+    printf("author=%s\n", author);
     return 0;
 }
 
@@ -954,6 +986,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "script-save") == 0) {
         return cmd_script_save(argc, argv);
+    }
+    if (strcmp(argv[1], "script-info") == 0) {
+        return cmd_script_info(argc, argv);
     }
     if (strcmp(argv[1], "script-run") == 0) {
         return cmd_script_run(argc, argv);
