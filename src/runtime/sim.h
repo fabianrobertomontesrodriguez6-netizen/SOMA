@@ -152,6 +152,9 @@ typedef struct {
     double homeo_tau_ms;   /* constante del estimador de tasa */
     long prune_period_steps; /* poda estructural periodica; 0 = apagada */
     double prune_w_threshold; /* poda sinapsis chemical con w por debajo */
+    int record_idx;          /* monitor record: -1 = off; si >= 0, la
+                                salida es la traza time_ms,v_mv de esa
+                                neurona (sin filas de eventos) */
 } NetworkConfig;
 
 typedef struct {

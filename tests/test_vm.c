@@ -877,6 +877,146 @@ static void test_vm_registry_and_indexed_hybrid(void)
     unlink(tmpl);
 }
 
+static void test_vm_collections_globals_ops(void)
+{
+    /* Aritmetica ampliada y comparaciones/logica. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        double top = 0.0;
+        CHECK(run_text(vm, "PUSH_CONST 7\nPUSH_CONST 3\nMOD\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 1.0, 1e-12);
+        CHECK(run_text(vm, "POP\nPUSH_CONST 5\nNEG\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, -5.0, 1e-12);
+        CHECK(run_text(vm, "POP\nPUSH_CONST 2\nPUSH_CONST 10\nPOW\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 1024.0, 1e-9);
+        CHECK(run_text(vm, "POP\nPUSH_CONST 2\nPUSH_CONST 3\nLT\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 1.0, 1e-12);
+        CHECK(run_text(vm,
+            "POP\nPUSH_CONST 3\nPUSH_CONST 3\nGE\nPUSH_CONST 1\nNOT\nAND\n"
+            "HALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 0.0, 1e-12);
+        CHECK(run_text(vm, "POP\nPUSH_CONST 4\nPUSH_CONST 4\nNE\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 0.0, 1e-12);
+        vm_destroy(vm);
+
+        Vm *bad = vm_create(NULL);
+        CHECK(bad != NULL);
+        if (bad != NULL) {
+            CHECK(run_text(bad, "PUSH_CONST 1\nPUSH_CONST 0\nMOD\nHALT\n") == -1);
+            vm_destroy(bad);
+        }
+    }
+
+    /* Vector: construir, indexar, mutar, longitud; dict: idem con claves. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        double top = 0.0;
+        CHECK(run_text(vm,
+            "PUSH_CONST 10\nPUSH_CONST 20\nPUSH_CONST 30\nPUSH_CONST 40\n"
+            "BUILD_VECTOR 4\nSTORE_GLOBAL \"v\"\n"
+            "LOAD_GLOBAL \"v\"\nPUSH_CONST 2\nINDEX\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 30.0, 1e-12);
+        CHECK(run_text(vm,
+            "POP\nLOAD_GLOBAL \"v\"\nPUSH_CONST 1\nPUSH_CONST 99\n"
+            "SET_INDEX\nPOP\n"
+            "LOAD_GLOBAL \"v\"\nPUSH_CONST 1\nINDEX\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 99.0, 1e-12);
+        CHECK(run_text(vm,
+            "POP\nLOAD_GLOBAL \"v\"\nCOLLECTION_LEN\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 4.0, 1e-12);
+        /* SET_INDEX en idx == len anade. */
+        CHECK(run_text(vm,
+            "POP\nLOAD_GLOBAL \"v\"\nPUSH_CONST 4\nPUSH_CONST 50\n"
+            "SET_INDEX\nPOP\nLOAD_GLOBAL \"v\"\nCOLLECTION_LEN\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 5.0, 1e-12);
+
+        CHECK(run_text(vm,
+            "POP\nPUSH_CONST 1\nPUSH_CONST 100\nPUSH_CONST 2\n"
+            "PUSH_CONST 200\nBUILD_DICT 2\nSTORE_GLOBAL \"d\"\n"
+            "LOAD_GLOBAL \"d\"\nPUSH_CONST 2\nINDEX\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 200.0, 1e-12);
+        CHECK(run_text(vm,
+            "POP\nLOAD_GLOBAL \"d\"\nPUSH_CONST 2\nPUSH_CONST 250\n"
+            "SET_INDEX\nPOP\n"
+            "LOAD_GLOBAL \"d\"\nPUSH_CONST 3\nPUSH_CONST 300\n"
+            "SET_INDEX\nPOP\n"
+            "LOAD_GLOBAL \"d\"\nPUSH_CONST 2\nINDEX\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 250.0, 1e-12);
+        CHECK(run_text(vm,
+            "POP\nLOAD_GLOBAL \"d\"\nCOLLECTION_LEN\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 3.0, 1e-12);
+        vm_destroy(vm);
+
+        /* Errores: indice fuera de rango, clave ausente, global ausente. */
+        Vm *bad = vm_create(NULL);
+        CHECK(bad != NULL);
+        if (bad != NULL) {
+            CHECK(run_text(bad,
+                "PUSH_CONST 1\nBUILD_VECTOR 1\nPUSH_CONST 5\nINDEX\n"
+                "HALT\n") == -1);
+            vm_destroy(bad);
+        }
+        bad = vm_create(NULL);
+        CHECK(bad != NULL);
+        if (bad != NULL) {
+            CHECK(run_text(bad,
+                "PUSH_CONST 1\nPUSH_CONST 10\nBUILD_DICT 1\n"
+                "PUSH_CONST 9\nINDEX\nHALT\n") == -1);
+            vm_destroy(bad);
+        }
+        bad = vm_create(NULL);
+        CHECK(bad != NULL);
+        if (bad != NULL) {
+            CHECK(run_text(bad, "LOAD_GLOBAL \"nada\"\nHALT\n") == -1);
+            vm_destroy(bad);
+        }
+    }
+}
+
+static void test_vm_voltage_record_tick(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    /* RECORD_TICK imprime la traza (1000 pasos); SPIKES sigue contando. */
+    CHECK(run_text(vm,
+        "PUSH_CONST 250\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 1000\nPUSH_CONST 0\nRECORD_TICK\n"
+        "PUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+    double top = 0.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 4.0, 1e-12);
+    /* VOLTAGE tras el tick: cargando hacia el umbral desde el reset. */
+    CHECK(run_text(vm, "POP\nPUSH_CONST 0\nVOLTAGE\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK(top > -70.0 && top < -55.0);
+    vm_destroy(vm);
+
+    Vm *bad = vm_create(NULL);
+    CHECK(bad != NULL);
+    if (bad != NULL) {
+        CHECK(run_text(bad, "PUSH_CONST 5\nVOLTAGE\nHALT\n") == -1);
+        vm_destroy(bad);
+    }
+}
+
 int main(void)
 {
     test_arithmetic();
@@ -892,6 +1032,8 @@ int main(void)
     test_vm_plasticity_homeo_pruning();
     test_vm_sampled_replay_provenance_snapshot();
     test_vm_registry_and_indexed_hybrid();
+    test_vm_collections_globals_ops();
+    test_vm_voltage_record_tick();
     test_bad_program();
 
     if (failures != 0) {

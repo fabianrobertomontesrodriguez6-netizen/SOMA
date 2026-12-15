@@ -43,7 +43,7 @@ class Launch:
     solver: str = "euler"   # euler | midpoint (rk4 aun no soportado)
     mode: str = "full"      # full | spikes
     inject_pa: Optional[float] = None  # override de i_ext si se fija
-    record: Optional[int] = None       # monitorizar neurona (aun no soportado)
+    record: Optional[int] = None       # monitorizar neurona: traza de voltaje
     kind: str = "pair"  # 'pair' o 'network'
     pre_neuron: Optional[str] = None
     post_neuron: Optional[str] = None

@@ -80,6 +80,23 @@ extern "C" {
  *                        umbral LIF (target=0 la apaga)
  *   SET_PRUNING       -> pop umbral_w, periodo_pasos; poda periodica
  *                        de sinapsis chemical debiles (0 apaga)
+ *   MOD/NEG/POW       -> aritmetica ampliada (MOD por 0: error)
+ *   EQ/NE/LT/LE/GT/GE -> pop b, pop a; push(1.0 si a cmp b, 0.0 si no)
+ *   AND/OR/NOT        -> logica (valores != 0 son verdaderos)
+ *   BUILD_VECTOR n    -> pop n valores; push(id de vector nuevo)
+ *   BUILD_DICT p      -> pop p pares clave,valor; push(id de dict)
+ *   INDEX             -> pop indice/clave, pop id; push(elemento)
+ *                        (dict sin clave o indice fuera de rango: error)
+ *   SET_INDEX         -> pop valor, pop indice/clave, pop id;
+ *                        push(1.0) (en vector admite indice == len:
+ *                        anade al final)
+ *   COLLECTION_LEN    -> pop id; push(longitud)
+ *   STORE_GLOBAL "n"  -> pop valor; guarda en global n
+ *   LOAD_GLOBAL "n"   -> push(global n; error si no existe)
+ *   VOLTAGE           -> pop indice; push(voltaje actual de la neurona)
+ *   RECORD_TICK       -> pop indice, pop pasos; imprime la cabecera
+ *                        time_ms,v_mv y una fila por paso con el
+ *                        voltaje de la neurona (monitor record)
  *   PRINT            -> pop y printf("%g\n")
  *   HALT             -> fin del programa (rc=0)
  *
@@ -139,7 +156,28 @@ typedef enum {
     VM_NEW_NEURON_MULTI2,
     VM_SET_PLASTICITY,
     VM_SET_HOMEOSTASIS,
-    VM_SET_PRUNING
+    VM_SET_PRUNING,
+    VM_MOD,
+    VM_NEG,
+    VM_POW,
+    VM_EQ,
+    VM_NE,
+    VM_LT,
+    VM_LE,
+    VM_GT,
+    VM_GE,
+    VM_AND,
+    VM_OR,
+    VM_NOT,
+    VM_BUILD_VECTOR,
+    VM_BUILD_DICT,
+    VM_INDEX,
+    VM_SET_INDEX,
+    VM_COLLECTION_LEN,
+    VM_STORE_GLOBAL,
+    VM_LOAD_GLOBAL,
+    VM_VOLTAGE,
+    VM_RECORD_TICK
 } VmOpcode;
 
 typedef struct {

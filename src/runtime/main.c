@@ -88,6 +88,7 @@ static void usage(FILE *out)
         "  --plasticity pairwise|triplet|bcm (pairwise)\n"
         "  --homeo-target HZ homeostasis de umbral a tasa objetivo (0=off)\n"
         "  --prune-period N poda estructural cada N pasos (0=off)\n"
+        "  --record IDX   traza time_ms,v_mv de la neurona IDX (defecto: eventos)\n"
         "  --tau-m/--v-rest/--v-thresh/--v-reset/--r-m params LIF base (20/-70/-55/-75/100)\n"
         "  --noise-sigma PA sigma de ruido gaussiano por paso (0)\n"
         "  --adapt-step PA adaptacion por spike en pA (0)\n"
@@ -704,6 +705,13 @@ static int cmd_network(int argc, char **argv)
             if (next_long(argc, argv, &i, arg, &lv) != 0) return 2;
             if (lv < 0) { fprintf(stderr, "error: --prune-period negativo\n"); return 2; }
             cfg.prune_period_steps = lv;
+        } else if (strcmp(arg, "--record") == 0) {
+            if (next_long(argc, argv, &i, arg, &lv) != 0) return 2;
+            if (lv < 0 || lv >= cfg.n_neurons) {
+                fprintf(stderr, "error: --record fuera de rango\n");
+                return 2;
+            }
+            cfg.record_idx = (int)lv;
         } else if (strcmp(arg, "--spikes") == 0) {
             /* La red siempre escribe eventos; se acepta por compatibilidad. */
         } else if (strcmp(arg, "--out") == 0) {

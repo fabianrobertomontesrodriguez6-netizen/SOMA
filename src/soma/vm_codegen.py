@@ -339,8 +339,9 @@ def soma_vm_text(soma_text: str) -> str:
     from src.soma.parser import parse_soma
 
     program = parse_soma(soma_text)
-    if program.launch.record is not None:
-        raise ValueError("launch record aun no soportado en la VM")
+    if program.launch.record is not None and program.launch.record < 0:
+        raise ValueError(
+            f"launch record negativo: {program.launch.record}")
     if program.launch.solver != "euler":
         raise ValueError(
             f"solver no soportado en VM: {program.launch.solver!r} "
@@ -357,12 +358,24 @@ def soma_vm_text(soma_text: str) -> str:
         # sinaptico se precomputan con el dt de la VM al crearlas.
         lines.append(f"PUSH_CONST {float(program.launch.dt_ms)!r}")
         lines.append("SET_DT")
+    if program.launch.record is not None and has_body:
+        # Con cuerpo no hay tick implicito que reemitir como RECORD_TICK;
+        # el assembler puede usar VOLTAGE entre TICKs de 1 paso.
+        raise ValueError(
+            "launch record no soportado con cuerpo en la VM "
+            "(sin cuerpo se emite RECORD_TICK con la traza completa)"
+        )
 
     if program.networks:
         if not (1 <= len(neurons) <= 64):
             raise ValueError("network VM: se esperan 1..64 neuronas")
         if len(synapses) > 1:
             raise ValueError("network VM: como maximo 1 sinapsis plantilla")
+        if (program.launch.record is not None
+                and not (0 <= program.launch.record < len(neurons))):
+            raise ValueError(
+                "launch record fuera de rango para la red: "
+                f"{program.launch.record}")
         syn = synapses[0] if synapses else None
         if any(n.type != NeuronType.LIF for n in neurons):
             raise ValueError(
@@ -469,7 +482,11 @@ def soma_vm_text(soma_text: str) -> str:
             else:
                 lines.append(f"PUSH_CONST {rev!r}")
                 lines.append("NEW_SYNAPSE_BASIC_REV")
-        if not has_body:
+        if program.launch.record is not None:
+            lines.append(f"PUSH_CONST {_steps(program)}.0")
+            lines.append(f"PUSH_CONST {float(program.launch.record)!r}")
+            lines.append("RECORD_TICK")
+        elif not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")
             for i in range(len(neurons)):
@@ -482,10 +499,18 @@ def soma_vm_text(soma_text: str) -> str:
         return "\n".join(lines) + "\n"
 
     if len(neurons) == 1 and not synapses:
+        if program.launch.record not in (None, 0):
+            raise ValueError(
+                "launch record fuera de rango para una neurona: "
+                f"{program.launch.record}")
         neuron = neurons[0]
         _emit_neuron(lines, neuron, program.launch.inject_pa)
         lines.append("POP")
-        if not has_body:
+        if program.launch.record is not None:
+            lines.append(f"PUSH_CONST {_steps(program)}.0")
+            lines.append("PUSH_CONST 0.0")
+            lines.append("RECORD_TICK")
+        elif not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")
             lines.append("PUSH_CONST 0.0")
@@ -497,6 +522,10 @@ def soma_vm_text(soma_text: str) -> str:
         return "\n".join(lines) + "\n"
 
     if len(neurons) == 2 and len(synapses) == 1:
+        if program.launch.record not in (None, 0, 1):
+            raise ValueError(
+                "launch record fuera de rango para un par: "
+                f"{program.launch.record}")
         syn = synapses[0]
         sp = syn.params
         if "dopamine" in sp:
@@ -535,7 +564,11 @@ def soma_vm_text(soma_text: str) -> str:
                 lines.append("NEW_SYNAPSE_NMDA_REV")
             else:
                 lines.append("NEW_SYNAPSE_TAUS_REV")
-        if not has_body:
+        if program.launch.record is not None:
+            lines.append(f"PUSH_CONST {_steps(program)}.0")
+            lines.append(f"PUSH_CONST {float(program.launch.record)!r}")
+            lines.append("RECORD_TICK")
+        elif not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")
             lines.append("PUSH_CONST 1.0")

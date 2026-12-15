@@ -130,6 +130,20 @@ vm_out=$("$BIN" vm examples/vm_demo.txt "$OUT_DIR/vm.db")
 hyb_out=$("$BIN" vm examples/vm_hybrid_demo.txt "$OUT_DIR/vm_hybrid.db")
 echo "$hyb_out" | awk 'NR==1{first=$1} NR==2{count=$1} END { exit !(first > 0.7 && count == 1) }'
 
+# Colecciones/globales de la VM (§4.7): vector, SET_INDEX, LEN, dict, LT
+coll_out=$("$BIN" vm examples/vm_collections_demo.txt)
+[ "$(echo "$coll_out" | sed -n 1p)" = "30" ]
+[ "$(echo "$coll_out" | sed -n 2p)" = "99" ]
+[ "$(echo "$coll_out" | sed -n 3p)" = "4" ]
+[ "$(echo "$coll_out" | sed -n 4p)" = "200" ]
+[ "$(echo "$coll_out" | sed -n 5p)" = "1" ]
+
+# Monitor record de red: traza time_ms,v_mv de la neurona 1 (no eventos)
+"$BIN" network --n 10 --duration 10 --record 1 --out "$OUT_DIR/net_record.csv" >/dev/null
+[ "$(head -1 "$OUT_DIR/net_record.csv")" = "time_ms,v_mv" ]
+[ "$(wc -l < "$OUT_DIR/net_record.csv")" -eq 101 ]
+if "$BIN" network --n 10 --record 99 --out "$OUT_DIR/net_record_bad.csv" 2>/dev/null; then exit 1; fi
+
 # Scripts recuperados de la BD en sandbox (hijo con BD solo lectura)
 "$BIN" script-save "$OUT_DIR/soma.db" demo2 examples/vm_synapse_demo.txt >/dev/null
 info1=$("$BIN" script-info "$OUT_DIR/soma.db" demo2)

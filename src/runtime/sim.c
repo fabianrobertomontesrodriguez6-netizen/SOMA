@@ -496,6 +496,7 @@ void network_config_default(NetworkConfig *cfg)
     cfg->homeo_tau_ms = 1000.0;
     cfg->prune_period_steps = 0;
     cfg->prune_w_threshold = 0.05;
+    cfg->record_idx = -1;
     cfg->connect_prob = 0.01;
     cfg->inhibitory_fraction = 0.2;
     cfg->inhibitory_reversal_mv = -80.0;
@@ -622,6 +623,7 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         cfg->homeo_target_hz < 0.0 || cfg->homeo_eta < 0.0 ||
         (cfg->homeo_target_hz > 0.0 && cfg->homeo_tau_ms <= 0.0) ||
         cfg->prune_period_steps < 0 || cfg->prune_w_threshold < 0.0 ||
+        cfg->record_idx < -1 || cfg->record_idx >= cfg->n_neurons ||
         cfg->topology < 0 || cfg->topology > 4 ||
         cfg->plasticity_mode < 0 || cfg->plasticity_mode > 2 ||
         cfg->connect_prob < 0.0 || cfg->connect_prob > 1.0) {
@@ -971,7 +973,11 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     }
     double bcm_decay = exp(-cfg->dt_ms / 20.0);
 
-    fprintf(out, "time_ms,neuron\n");
+    if (cfg->record_idx >= 0) {
+        fprintf(out, "time_ms,v_mv\n");
+    } else {
+        fprintf(out, "time_ms,neuron\n");
+    }
     long total_spikes = 0;
 
     for (long k = 1; k <= steps; ++k) {
@@ -1150,10 +1156,17 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
             }
         }
 
-        for (int s = 0; s < n_spiked; ++s) {
-            int i = spike_list[s];
-            fprintf(out, "%.6f,%d\n", t, i);
-            spiked[i] = 0;
+        if (cfg->record_idx >= 0) {
+            fprintf(out, "%.6f,%.6f\n", t, neurons[cfg->record_idx].v);
+            for (int s = 0; s < n_spiked; ++s) {
+                spiked[spike_list[s]] = 0;
+            }
+        } else {
+            for (int s = 0; s < n_spiked; ++s) {
+                int i = spike_list[s];
+                fprintf(out, "%.6f,%d\n", t, i);
+                spiked[i] = 0;
+            }
         }
     }
 

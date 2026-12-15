@@ -452,6 +452,49 @@ class TestVmCodegen(unittest.TestCase):
         c_spikes = len([l for l in c_lines[1:] if l.endswith(",1")])
         self.assertEqual(vm_result.stdout.strip(), str(c_spikes))
 
+    def test_launch_record_single_trace_both_paths(self):
+        text = read_example("example1_neuron.soma").replace(
+            "dt 0.1", "dt 0.1 record 0")
+        prog = parse_soma(text)
+        self.assertEqual(prog.launch.record, 0)
+        # Via C: traza completa con spike (record manda sobre spikes).
+        c_result, c_lines = self._run_text("run", text)
+        self.assertEqual(c_result.returncode, 0,
+                         c_result.stdout + c_result.stderr)
+        self.assertEqual(c_lines[0], "time_ms,v_mv,spike")
+        self.assertEqual(
+            len([l for l in c_lines[1:] if l.endswith(",1")]), 4)
+        # Via VM: RECORD_TICK imprime time_ms,v_mv sin fila inicial;
+        # en el primer spike (18.3 ms) el voltaje es el reset (-75).
+        vm_result, _ = self._run_text("vmrun", text)
+        self.assertEqual(vm_result.returncode, 0,
+                         vm_result.stdout + vm_result.stderr)
+        vm_lines = vm_result.stdout.strip().splitlines()
+        self.assertEqual(vm_lines[0], "time_ms,v_mv")
+        self.assertEqual(len(vm_lines), 1 + 1000)
+        self.assertEqual(vm_lines[183], "18.300000,-75.000000")
+
+    def test_launch_record_network_matches_c_exactly(self):
+        text = self._network_text("random", 0.0).replace(
+            "launch { duration 100 dt 0.1 }",
+            "launch { duration 100 dt 0.1 record 1 }")
+        c_result, c_lines = self._run_text("run", text)
+        self.assertEqual(c_result.returncode, 0,
+                         c_result.stdout + c_result.stderr)
+        self.assertEqual(c_lines[0], "time_ms,v_mv")
+        vm_result, _ = self._run_text("vmrun", text)
+        self.assertEqual(vm_result.returncode, 0,
+                         vm_result.stdout + vm_result.stderr)
+        self.assertEqual(vm_result.stdout.strip().splitlines(), c_lines)
+
+    def test_launch_record_invalid_rejected_both_paths(self):
+        text = read_example("example1_neuron.soma").replace(
+            "dt 0.1", "dt 0.1 record 5")
+        for mode in ("run", "vmrun"):
+            result, _ = self._run_text(mode, text)
+            self.assertEqual(result.returncode, 1, mode)
+            self.assertIn("record", result.stdout + result.stderr)
+
     def test_vmrun_example4_chemical_pair(self):
         result, _ = run_soma_cli(
             "vmrun", str(EXAMPLES / "example4_two_chemical.soma"))

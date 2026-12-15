@@ -61,6 +61,20 @@ double sqlite3_column_double(sqlite3_stmt *stmt, int col);
 #define VM_MAX_SYNAPSES 4096
 #define VM_STACK_MAX 256
 #define VM_DT_MS 0.1
+#define VM_MAX_COLLECTIONS 64
+#define VM_MAX_COLLECTION_ELEMS 4096
+#define VM_MAX_GLOBALS 128
+
+/* Coleccion de la VM (§4.7): vector (keys = indices 0..len-1, sin uso)
+ * o diccionario (keys numericas -> vals). Los ids de coleccion viajan
+ * por la pila como doubles, igual que los indices de neurona. */
+typedef struct {
+    int kind; /* 0 = vector, 1 = dict */
+    double *keys;
+    double *vals;
+    size_t len;
+    size_t cap;
+} VmCollection;
 
 struct Vm {
     double stack[VM_STACK_MAX];
@@ -109,6 +123,11 @@ struct Vm {
     double prune_w_threshold;
     long tick_count; /* pasos desde la creacion (para la poda) */
     unsigned long long replay_rng;
+    VmCollection collections[VM_MAX_COLLECTIONS];
+    int n_collections;
+    char *global_names[VM_MAX_GLOBALS];
+    double global_values[VM_MAX_GLOBALS];
+    int n_globals;
     int in_tx;
     double time_ms;
     sqlite3 *db;
@@ -166,6 +185,69 @@ static void vm_reset_neuron_slot(Vm *vm, int idx, int kind,
     vm->spiked[idx] = 0;
     vm->last_pre[idx] = -1.0;
     vm->last_post[idx] = -1.0;
+}
+
+static int vm_collection_reserve(VmCollection *coll, size_t needed)
+{
+    if (needed <= coll->cap) return 0;
+    size_t new_cap = (coll->cap == 0) ? 8 : coll->cap * 2;
+    while (new_cap < needed) new_cap *= 2;
+    double *new_keys = (double *)realloc(coll->keys,
+                                         new_cap * sizeof(double));
+    if (new_keys == NULL) return -1;
+    coll->keys = new_keys;
+    double *new_vals = (double *)realloc(coll->vals,
+                                         new_cap * sizeof(double));
+    if (new_vals == NULL) return -1;
+    coll->vals = new_vals;
+    coll->cap = new_cap;
+    return 0;
+}
+
+/* Devuelve el id de la coleccion nueva o -1 (llena). */
+static int vm_collection_new(Vm *vm, int kind)
+{
+    if (vm->n_collections >= VM_MAX_COLLECTIONS) return -1;
+    int id = vm->n_collections++;
+    vm->collections[id].kind = kind;
+    vm->collections[id].keys = NULL;
+    vm->collections[id].vals = NULL;
+    vm->collections[id].len = 0;
+    vm->collections[id].cap = 0;
+    return id;
+}
+
+static VmCollection *vm_get_collection(Vm *vm, double id_d)
+{
+    if (id_d != (double)(int)id_d) return NULL;
+    int id = (int)id_d;
+    if (id < 0 || id >= vm->n_collections) return NULL;
+    return &vm->collections[id];
+}
+
+static int vm_find_global(Vm *vm, const char *name)
+{
+    for (int i = 0; i < vm->n_globals; ++i) {
+        if (strcmp(vm->global_names[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+static int vm_set_global(Vm *vm, const char *name, double value)
+{
+    int idx = vm_find_global(vm, name);
+    if (idx >= 0) {
+        vm->global_values[idx] = value;
+        return 0;
+    }
+    if (vm->n_globals >= VM_MAX_GLOBALS) return -1;
+    char *copy = (char *)malloc(strlen(name) + 1);
+    if (copy == NULL) return -1;
+    strcpy(copy, name);
+    idx = vm->n_globals++;
+    vm->global_names[idx] = copy;
+    vm->global_values[idx] = value;
+    return 0;
 }
 
 /* Embedding determinista por hashing (v2): cada token suma +/-1 en un
@@ -765,6 +847,13 @@ void vm_destroy(Vm *vm)
             if (err != NULL) sqlite3_free(err);
         }
         sqlite3_close(vm->db);
+    }
+    for (int i = 0; i < vm->n_collections; ++i) {
+        free(vm->collections[i].keys);
+        free(vm->collections[i].vals);
+    }
+    for (int i = 0; i < vm->n_globals; ++i) {
+        free(vm->global_names[i]);
     }
     free(vm->session_brain);
     free(vm->db_path);
@@ -2396,7 +2485,7 @@ static int vm_session_close(Vm *vm)
  * corrientes sinapticas, integracion (5 modelos), spikes, plasticidad
  * segun modo (pairwise/triplet/BCM por fases, como la red de sim.c),
  * homeostasis de umbral LIF y poda periodica. */
-static int vm_do_tick(Vm *vm, long steps)
+static int vm_do_tick(Vm *vm, long steps, int record_idx)
 {
     /* Decaimiento y pico por sinapsis: precomputados al crearla. */
     double dt = vm->dt_ms;
@@ -2499,6 +2588,11 @@ static int vm_do_tick(Vm *vm, long steps)
                     vm->rate_est[i] += 1000.0 / vm->homeo_tau_ms;
                 }
             }
+        }
+        if (record_idx >= 0) {
+            /* Monitor record: voltaje tras integrar y chequear spike
+             * (con reset aplicado), una fila por paso. */
+            printf("%.6f,%.6f\n", t, vm_neuron_v(vm, record_idx));
         }
         if (vm->plasticity_mode == 1) {
             /* Triplet: primero salientes (pre), luego entrantes (post). */
@@ -2670,7 +2764,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_pop(vm, &steps_d) != 0) return -1;
             long steps = (long)steps_d;
             if (steps < 0) return vm_fail(vm, "TICK con pasos negativos");
-            if (vm_do_tick(vm, steps) != 0) return -1;
+            if (vm_do_tick(vm, steps, -1) != 0) return -1;
             break;
         }
         case VM_SPIKES: {
@@ -3293,6 +3387,248 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             vm->prune_w_threshold = thr_d;
             break;
         }
+        case VM_MOD:
+        case VM_POW:
+        case VM_EQ:
+        case VM_NE:
+        case VM_LT:
+        case VM_LE:
+        case VM_GT:
+        case VM_GE:
+        case VM_AND:
+        case VM_OR: {
+            double b_d, a_d;
+            if (vm_pop(vm, &b_d) != 0 || vm_pop(vm, &a_d) != 0) return -1;
+            double r;
+            switch (in->op) {
+            case VM_MOD:
+                if (b_d == 0.0) return vm_fail(vm, "MOD por cero");
+                r = fmod(a_d, b_d);
+                break;
+            case VM_POW: r = pow(a_d, b_d); break;
+            case VM_EQ: r = (a_d == b_d) ? 1.0 : 0.0; break;
+            case VM_NE: r = (a_d != b_d) ? 1.0 : 0.0; break;
+            case VM_LT: r = (a_d < b_d) ? 1.0 : 0.0; break;
+            case VM_LE: r = (a_d <= b_d) ? 1.0 : 0.0; break;
+            case VM_GT: r = (a_d > b_d) ? 1.0 : 0.0; break;
+            case VM_GE: r = (a_d >= b_d) ? 1.0 : 0.0; break;
+            case VM_AND: r = (a_d != 0.0 && b_d != 0.0) ? 1.0 : 0.0; break;
+            default: r = (a_d != 0.0 || b_d != 0.0) ? 1.0 : 0.0; break;
+            }
+            if (vm_push(vm, r) != 0) return -1;
+            break;
+        }
+        case VM_NEG:
+            if (vm_pop(vm, &a) != 0) return -1;
+            if (vm_push(vm, -a) != 0) return -1;
+            break;
+        case VM_NOT:
+            if (vm_pop(vm, &a) != 0) return -1;
+            if (vm_push(vm, a == 0.0 ? 1.0 : 0.0) != 0) return -1;
+            break;
+        case VM_BUILD_VECTOR: {
+            long n = (long)in->num;
+            if (in->num != (double)n || n < 0 ||
+                n > VM_MAX_COLLECTION_ELEMS) {
+                return vm_fail(vm, "BUILD_VECTOR con tamano invalido");
+            }
+            int id = vm_collection_new(vm, 0);
+            if (id < 0) return vm_fail(vm, "demasiadas colecciones");
+            VmCollection *coll = &vm->collections[id];
+            if (vm_collection_reserve(coll, (size_t)n) != 0) {
+                return vm_fail(vm, "sin memoria en BUILD_VECTOR");
+            }
+            for (long i = n - 1; i >= 0; --i) {
+                double v;
+                if (vm_pop(vm, &v) != 0) return -1;
+                coll->vals[i] = v;
+                coll->keys[i] = (double)i;
+            }
+            coll->len = (size_t)n;
+            if (vm_push(vm, (double)id) != 0) return -1;
+            break;
+        }
+        case VM_BUILD_DICT: {
+            long pairs = (long)in->num;
+            if (in->num != (double)pairs || pairs < 0 ||
+                pairs > VM_MAX_COLLECTION_ELEMS) {
+                return vm_fail(vm, "BUILD_DICT con tamano invalido");
+            }
+            double *tk = NULL;
+            double *tv = NULL;
+            if (pairs > 0) {
+                tk = (double *)malloc((size_t)pairs * sizeof(double));
+                tv = (double *)malloc((size_t)pairs * sizeof(double));
+                if (tk == NULL || tv == NULL) {
+                    free(tk);
+                    free(tv);
+                    return vm_fail(vm, "sin memoria en BUILD_DICT");
+                }
+                for (long i = pairs - 1; i >= 0; --i) {
+                    if (vm_pop(vm, &tv[i]) != 0 || vm_pop(vm, &tk[i]) != 0) {
+                        free(tk);
+                        free(tv);
+                        return -1;
+                    }
+                }
+            }
+            int id = vm_collection_new(vm, 1);
+            if (id < 0) {
+                free(tk);
+                free(tv);
+                return vm_fail(vm, "demasiadas colecciones");
+            }
+            VmCollection *coll = &vm->collections[id];
+            if (vm_collection_reserve(coll, (size_t)pairs) != 0) {
+                free(tk);
+                free(tv);
+                return vm_fail(vm, "sin memoria en BUILD_DICT");
+            }
+            /* En orden original; clave repetida: gana la ultima. */
+            for (long i = 0; i < pairs; ++i) {
+                size_t pos = coll->len;
+                for (size_t j = 0; j < coll->len; ++j) {
+                    if (coll->keys[j] == tk[i]) { pos = j; break; }
+                }
+                if (pos == coll->len) coll->len++;
+                coll->keys[pos] = tk[i];
+                coll->vals[pos] = tv[i];
+            }
+            free(tk);
+            free(tv);
+            if (vm_push(vm, (double)id) != 0) return -1;
+            break;
+        }
+        case VM_INDEX: {
+            double idx_d, coll_d;
+            if (vm_pop(vm, &idx_d) != 0 || vm_pop(vm, &coll_d) != 0) {
+                return -1;
+            }
+            VmCollection *coll = vm_get_collection(vm, coll_d);
+            if (coll == NULL) {
+                return vm_fail(vm, "INDEX con coleccion invalida");
+            }
+            double value;
+            if (coll->kind == 0) {
+                if (idx_d != (double)(int)idx_d || idx_d < 0 ||
+                    (size_t)idx_d >= coll->len) {
+                    return vm_fail(vm, "indice de vector fuera de rango");
+                }
+                value = coll->vals[(int)idx_d];
+            } else {
+                value = 0.0;
+                int found = 0;
+                for (size_t i = 0; i < coll->len; ++i) {
+                    if (coll->keys[i] == idx_d) {
+                        value = coll->vals[i];
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found) {
+                    return vm_fail(vm, "clave no encontrada en diccionario");
+                }
+            }
+            if (vm_push(vm, value) != 0) return -1;
+            break;
+        }
+        case VM_SET_INDEX: {
+            double value, idx_d, coll_d;
+            if (vm_pop(vm, &value) != 0 || vm_pop(vm, &idx_d) != 0 ||
+                vm_pop(vm, &coll_d) != 0) {
+                return -1;
+            }
+            VmCollection *coll = vm_get_collection(vm, coll_d);
+            if (coll == NULL) {
+                return vm_fail(vm, "SET_INDEX con coleccion invalida");
+            }
+            if (coll->kind == 0) {
+                if (idx_d != (double)(int)idx_d || idx_d < 0 ||
+                    (size_t)idx_d > coll->len ||
+                    coll->len >= VM_MAX_COLLECTION_ELEMS) {
+                    return vm_fail(vm, "indice de vector fuera de rango");
+                }
+                if ((size_t)idx_d == coll->len) {
+                    if (vm_collection_reserve(coll, coll->len + 1) != 0) {
+                        return vm_fail(vm, "sin memoria en SET_INDEX");
+                    }
+                    coll->len++;
+                }
+                coll->vals[(int)idx_d] = value;
+            } else {
+                size_t pos = coll->len;
+                for (size_t i = 0; i < coll->len; ++i) {
+                    if (coll->keys[i] == idx_d) { pos = i; break; }
+                }
+                if (pos == coll->len) {
+                    if (coll->len >= VM_MAX_COLLECTION_ELEMS) {
+                        return vm_fail(vm, "diccionario lleno");
+                    }
+                    if (vm_collection_reserve(coll, coll->len + 1) != 0) {
+                        return vm_fail(vm, "sin memoria en SET_INDEX");
+                    }
+                    coll->len++;
+                }
+                coll->keys[pos] = idx_d;
+                coll->vals[pos] = value;
+            }
+            if (vm_push(vm, 1.0) != 0) return -1;
+            break;
+        }
+        case VM_COLLECTION_LEN: {
+            double coll_d;
+            if (vm_pop(vm, &coll_d) != 0) return -1;
+            VmCollection *coll = vm_get_collection(vm, coll_d);
+            if (coll == NULL) {
+                return vm_fail(vm, "COLLECTION_LEN con coleccion invalida");
+            }
+            if (vm_push(vm, (double)coll->len) != 0) return -1;
+            break;
+        }
+        case VM_STORE_GLOBAL: {
+            if (in->text == NULL) {
+                return vm_fail(vm, "STORE_GLOBAL sin nombre");
+            }
+            if (vm_pop(vm, &a) != 0) return -1;
+            if (vm_set_global(vm, in->text, a) != 0) {
+                return vm_fail(vm, "sin espacio para globales");
+            }
+            break;
+        }
+        case VM_LOAD_GLOBAL: {
+            if (in->text == NULL) {
+                return vm_fail(vm, "LOAD_GLOBAL sin nombre");
+            }
+            int idx = vm_find_global(vm, in->text);
+            if (idx < 0) return vm_fail(vm, "variable no definida");
+            if (vm_push(vm, vm->global_values[idx]) != 0) return -1;
+            break;
+        }
+        case VM_VOLTAGE: {
+            double idx_d;
+            if (vm_pop(vm, &idx_d) != 0) return -1;
+            int idx = (int)idx_d;
+            if (idx_d != (double)idx || idx < 0 || idx >= vm->n_neurons) {
+                return vm_fail(vm, "indice de neurona fuera de rango");
+            }
+            if (vm_push(vm, vm_neuron_v(vm, idx)) != 0) return -1;
+            break;
+        }
+        case VM_RECORD_TICK: {
+            double idx_d, steps_d;
+            if (vm_pop(vm, &idx_d) != 0 || vm_pop(vm, &steps_d) != 0) {
+                return -1;
+            }
+            int idx = (int)idx_d;
+            long steps = (long)steps_d;
+            if (idx_d != (double)idx || idx < 0 || idx >= vm->n_neurons ||
+                steps_d != (double)steps || steps < 0) {
+                return vm_fail(vm, "RECORD_TICK con argumentos invalidos");
+            }
+            printf("time_ms,v_mv\n");
+            if (vm_do_tick(vm, steps, idx) != 0) return -1;
+            break;
+        }
         case VM_MEM_LINK: {
             double weight;
             double e2_d;
@@ -3514,6 +3850,27 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"SET_PLASTICITY", VM_SET_PLASTICITY},
     {"SET_HOMEOSTASIS", VM_SET_HOMEOSTASIS},
     {"SET_PRUNING", VM_SET_PRUNING},
+    {"MOD", VM_MOD},
+    {"NEG", VM_NEG},
+    {"POW", VM_POW},
+    {"EQ", VM_EQ},
+    {"NE", VM_NE},
+    {"LT", VM_LT},
+    {"LE", VM_LE},
+    {"GT", VM_GT},
+    {"GE", VM_GE},
+    {"AND", VM_AND},
+    {"OR", VM_OR},
+    {"NOT", VM_NOT},
+    {"BUILD_VECTOR", VM_BUILD_VECTOR},
+    {"BUILD_DICT", VM_BUILD_DICT},
+    {"INDEX", VM_INDEX},
+    {"SET_INDEX", VM_SET_INDEX},
+    {"COLLECTION_LEN", VM_COLLECTION_LEN},
+    {"STORE_GLOBAL", VM_STORE_GLOBAL},
+    {"LOAD_GLOBAL", VM_LOAD_GLOBAL},
+    {"VOLTAGE", VM_VOLTAGE},
+    {"RECORD_TICK", VM_RECORD_TICK},
 };
 
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
@@ -3581,14 +3938,17 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
                 /* Operando opcional: tamano de la muestra (0 = defecto). */
                 if (*arg != '\0') instr.num = strtod(arg, NULL);
             } else if (op_found == VM_PUSH_CONST || op_found == VM_JUMP ||
-                op_found == VM_JUMP_IF_FALSE) {
+                op_found == VM_JUMP_IF_FALSE ||
+                op_found == VM_BUILD_VECTOR || op_found == VM_BUILD_DICT) {
                 if (*arg == '\0') { failed = 1; break; }
                 instr.num = strtod(arg, NULL);
             } else if (op_found == VM_MEM_STORE || op_found == VM_MEM_RECALL ||
                        op_found == VM_SNAPSHOT_SAVE ||
                        op_found == VM_SNAPSHOT_LOAD ||
                        op_found == VM_SESSION_OPEN ||
-                       op_found == VM_RUN_SCRIPT) {
+                       op_found == VM_RUN_SCRIPT ||
+                       op_found == VM_STORE_GLOBAL ||
+                       op_found == VM_LOAD_GLOBAL) {
                 if (*arg != '"') { failed = 1; break; }
                 const char *closeq = strchr(arg + 1, '"');
                 if (closeq == NULL) { failed = 1; break; }

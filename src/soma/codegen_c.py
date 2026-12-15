@@ -127,6 +127,10 @@ class CodegenC:
     # --- main ---------------------------------------------------------------
 
     def _spikes_flag(self) -> str:
+        # record manda: con monitor se escribe la traza completa de
+        # voltaje aunque mode sea spikes.
+        if self.program.launch.record is not None:
+            return "0"
         return "1" if self.program.launch.mode == "spikes" else "0"
 
     def _ext_or(self, params) -> float:
@@ -417,6 +421,7 @@ class CodegenC:
             f"    cfg.homeo_tau_ms = {_c_double(sp.get('homeo_tau', 1000.0))};",
             f"    cfg.prune_period_steps = {int(sp.get('prune_period', 0))};",
             f"    cfg.prune_w_threshold = {_c_double(sp.get('prune_w_threshold', 0.05))};",
+            f"    cfg.record_idx = {self.program.launch.record if self.program.launch.record is not None else -1};",
         ]
         # Redes de ejemplo pequenas: totalmente conectadas salvo orden.
         default_prob = 1.0 if len(neurons) <= 10 else 0.01
@@ -447,11 +452,9 @@ class CodegenC:
                 "las sentencias del cuerpo (pensar/recordar/...) aun no "
                 "estan en la via C: ejecuta con `soma vmrun` (via VM)"
             )
-        if program.launch.record is not None:
+        if program.launch.record is not None and program.launch.record < 0:
             raise ValueError(
-                "launch record aun no soportado en la via C "
-                "(monitor de voltaje pendiente)"
-            )
+                f"launch record negativo: {program.launch.record}")
         if program.launch.solver not in ("euler", "midpoint"):
             raise ValueError(
                 f"solver no soportado en la via C: {program.launch.solver!r} "
@@ -472,6 +475,11 @@ class CodegenC:
                 and len(neurons) >= 1
                 and all(n.type == NeuronType.LIF for n in neurons)
             ):
+                if (program.launch.record is not None
+                        and not (0 <= program.launch.record < len(neurons))):
+                    raise ValueError(
+                        "launch record fuera de rango para la red: "
+                        f"{program.launch.record}")
                 syn = synapses[0] if synapses else None
                 return "\n".join(self._main_network(neurons, syn))
             raise ValueError(
@@ -480,6 +488,10 @@ class CodegenC:
             )
 
         if len(neurons) == 1 and not synapses:
+            if program.launch.record not in (None, 0):
+                raise ValueError(
+                    "launch record fuera de rango para una neurona: "
+                    f"{program.launch.record}")
             neuron = neurons[0]
             if neuron.type == NeuronType.LIF:
                 body = self._main_single_lif(neuron)
@@ -498,6 +510,10 @@ class CodegenC:
             and len(synapses) == 1
             and all(n.type == NeuronType.LIF for n in neurons)
         ):
+            if program.launch.record not in (None, 0, 1):
+                raise ValueError(
+                    "launch record fuera de rango para un par: "
+                    f"{program.launch.record}")
             body = self._main_pair(neurons[0], neurons[1], synapses[0])
         else:
             raise ValueError(
