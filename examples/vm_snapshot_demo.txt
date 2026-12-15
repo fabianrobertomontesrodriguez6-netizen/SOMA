@@ -1,0 +1,13 @@
+# Demo VM snapshot: una neurona que dispara y persiste su estado.
+# Ejecutar dos veces con la misma DB: la segunda carga el snapshot.
+PUSH_CONST 250
+NEW_NEURON
+POP
+PUSH_CONST 1000
+TICK
+SNAPSHOT_SAVE "demo"
+SNAPSHOT_LOAD "demo"
+PUSH_CONST 0
+SPIKES
+PRINT
+HALT

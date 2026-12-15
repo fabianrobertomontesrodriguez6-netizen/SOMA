@@ -34,8 +34,18 @@ extern "C" {
  *                       contiene txt, o -1 si no hay ninguno)
  *   MEM_FORGET       -> pop umbral, DELETE engrams score<umbral,
  *                       push(conteo borrado) y audita en consolidations
+ *   MEM_FORGET_ID    -> pop id, DELETE de ese engrama, push(1|0), audita
  *   MEM_CONSOLIDATE  -> fusiona textos duplicados (conserva el mas
  *                       reciente), push(duplicados eliminados), audita
+ *   MEM_LIST "txt" k -> imprime hasta k scores (mas recientes primero)
+ *                       y push(conteo impreso)   [num = k]
+ *   SNAPSHOT_SAVE "b" -> persiste neuronas+sinapsis de la VM bajo el
+ *                        nombre de cuerpo b (sustituye snapshot previo)
+ *   SNAPSHOT_LOAD "b" -> reemplaza neuronas/sinapsis por el snapshot b
+ *                        (error si no existe; pendientes no se persisten)
+ *   SESSION_OPEN "b" -> abre sesion sobre el cuerpo b (version+1)
+ *   SESSION_CLOSE    -> cierra (rollback si hay tx abierta) y marca fin
+ *   TX_BEGIN/COMMIT/ROLLBACK -> transaccion SQLite de la sesion VM
  *   PRINT            -> pop y printf("%g\n")
  *   HALT             -> fin del programa (rc=0)
  *
@@ -67,7 +77,16 @@ typedef enum {
     VM_JUMP_IF_FALSE,
     VM_NEW_SYNAPSE_TAUS,
     VM_MEM_FORGET,
-    VM_MEM_CONSOLIDATE
+    VM_MEM_CONSOLIDATE,
+    VM_MEM_FORGET_ID,
+    VM_MEM_LIST,
+    VM_SNAPSHOT_SAVE,
+    VM_SNAPSHOT_LOAD,
+    VM_SESSION_OPEN,
+    VM_SESSION_CLOSE,
+    VM_TX_BEGIN,
+    VM_TX_COMMIT,
+    VM_TX_ROLLBACK
 } VmOpcode;
 
 typedef struct {

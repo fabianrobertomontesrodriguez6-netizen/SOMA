@@ -39,6 +39,65 @@ def _emit_neuron(lines, params):
     lines.append("NEW_NEURON")
 
 
+def _num(value) -> str:
+    value = float(value)
+    return f"{int(value)}.0" if value == int(value) else repr(value)
+
+
+def _quoted(text):
+    if text is None or '"' in text or "\n" in text:
+        raise ValueError("VM: texto no valido para el ensamblador")
+    return f'"{text}"'
+
+
+def _emit_body(lines, statements):
+    """Emite las sentencias del cuerpo (pensar/recordar/...) tras construir."""
+    for stmt in statements:
+        kind = stmt.kind
+        if kind == "pensar":
+            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            lines.append("TICK")
+        elif kind == "excitar":
+            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            lines.append(f"PUSH_CONST {_num(stmt.value2)}")
+            lines.append("EXCITE")
+        elif kind == "spikes":
+            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            lines.append("SPIKES")
+            lines.append("PRINT")
+        elif kind == "recordar":
+            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            lines.append(f"MEM_STORE {_quoted(stmt.text)}")
+        elif kind == "recuperar":
+            if stmt.value2 is None:
+                lines.append(f"MEM_RECALL {_quoted(stmt.text)}")
+            else:
+                lines.append(
+                    f"MEM_LIST {_quoted(stmt.text)} {_num(stmt.value2)}")
+            lines.append("PRINT")
+        elif kind == "olvidar":
+            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            lines.append("MEM_FORGET_ID")
+            lines.append("POP")
+        elif kind == "consolidar":
+            lines.append("MEM_CONSOLIDATE")
+            lines.append("POP")
+        elif kind == "guardar":
+            lines.append(f"SNAPSHOT_SAVE {_quoted(stmt.text)}")
+        elif kind == "cargar":
+            lines.append(f"SNAPSHOT_LOAD {_quoted(stmt.text)}")
+        elif kind == "abrir_sesion":
+            lines.append(f"SESSION_OPEN {_quoted(stmt.text)}")
+        elif kind == "cerrar_sesion":
+            lines.append("SESSION_CLOSE")
+        elif kind == "en_transaccion":
+            lines.append("TX_BEGIN")
+            _emit_body(lines, stmt.block)
+            lines.append("TX_COMMIT")
+        else:  # pragma: no cover - el parser solo produce estos kinds
+            raise ValueError(f"VM: sentencia no soportada: {kind}")
+
+
 def soma_vm_text(soma_text: str) -> str:
     """Traduce un programa .soma a texto ensamblador de la VM."""
     from src.soma.parser import parse_soma
@@ -46,6 +105,7 @@ def soma_vm_text(soma_text: str) -> str:
     program = parse_soma(soma_text)
     neurons = program.neurons
     synapses = program.synapses
+    has_body = bool(program.body)
     lines: list[str] = []
 
     if program.networks:
@@ -80,12 +140,15 @@ def soma_vm_text(soma_text: str) -> str:
                     lines.append(f"PUSH_CONST {rise!r}")
                     lines.append(f"PUSH_CONST {decay!r}")
                     lines.append("NEW_SYNAPSE_TAUS")
-        lines.append(f"PUSH_CONST {_steps(program)}.0")
-        lines.append("TICK")
-        for i in range(len(neurons)):
-            lines.append(f"PUSH_CONST {i}.0")
-            lines.append("SPIKES")
-            lines.append("PRINT")
+        if not has_body:
+            lines.append(f"PUSH_CONST {_steps(program)}.0")
+            lines.append("TICK")
+            for i in range(len(neurons)):
+                lines.append(f"PUSH_CONST {i}.0")
+                lines.append("SPIKES")
+                lines.append("PRINT")
+        else:
+            _emit_body(lines, program.body)
         lines.append("HALT")
         return "\n".join(lines) + "\n"
 
@@ -96,11 +159,14 @@ def soma_vm_text(soma_text: str) -> str:
         _check_default_lif(neuron)
         _emit_neuron(lines, neuron.params)
         lines.append("POP")
-        lines.append(f"PUSH_CONST {_steps(program)}.0")
-        lines.append("TICK")
-        lines.append("PUSH_CONST 0.0")
-        lines.append("SPIKES")
-        lines.append("PRINT")
+        if not has_body:
+            lines.append(f"PUSH_CONST {_steps(program)}.0")
+            lines.append("TICK")
+            lines.append("PUSH_CONST 0.0")
+            lines.append("SPIKES")
+            lines.append("PRINT")
+        else:
+            _emit_body(lines, program.body)
         lines.append("HALT")
         return "\n".join(lines) + "\n"
 
@@ -122,14 +188,17 @@ def soma_vm_text(soma_text: str) -> str:
         lines.append(f"PUSH_CONST {float(sp.get('tau_rise', 0.5))!r}")
         lines.append(f"PUSH_CONST {float(sp.get('tau_decay', 5.0))!r}")
         lines.append("NEW_SYNAPSE_TAUS")
-        lines.append(f"PUSH_CONST {_steps(program)}.0")
-        lines.append("TICK")
-        lines.append("PUSH_CONST 1.0")
-        lines.append("SPIKES")
-        lines.append("PRINT")
-        lines.append("PUSH_CONST 0.0")
-        lines.append("SPIKES")
-        lines.append("PRINT")
+        if not has_body:
+            lines.append(f"PUSH_CONST {_steps(program)}.0")
+            lines.append("TICK")
+            lines.append("PUSH_CONST 1.0")
+            lines.append("SPIKES")
+            lines.append("PRINT")
+            lines.append("PUSH_CONST 0.0")
+            lines.append("SPIKES")
+            lines.append("PRINT")
+        else:
+            _emit_body(lines, program.body)
         lines.append("HALT")
         return "\n".join(lines) + "\n"
 

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from src.soma.ast_nodes import Program, Neuron, Synapse, Network, Launch, NeuronType, SynapseType
+from src.soma.ast_nodes import Program, Neuron, Synapse, Network, Launch, NeuronType, SynapseType, BodyStatement
 
 
 class Token:
@@ -73,6 +73,12 @@ class Parser:
         tok = self._expect("NUMBER")
         return float(tok.value)
 
+    BODY_KEYWORDS = {
+        "pensar", "excitar", "spikes", "recordar", "recuperar", "olvidar",
+        "consolidar", "guardar", "cargar", "abrir_sesion", "cerrar_sesion",
+        "en_transaccion",
+    }
+
     # Lista de keywords para neuronas
     NEURON_KEYWORDS = {"neuron", "LIF", "Izhikevich"}
     SYNAPSE_KEYWORDS = {"synapse"}
@@ -112,6 +118,10 @@ class Parser:
                 launch = self._parse_launch()
                 program.launch = launch
             
+            # Sentencia del cuerpo (pensar/recordar/...) tras las declaraciones
+            elif tok.type == "IDENT" and tok.value in self.BODY_KEYWORDS:
+                program.body.append(self._parse_body_statement())
+
             # Token desconocido: saltarlo para no bloquear
             else:
                 self._consume()
@@ -330,6 +340,84 @@ class Parser:
 
         self._expect("RBRACE")
         return Launch(duration_ms=duration, dt_ms=dt)
+
+
+    # ------------------------------------------------------------------
+    # Sentencias del cuerpo: pensar/recordar/recuperar/... (ver TESIS §4.5)
+    # ------------------------------------------------------------------
+
+    def _parse_string_value(self):
+        tok = self._expect("STRING")
+        raw = tok.value
+        if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+            return raw[1:-1]
+        return raw
+
+    def _parse_number_value(self):
+        val = self._expect_number()
+        if self._peek() and self._peek().type == "UNIT":
+            self._consume("UNIT")
+        return val
+
+    def _parse_body_statement(self) -> BodyStatement:
+        kw = self._consume("IDENT").value
+
+        if kw == "pensar":
+            return BodyStatement(kind=kw, value=self._parse_number_value())
+        if kw == "excitar":
+            idx = self._parse_number_value()
+            amount = self._parse_number_value()
+            return BodyStatement(kind=kw, value=idx, value2=amount)
+        if kw == "spikes":
+            return BodyStatement(kind=kw, value=self._parse_number_value())
+        if kw == "recordar":
+            text = self._parse_string_value()
+            saliencia = 0.5
+            nxt = self._peek()
+            if nxt is not None and nxt.type == "IDENT" and nxt.value == "saliencia":
+                self._consume("IDENT")
+                if self._peek() and self._peek().type == "EQ":
+                    self._consume("EQ")
+                saliencia = self._parse_number_value()
+            return BodyStatement(kind=kw, text=text, value=saliencia)
+        if kw == "recuperar":
+            text = self._parse_string_value()
+            limite = None
+            nxt = self._peek()
+            if nxt is not None and nxt.type == "IDENT" and nxt.value == "limite":
+                self._consume("IDENT")
+                if self._peek() and self._peek().type == "EQ":
+                    self._consume("EQ")
+                limite = self._parse_number_value()
+            return BodyStatement(kind=kw, text=text, value2=limite)
+        if kw == "olvidar":
+            return BodyStatement(kind=kw, value=self._parse_number_value())
+        if kw == "consolidar":
+            return BodyStatement(kind=kw)
+        if kw in ("guardar", "cargar", "abrir_sesion"):
+            return BodyStatement(kind=kw, text=self._parse_string_value())
+        if kw == "cerrar_sesion":
+            return BodyStatement(kind=kw)
+        if kw == "en_transaccion":
+            self._expect("LBRACE")
+            block = []
+            while self._peek() and self._peek().type != "RBRACE":
+                tok = self._peek()
+                if tok.type == "IDENT" and tok.value in self.BODY_KEYWORDS:
+                    block.append(self._parse_body_statement())
+                else:
+                    raise SyntaxError(
+                        "Sentencia no valida dentro de en_transaccion",
+                        tok.line, tok.column,
+                    )
+            self._expect("RBRACE")
+            return BodyStatement(kind=kw, block=block)
+
+        tok = self._peek()
+        raise SyntaxError(
+            f"Sentencia del cuerpo desconocida: {kw}",
+            tok.line if tok else 0, tok.column if tok else 0,
+        )
 
 
 def parse_soma(texto: str) -> Program:

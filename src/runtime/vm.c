@@ -29,6 +29,8 @@ int sqlite3_open_v2(const char *filename, sqlite3 **db, int flags,
                     const char *zVfs);
 void sqlite3_free(void *p);
 int sqlite3_changes(sqlite3 *db);
+long long sqlite3_last_insert_rowid(sqlite3 *db);
+long long sqlite3_column_int64(sqlite3_stmt *stmt, int col);
 const char *sqlite3_column_text(sqlite3_stmt *stmt, int col);
 #define VM_SQLITE_OPEN_READONLY 0x00000001
 int sqlite3_close(sqlite3 *db);
@@ -42,6 +44,7 @@ int sqlite3_bind_text(sqlite3_stmt *stmt, int idx, const char *text, int n,
 int sqlite3_bind_double(sqlite3_stmt *stmt, int idx, double value);
 int sqlite3_step(sqlite3_stmt *stmt);
 int sqlite3_finalize(sqlite3_stmt *stmt);
+int sqlite3_reset(sqlite3_stmt *stmt);
 double sqlite3_column_double(sqlite3_stmt *stmt, int col);
 #define VM_SQLITE_OK 0
 #define VM_SQLITE_ROW 100
@@ -70,6 +73,10 @@ struct Vm {
     unsigned char spiked[VM_MAX_NEURONS];
     double last_pre[VM_MAX_NEURONS];
     double last_post[VM_MAX_NEURONS];
+    long session_id;
+    int session_version;
+    char *session_brain;
+    int in_tx;
     double time_ms;
     sqlite3 *db;
     char error[128];
@@ -111,7 +118,25 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " id INTEGER PRIMARY KEY,"
             " ran_at_ms REAL NOT NULL,"
             " merged INTEGER NOT NULL,"
-            " forgotten INTEGER NOT NULL);",
+            " forgotten INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS snapshot_neurons ("
+            " brain TEXT NOT NULL, idx INTEGER NOT NULL,"
+            " tau_m REAL NOT NULL, v_rest REAL NOT NULL,"
+            " v_thresh REAL NOT NULL, v_reset REAL NOT NULL,"
+            " r_m REAL NOT NULL, v REAL NOT NULL, i_ext REAL NOT NULL,"
+            " spike_count INTEGER NOT NULL,"
+            " PRIMARY KEY(brain, idx));"
+            "CREATE TABLE IF NOT EXISTS snapshot_synapses ("
+            " brain TEXT NOT NULL, pre_idx INTEGER NOT NULL,"
+            " post_idx INTEGER NOT NULL, delay REAL NOT NULL,"
+            " conductance REAL NOT NULL, tau_rise REAL NOT NULL,"
+            " tau_decay REAL NOT NULL, reversal REAL NOT NULL,"
+            " w REAL NOT NULL, g REAL NOT NULL, g_rise REAL NOT NULL,"
+            " PRIMARY KEY(brain, pre_idx, post_idx));"
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            " id INTEGER PRIMARY KEY, brain TEXT NOT NULL,"
+            " version INTEGER NOT NULL, opened_ms REAL NOT NULL,"
+            " closed INTEGER NOT NULL DEFAULT 0);",
             NULL, NULL, &err);
         if (rc != VM_SQLITE_OK) {
             if (err != NULL) sqlite3_free(err);
@@ -139,8 +164,14 @@ void vm_destroy(Vm *vm)
         return;
     }
     if (vm->db != NULL) {
+        if (vm->in_tx) {
+            char *err = NULL;
+            sqlite3_exec(vm->db, "ROLLBACK;", NULL, NULL, &err);
+            if (err != NULL) sqlite3_free(err);
+        }
         sqlite3_close(vm->db);
     }
+    free(vm->session_brain);
     free(vm);
 }
 
@@ -462,6 +493,259 @@ int vm_run_script_sandboxed(const char *db_path, const char *name,
     return -1;
 }
 
+static int vm_exec_sql(Vm *vm, const char *sql)
+{
+    char *err = NULL;
+    int rc = sqlite3_exec(vm->db, sql, NULL, NULL, &err);
+    if (err != NULL) sqlite3_free(err);
+    if (rc != VM_SQLITE_OK) {
+        return vm_fail(vm, "sqlite: sentencia de control");
+    }
+    return 0;
+}
+
+static int vm_snapshot_save(Vm *vm, const char *brain)
+{
+    int own_tx = !vm->in_tx;
+    if (own_tx && vm_exec_sql(vm, "BEGIN;") != 0) return -1;
+
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "DELETE FROM snapshot_neurons WHERE brain=?1;", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+        return vm_fail(vm, "sqlite: prepare snapshot");
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    rc = sqlite3_prepare_v2(vm->db,
+        "DELETE FROM snapshot_synapses WHERE brain=?1;", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+        return vm_fail(vm, "sqlite: prepare snapshot");
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO snapshot_neurons VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+        return vm_fail(vm, "sqlite: prepare snapshot");
+    }
+    for (int i = 0; i < vm->n_neurons; ++i) {
+        LIF *n = &vm->neurons[i];
+        sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_double(stmt, 2, (double)i);
+        sqlite3_bind_double(stmt, 3, n->tau_m);
+        sqlite3_bind_double(stmt, 4, n->v_rest);
+        sqlite3_bind_double(stmt, 5, n->v_thresh);
+        sqlite3_bind_double(stmt, 6, n->v_reset);
+        sqlite3_bind_double(stmt, 7, n->r_m);
+        sqlite3_bind_double(stmt, 8, n->v);
+        sqlite3_bind_double(stmt, 9, n->i_ext);
+        sqlite3_bind_double(stmt, 10, (double)vm->spike_counts[i]);
+        if (sqlite3_step(stmt) != VM_SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+            return vm_fail(vm, "sqlite: guardar neurona");
+        }
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+
+    rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO snapshot_synapses VALUES"
+        "(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+        return vm_fail(vm, "sqlite: prepare snapshot");
+    }
+    for (int e = 0; e < vm->n_synapses; ++e) {
+        ChemicalSynapse *s = &vm->synapses[e];
+        sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_double(stmt, 2, (double)vm->syn_pre[e]);
+        sqlite3_bind_double(stmt, 3, (double)vm->syn_post[e]);
+        sqlite3_bind_double(stmt, 4, s->delay);
+        sqlite3_bind_double(stmt, 5, s->conductance);
+        sqlite3_bind_double(stmt, 6, s->tau_rise);
+        sqlite3_bind_double(stmt, 7, s->tau_decay);
+        sqlite3_bind_double(stmt, 8, s->reversal);
+        sqlite3_bind_double(stmt, 9, s->w);
+        sqlite3_bind_double(stmt, 10, s->g);
+        sqlite3_bind_double(stmt, 11, s->g_rise);
+        if (sqlite3_step(stmt) != VM_SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+            return vm_fail(vm, "sqlite: guardar sinapsis");
+        }
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+
+    if (own_tx && vm_exec_sql(vm, "COMMIT;") != 0) return -1;
+    return 0;
+}
+
+static int vm_snapshot_load(Vm *vm, const char *brain)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "SELECT idx,tau_m,v_rest,v_thresh,v_reset,r_m,v,i_ext,spike_count "
+        "FROM snapshot_neurons WHERE brain=?1 ORDER BY idx;",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare carga");
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+
+    /* Cargar en temporales y solo sustituir si hay filas. */
+    int found = 0;
+    int new_n = 0;
+    rc = sqlite3_step(stmt);
+    while (rc == VM_SQLITE_ROW) {
+        found = 1;
+        int idx = (int)sqlite3_column_int64(stmt, 0);
+        if (idx < 0 || idx >= VM_MAX_NEURONS) {
+            sqlite3_finalize(stmt);
+            return vm_fail(vm, "snapshot corrupto: indice invalido");
+        }
+        lif_init(&vm->neurons[idx],
+                 sqlite3_column_double(stmt, 1),
+                 sqlite3_column_double(stmt, 2),
+                 sqlite3_column_double(stmt, 3),
+                 sqlite3_column_double(stmt, 4),
+                 sqlite3_column_double(stmt, 5));
+        vm->neurons[idx].v = sqlite3_column_double(stmt, 6);
+        vm->neurons[idx].i_ext = sqlite3_column_double(stmt, 7);
+        vm->spike_counts[idx] = (long)sqlite3_column_int64(stmt, 8);
+        vm->last_pre[idx] = -1.0;
+        vm->last_post[idx] = -1.0;
+        if (idx + 1 > new_n) new_n = idx + 1;
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    if (!found) {
+        return vm_fail(vm, "cuerpo no encontrado en snapshot");
+    }
+    vm->n_neurons = new_n;
+
+    rc = sqlite3_prepare_v2(vm->db,
+        "SELECT pre_idx,post_idx,delay,conductance,tau_rise,tau_decay,"
+        "reversal,w,g,g_rise FROM snapshot_synapses WHERE brain=?1 "
+        "ORDER BY pre_idx,post_idx;",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare carga");
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    vm->n_synapses = 0;
+    rc = sqlite3_step(stmt);
+    while (rc == VM_SQLITE_ROW) {
+        int e = vm->n_synapses;
+        if (e >= VM_MAX_SYNAPSES) {
+            sqlite3_finalize(stmt);
+            return vm_fail(vm, "snapshot corrupto: demasiadas sinapsis");
+        }
+        int pre = (int)sqlite3_column_int64(stmt, 0);
+        int post = (int)sqlite3_column_int64(stmt, 1);
+        double delay = sqlite3_column_double(stmt, 2);
+        double cond = sqlite3_column_double(stmt, 3);
+        double rise = sqlite3_column_double(stmt, 4);
+        double decay = sqlite3_column_double(stmt, 5);
+        double rev = sqlite3_column_double(stmt, 6);
+        chemical_init(&vm->synapses[e], delay, cond, rise, decay, rev, post);
+        vm->synapses[e].w = sqlite3_column_double(stmt, 7);
+        vm->synapses[e].g = sqlite3_column_double(stmt, 8);
+        vm->synapses[e].g_rise = sqlite3_column_double(stmt, 9);
+        vm->syn_pre[e] = pre;
+        vm->syn_post[e] = post;
+        vm->syn_decay_g[e] = exp(-VM_DT_MS / decay);
+        vm->syn_decay_rise[e] = exp(-VM_DT_MS / rise);
+        vm->syn_peak[e] = chemical_normalization_peak(&vm->synapses[e]);
+        vm->n_synapses++;
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    return 0;
+}
+
+static int vm_session_open(Vm *vm, const char *brain)
+{
+    if (vm->session_id != 0) {
+        return vm_fail(vm, "ya hay una sesion abierta");
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "SELECT COALESCE(MAX(version),0) FROM sessions WHERE brain=?1;",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare sesion");
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    int version = 1;
+    if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
+        version = (int)sqlite3_column_int64(stmt, 0) + 1;
+    }
+    sqlite3_finalize(stmt);
+
+    rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO sessions(brain, version, opened_ms, closed) "
+        "VALUES(?1, ?2, ?3, 0);",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare sesion");
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 2, (double)version);
+    sqlite3_bind_double(stmt, 3, vm->time_ms);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != VM_SQLITE_DONE) {
+        return vm_fail(vm, "sqlite: abrir sesion");
+    }
+    vm->session_id = (long)sqlite3_last_insert_rowid(vm->db);
+    vm->session_version = version;
+    free(vm->session_brain);
+    vm->session_brain = (char *)malloc(strlen(brain) + 1);
+    if (vm->session_brain == NULL) return vm_fail(vm, "sin memoria");
+    strcpy(vm->session_brain, brain);
+    return 0;
+}
+
+static int vm_session_close(Vm *vm)
+{
+    if (vm->session_id == 0) {
+        return vm_fail(vm, "no hay sesion abierta");
+    }
+    if (vm->in_tx) {
+        if (vm_exec_sql(vm, "ROLLBACK;") != 0) return -1;
+        vm->in_tx = 0;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "UPDATE sessions SET closed=1 WHERE id=?1;", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: cerrar sesion");
+    }
+    sqlite3_bind_double(stmt, 1, (double)vm->session_id);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != VM_SQLITE_DONE) {
+        return vm_fail(vm, "sqlite: cerrar sesion");
+    }
+    free(vm->session_brain);
+    vm->session_brain = NULL;
+    vm->session_id = 0;
+    vm->session_version = 0;
+    return 0;
+}
+
 /* Avanza la red de la VM `steps` ticks: decaimiento, entrega con retardo,
  * corrientes sinapticas, integracion, spikes, STDP pairwise y programacion
  * de las salientes (mismo orden que el par chemical de sim.c). */
@@ -739,6 +1023,91 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             break;
         }
+        case VM_MEM_FORGET_ID: {
+            if (vm_pop(vm, &a) != 0) return -1;
+            sqlite3_stmt *stmt = NULL;
+            int rc = sqlite3_prepare_v2(vm->db,
+                "DELETE FROM engrams WHERE id=?1;", -1, &stmt, NULL);
+            if (rc != VM_SQLITE_OK || stmt == NULL) {
+                return vm_fail(vm, "sqlite: prepare FORGET_ID");
+            }
+            sqlite3_bind_double(stmt, 1, a);
+            rc = sqlite3_step(stmt);
+            long deleted = (long)sqlite3_changes(vm->db);
+            sqlite3_finalize(stmt);
+            if (rc != VM_SQLITE_DONE) {
+                return vm_fail(vm, "sqlite: FORGET_ID");
+            }
+            if (vm_audit(vm, 0, deleted) != 0) return -1;
+            if (vm_push(vm, (double)deleted) != 0) return -1;
+            break;
+        }
+        case VM_MEM_LIST: {
+            if (in->text == NULL) return vm_fail(vm, "MEM_LIST sin texto");
+            long k = (long)in->num;
+            if (k <= 0 || k > 10000) {
+                return vm_fail(vm, "MEM_LIST con limite invalido");
+            }
+            char sql[256];
+            snprintf(sql, sizeof(sql),
+                     "SELECT score FROM engrams WHERE text LIKE ?1 "
+                     "ORDER BY id DESC LIMIT %ld;", k);
+            char pattern[512];
+            snprintf(pattern, sizeof(pattern), "%%%s%%", in->text);
+            sqlite3_stmt *stmt = NULL;
+            int rc = sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL);
+            if (rc != VM_SQLITE_OK || stmt == NULL) {
+                return vm_fail(vm, "sqlite: prepare LIST");
+            }
+            sqlite3_bind_text(stmt, 1, pattern, -1, VM_SQLITE_TRANSIENT);
+            long found = 0;
+            while ((rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
+                printf("%g\n", sqlite3_column_double(stmt, 0));
+                found++;
+            }
+            sqlite3_finalize(stmt);
+            if (vm_push(vm, (double)found) != 0) return -1;
+            break;
+        }
+        case VM_SNAPSHOT_SAVE:
+            if (in->text == NULL) return vm_fail(vm, "SNAPSHOT_SAVE sin nombre");
+            if (vm_snapshot_save(vm, in->text) != 0) return -1;
+            break;
+        case VM_SNAPSHOT_LOAD:
+            if (in->text == NULL) return vm_fail(vm, "SNAPSHOT_LOAD sin nombre");
+            if (vm_snapshot_load(vm, in->text) != 0) return -1;
+            break;
+        case VM_SESSION_OPEN:
+            if (in->text == NULL) return vm_fail(vm, "SESSION_OPEN sin cuerpo");
+            if (vm_session_open(vm, in->text) != 0) return -1;
+            break;
+        case VM_SESSION_CLOSE:
+            if (vm_session_close(vm) != 0) return -1;
+            break;
+        case VM_TX_BEGIN:
+            if (vm->in_tx) return vm_fail(vm, "TX_BEGIN anidado");
+            if (vm_exec_sql(vm, "BEGIN;") != 0) return -1;
+            vm->in_tx = 1;
+            break;
+        case VM_TX_COMMIT: {
+            if (!vm->in_tx) return vm_fail(vm, "TX_COMMIT sin transaccion");
+            if (vm->session_id != 0) {
+                char sql[128];
+                snprintf(sql, sizeof(sql),
+                         "UPDATE sessions SET version=version+1 WHERE id=%ld;",
+                         vm->session_id);
+                if (vm_exec_sql(vm, sql) != 0) return -1;
+                vm->session_version++;
+            }
+            if (vm_exec_sql(vm, "COMMIT;") != 0) return -1;
+            vm->in_tx = 0;
+            break;
+        }
+        case VM_TX_ROLLBACK:
+            if (!vm->in_tx) return vm_fail(vm, "TX_ROLLBACK sin transaccion");
+            if (vm_exec_sql(vm, "ROLLBACK;") != 0) return -1;
+            vm->in_tx = 0;
+            break;
         default:
             return vm_fail(vm, "opcode desconocido");
         }
@@ -772,6 +1141,15 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"NEW_SYNAPSE_TAUS", VM_NEW_SYNAPSE_TAUS},
     {"MEM_FORGET", VM_MEM_FORGET},
     {"MEM_CONSOLIDATE", VM_MEM_CONSOLIDATE},
+    {"MEM_FORGET_ID", VM_MEM_FORGET_ID},
+    {"MEM_LIST", VM_MEM_LIST},
+    {"SNAPSHOT_SAVE", VM_SNAPSHOT_SAVE},
+    {"SNAPSHOT_LOAD", VM_SNAPSHOT_LOAD},
+    {"SESSION_OPEN", VM_SESSION_OPEN},
+    {"SESSION_CLOSE", VM_SESSION_CLOSE},
+    {"TX_BEGIN", VM_TX_BEGIN},
+    {"TX_COMMIT", VM_TX_COMMIT},
+    {"TX_ROLLBACK", VM_TX_ROLLBACK},
 };
 
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
@@ -822,11 +1200,27 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
             instr.op = op_found;
             instr.num = 0.0;
             instr.text = NULL;
-            if (op_found == VM_PUSH_CONST || op_found == VM_JUMP ||
+            if (op_found == VM_MEM_LIST) {
+                /* MEM_LIST "texto" k */
+                if (*arg != '"') { failed = 1; break; }
+                const char *closeq = strchr(arg + 1, '"');
+                if (closeq == NULL) { failed = 1; break; }
+                size_t tlen = (size_t)(closeq - (arg + 1));
+                char *t = (char *)malloc(tlen + 1);
+                if (t == NULL) { failed = 1; break; }
+                memcpy(t, arg + 1, tlen);
+                t[tlen] = '\0';
+                instr.text = t;
+                const char *rest = closeq + 1;
+                instr.num = strtod(rest, NULL);
+            } else if (op_found == VM_PUSH_CONST || op_found == VM_JUMP ||
                 op_found == VM_JUMP_IF_FALSE) {
                 if (*arg == '\0') { failed = 1; break; }
                 instr.num = strtod(arg, NULL);
-            } else if (op_found == VM_MEM_STORE || op_found == VM_MEM_RECALL) {
+            } else if (op_found == VM_MEM_STORE || op_found == VM_MEM_RECALL ||
+                       op_found == VM_SNAPSHOT_SAVE ||
+                       op_found == VM_SNAPSHOT_LOAD ||
+                       op_found == VM_SESSION_OPEN) {
                 if (*arg != '"') { failed = 1; break; }
                 const char *closeq = strchr(arg + 1, '"');
                 if (closeq == NULL) { failed = 1; break; }

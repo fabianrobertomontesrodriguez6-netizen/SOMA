@@ -1,0 +1,22 @@
+neuron LIF {
+    tau_m: 20ms
+    v_rest: -70mV
+    v_thresh: -55mV
+    v_reset: -75mV
+    r_m: 100MOhm
+    i_ext: 250pA
+}
+launch {
+    duration 100
+    dt 0.1
+}
+pensar 1000
+spikes 0
+recordar "gato negro" saliencia = 0.9
+recuperar "gato"
+abrir_sesion "demo"
+en_transaccion {
+    recordar "temporal" saliencia = 0.5
+}
+cerrar_sesion
+guardar "demo"

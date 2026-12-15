@@ -251,6 +251,85 @@ static void test_vm_synapse(void)
     vm_destroy(vm);
 }
 
+static void test_snapshot_session_tx_list(void)
+{
+    char tmpl[] = "/tmp/soma_vm_m3b_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    /* Guardar snapshot de una neurona tras 1000 ticks (4 spikes). */
+    Vm *vm1 = vm_create(tmpl);
+    CHECK(vm1 != NULL);
+    if (vm1 == NULL) return;
+    CHECK(run_text(vm1,
+        "PUSH_CONST 250\n"
+        "NEW_NEURON\n"
+        "POP\n"
+        "PUSH_CONST 1000\n"
+        "TICK\n"
+        "SNAPSHOT_SAVE \"c1\"\n"
+        "HALT\n") == 0);
+    vm_destroy(vm1);
+
+    /* Cargar en otra VM: el conteo de spikes persiste. */
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) {
+        unlink(tmpl);
+        return;
+    }
+    double top = 0.0;
+    CHECK(run_text(vm, "SNAPSHOT_LOAD \"c1\"\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 4.0, 1e-12);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+
+    /* Snapshot inexistente -> error, no crash. */
+    CHECK(run_text(vm, "SNAPSHOT_LOAD \"nope\"\nHALT\n") == -1);
+
+    /* Sesion + transaccion con rollback: lo guardado dentro se pierde. */
+    CHECK(run_text(vm, "SESSION_OPEN \"c1\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "TX_BEGIN\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.5\nMEM_STORE \"temporal\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "TX_ROLLBACK\nHALT\n") == 0);
+    CHECK(run_text(vm, "MEM_RECALL \"temporal\"\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, -1.0, 1e-12);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+
+    /* Commit: ahora si persiste. */
+    CHECK(run_text(vm, "TX_BEGIN\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.6\nMEM_STORE \"temporal\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "TX_COMMIT\nHALT\n") == 0);
+    CHECK(run_text(vm, "MEM_RECALL \"temporal\"\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 0.6, 1e-12);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+
+    /* MEM_LIST imprime y empuja el conteo; FORGET_ID borra por id. */
+    CHECK(run_text(vm, "PUSH_CONST 0.9\nMEM_STORE \"gato\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.5\nMEM_STORE \"gato\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "MEM_LIST \"gato\" 5\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 2.0, 1e-12);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    /* ids en esta DB: temporal=1, gato(0.9)=2, gato(0.5)=3 */
+    CHECK(run_text(vm, "PUSH_CONST 2\nMEM_FORGET_ID\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 1.0, 1e-12);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    CHECK(run_text(vm, "MEM_RECALL \"gato\"\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 0.5, 1e-12);
+
+    CHECK(run_text(vm, "SESSION_CLOSE\nHALT\n") == 0);
+    vm_destroy(vm);
+    unlink(tmpl);
+}
+
 int main(void)
 {
     test_arithmetic();
@@ -259,6 +338,7 @@ int main(void)
     test_neuron_tick();
     test_memory_persists();
     test_forget_consolidate_and_scripts();
+    test_snapshot_session_tx_list();
     test_bad_program();
 
     if (failures != 0) {

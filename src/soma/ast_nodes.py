@@ -41,8 +41,27 @@ class Launch:
     output: str = "run.csv"
 
 @dataclass
+class BodyStatement:
+    """Sentencia ejecutable del cuerpo del programa (post-construccion).
+
+    kind: pensar|excitar|spikes|recordar|recuperar|olvidar|consolidar|
+          guardar|cargar|abrir_sesion|cerrar_sesion|en_transaccion
+    text: cadena entre comillas (recordar/recuperar/guardar/cargar/abrir_sesion)
+    value: numero principal (pasos, indice, cantidad, saliencia, id)
+    value2: numero secundario (cantidad en excitar, limite en recuperar)
+    block: sentencias hijas (solo en_transaccion)
+    """
+    kind: str
+    text: Optional[str] = None
+    value: Optional[float] = None
+    value2: Optional[float] = None
+    block: List["BodyStatement"] = field(default_factory=list)
+
+
+@dataclass
 class Program:
     neurons: List[Neuron] = field(default_factory=list)
     synapses: List[Synapse] = field(default_factory=list)
     networks: List[Network] = field(default_factory=list)
     launch: Launch = field(default_factory=Launch)
+    body: List[BodyStatement] = field(default_factory=list)

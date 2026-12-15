@@ -233,6 +233,31 @@ class TestVmCodegen(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.strip().splitlines(), ["4"])
 
+    def test_body_statements_parse_and_compile(self):
+        from src.soma.vm_codegen import soma_vm_text
+
+        prog = parse_soma(read_example("vm_body_demo.soma"))
+        kinds = [s.kind for s in prog.body]
+        self.assertEqual(
+            kinds,
+            ["pensar", "spikes", "recordar", "recuperar",
+             "abrir_sesion", "en_transaccion", "cerrar_sesion", "guardar"],
+        )
+        self.assertEqual(prog.body[2].text, "gato negro")
+        self.assertEqual(prog.body[2].value, 0.9)
+        self.assertEqual(prog.body[5].block[0].kind, "recordar")
+
+        text = soma_vm_text(read_example("vm_body_demo.soma"))
+        for op in ("TICK", "SPIKES", "MEM_STORE", "MEM_RECALL",
+                   "SESSION_OPEN", "TX_BEGIN", "TX_COMMIT",
+                   "SESSION_CLOSE", "SNAPSHOT_SAVE"):
+            self.assertIn(op, text)
+
+    def test_vmrun_body_demo(self):
+        result, _ = run_soma_cli("vmrun", str(EXAMPLES / "vm_body_demo.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines(), ["4", "0.9"])
+
     def test_vmrun_example4_chemical_pair(self):
         result, _ = run_soma_cli(
             "vmrun", str(EXAMPLES / "example4_two_chemical.soma"))
