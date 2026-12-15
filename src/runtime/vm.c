@@ -64,6 +64,9 @@ double sqlite3_column_double(sqlite3_stmt *stmt, int col);
 #define VM_MAX_COLLECTIONS 64
 #define VM_MAX_COLLECTION_ELEMS 4096
 #define VM_MAX_GLOBALS 128
+#define VM_CALL_MAX_DEPTH 64
+#define VM_LOCALS_PER_FRAME 32
+#define VM_MAX_LOCALS (VM_CALL_MAX_DEPTH * VM_LOCALS_PER_FRAME)
 
 /* Coleccion de la VM (§4.7): vector (keys = indices 0..len-1, sin uso)
  * o diccionario (keys numericas -> vals). Los ids de coleccion viajan
@@ -75,6 +78,10 @@ typedef struct {
     size_t len;
     size_t cap;
 } VmCollection;
+
+typedef struct {
+    long return_pc;
+} VmFrame;
 
 struct Vm {
     double stack[VM_STACK_MAX];
@@ -128,6 +135,10 @@ struct Vm {
     char *global_names[VM_MAX_GLOBALS];
     double global_values[VM_MAX_GLOBALS];
     int n_globals;
+    VmFrame call_stack[VM_CALL_MAX_DEPTH];
+    int call_depth;
+    double locals[VM_MAX_LOCALS];
+    int trace_enabled;
     int in_tx;
     double time_ms;
     sqlite3 *db;
@@ -2702,6 +2713,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
     size_t pc = 0;
     while (pc < len) {
         const VmInstr *in = &code[pc];
+        if (vm->trace_enabled) {
+            fprintf(stderr, "[trace] pc=%zu op=%d sp=%d depth=%d\n",
+                    pc, in->op, vm->sp, vm->call_depth);
+        }
         double a;
         double b;
         switch (in->op) {
@@ -2922,6 +2937,64 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 pc = (size_t)target;
                 continue;
             }
+            break;
+        }
+        case VM_CALL: {
+            long target = (long)in->num;
+            if (in->num != (double)target || target < 0 ||
+                (size_t)target >= len) {
+                return vm_fail(vm, "destino de CALL fuera de rango");
+            }
+            if (vm->call_depth >= VM_CALL_MAX_DEPTH) {
+                return vm_fail(vm, "profundidad de llamadas excedida");
+            }
+            vm->call_stack[vm->call_depth].return_pc = (long)(pc + 1);
+            vm->call_depth++;
+            pc = (size_t)target;
+            continue;
+        }
+        case VM_RETURN:
+            if (vm->call_depth <= 0) {
+                return vm_fail(vm, "RETURN sin CALL");
+            }
+            vm->call_depth--;
+            pc = (size_t)vm->call_stack[vm->call_depth].return_pc;
+            continue;
+        case VM_LOOP: {
+            long target = (long)in->num;
+            if (in->num != (double)target || target < 0 ||
+                (size_t)target >= len) {
+                return vm_fail(vm, "destino de LOOP fuera de rango");
+            }
+            if (vm->sp <= 0) return vm_fail(vm, "stack underflow");
+            double counter = vm->stack[vm->sp - 1] - 1.0;
+            if (counter > 0.0) {
+                vm->stack[vm->sp - 1] = counter;
+                pc = (size_t)target;
+                continue;
+            }
+            vm->sp--;
+            break;
+        }
+        case VM_LOAD: {
+            long slot = (long)in->num;
+            if (in->num != (double)slot || slot < 0 ||
+                slot >= VM_LOCALS_PER_FRAME) {
+                return vm_fail(vm, "slot local fuera de rango");
+            }
+            int eff = vm->call_depth * VM_LOCALS_PER_FRAME + (int)slot;
+            if (vm_push(vm, vm->locals[eff]) != 0) return -1;
+            break;
+        }
+        case VM_STORE: {
+            long slot = (long)in->num;
+            if (in->num != (double)slot || slot < 0 ||
+                slot >= VM_LOCALS_PER_FRAME) {
+                return vm_fail(vm, "slot local fuera de rango");
+            }
+            if (vm_pop(vm, &a) != 0) return -1;
+            int eff = vm->call_depth * VM_LOCALS_PER_FRAME + (int)slot;
+            vm->locals[eff] = a;
             break;
         }
         case VM_MEM_FORGET_ID: {
@@ -3629,6 +3702,177 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_do_tick(vm, steps, idx) != 0) return -1;
             break;
         }
+        case VM_READ_LAYER: {
+            double idx_d;
+            if (vm_pop(vm, &idx_d) != 0) return -1;
+            int idx = (int)idx_d;
+            if (idx_d != (double)idx || idx < 0 || idx >= vm->n_neurons) {
+                return vm_fail(vm, "indice de neurona fuera de rango");
+            }
+            long count = 0;
+            for (int i = 0; i < vm->n_neurons; ++i) {
+                if (vm->neuron_kind[i] == vm->neuron_kind[idx]) count++;
+            }
+            if (vm_push(vm, (double)count) != 0) return -1;
+            break;
+        }
+        case VM_SET_PARAM: {
+            double value, param_d, idx_d;
+            if (vm_pop(vm, &value) != 0 || vm_pop(vm, &param_d) != 0 ||
+                vm_pop(vm, &idx_d) != 0) {
+                return -1;
+            }
+            int idx = (int)idx_d;
+            int param = (int)param_d;
+            if (idx_d != (double)idx || param_d != (double)param ||
+                idx < 0 || idx >= vm->n_neurons || param < 0 || param > 3) {
+                return vm_fail(vm, "SET_PARAM con argumentos invalidos");
+            }
+            int kind = vm->neuron_kind[idx];
+            int ok = 1;
+            switch (param) {
+            case 0: /* i_ext: fija la corriente base */
+                vm->base_ext[idx] = value;
+                switch (kind) {
+                case 1: vm->izh_neurons[idx].i_ext = value; break;
+                case 2: vm->adex_neurons[idx].i_ext = value; break;
+                case 3: vm->hh_neurons[idx].i_ext = value; break;
+                case 4: vm->multi_neurons[idx].i_soma = value; break;
+                default: vm->neurons[idx].i_ext = value; break;
+                }
+                break;
+            case 1: /* v_thresh (LIF/AdEx/Multi2) */
+                if (kind == 1 || kind == 3) {
+                    ok = 0;
+                } else {
+                    vm->base_thresh[idx] = value;
+                    if (kind == 2) {
+                        vm->adex_neurons[idx].v_thresh = value;
+                    } else if (kind == 4) {
+                        vm->multi_neurons[idx].v_thresh = value;
+                    } else {
+                        vm->neurons[idx].v_thresh = value;
+                    }
+                }
+                break;
+            case 2: /* tau_m (LIF/AdEx/Multi2), > 0 */
+                if (value <= 0.0 || kind == 1 || kind == 3) {
+                    ok = 0;
+                } else if (kind == 2) {
+                    vm->adex_neurons[idx].tau_m = value;
+                } else if (kind == 4) {
+                    vm->multi_neurons[idx].tau_m = value;
+                } else {
+                    vm->neurons[idx].tau_m = value;
+                }
+                break;
+            default: /* 3: i_dend (solo Multi2) */
+                if (kind != 4) {
+                    ok = 0;
+                } else {
+                    vm->base_dend_ext[idx] = value;
+                    vm->multi_neurons[idx].i_dend = value;
+                }
+                break;
+            }
+            if (!ok) {
+                return vm_fail(vm, "SET_PARAM no soportado para este modelo");
+            }
+            if (vm_push(vm, 1.0) != 0) return -1;
+            break;
+        }
+        case VM_INPUT: {
+            char line[256];
+            if (fgets(line, sizeof(line), stdin) == NULL) {
+                return vm_fail(vm, "INPUT sin datos (EOF)");
+            }
+            char *end = NULL;
+            double v = strtod(line, &end);
+            if (end == line) {
+                return vm_fail(vm, "INPUT no numerico");
+            }
+            if (vm_push(vm, v) != 0) return -1;
+            break;
+        }
+        case VM_ACT: {
+            double value, idx_d;
+            if (vm_pop(vm, &value) != 0 || vm_pop(vm, &idx_d) != 0) {
+                return -1;
+            }
+            int idx = (int)idx_d;
+            if (idx_d != (double)idx || idx < 0 || idx >= vm->n_neurons) {
+                return vm_fail(vm, "indice de neurona fuera de rango");
+            }
+            vm->base_ext[idx] = value;
+            switch (vm->neuron_kind[idx]) {
+            case 1: vm->izh_neurons[idx].i_ext = value; break;
+            case 2: vm->adex_neurons[idx].i_ext = value; break;
+            case 3: vm->hh_neurons[idx].i_ext = value; break;
+            case 4: vm->multi_neurons[idx].i_soma = value; break;
+            default: vm->neurons[idx].i_ext = value; break;
+            }
+            if (vm_push(vm, 1.0) != 0) return -1;
+            break;
+        }
+        case VM_NATIVE_CALL: {
+            /* Operando empaquetado por el ensamblador: idx*10000+argc. */
+            long packed = (long)in->num;
+            long fn = packed / 10000;
+            long argc = packed % 10000;
+            if (packed < 0 || argc < 0 || argc > 8) {
+                return vm_fail(vm, "NATIVE_CALL con argumentos invalidos");
+            }
+            double args[8];
+            for (long i = argc - 1; i >= 0; --i) {
+                if (vm_pop(vm, &args[i]) != 0) return -1;
+            }
+            double r;
+            switch (fn) {
+            case 0:
+                if (argc != 1) return vm_fail(vm, "sin espera 1 argumento");
+                r = sin(args[0]);
+                break;
+            case 1:
+                if (argc != 1) return vm_fail(vm, "cos espera 1 argumento");
+                r = cos(args[0]);
+                break;
+            case 2:
+                if (argc != 1) return vm_fail(vm, "sqrt espera 1 argumento");
+                if (args[0] < 0.0) return vm_fail(vm, "sqrt de negativo");
+                r = sqrt(args[0]);
+                break;
+            case 3:
+                if (argc != 1) return vm_fail(vm, "exp espera 1 argumento");
+                r = exp(args[0]);
+                break;
+            case 4:
+                if (argc != 1) return vm_fail(vm, "log espera 1 argumento");
+                if (args[0] <= 0.0) return vm_fail(vm, "log de no positivo");
+                r = log(args[0]);
+                break;
+            case 5:
+                if (argc != 1) return vm_fail(vm, "abs espera 1 argumento");
+                r = fabs(args[0]);
+                break;
+            case 6:
+                if (argc != 2) return vm_fail(vm, "min espera 2 argumentos");
+                r = args[0] < args[1] ? args[0] : args[1];
+                break;
+            case 7:
+                if (argc != 2) return vm_fail(vm, "max espera 2 argumentos");
+                r = args[0] > args[1] ? args[0] : args[1];
+                break;
+            default:
+                return vm_fail(vm, "funcion nativa desconocida");
+            }
+            if (vm_push(vm, r) != 0) return -1;
+            break;
+        }
+        case VM_TRACE:
+            vm->trace_enabled = (in->num != 0.0);
+            break;
+        case VM_BREAK:
+            return 0;
         case VM_MEM_LINK: {
             double weight;
             double e2_d;
@@ -3871,6 +4115,18 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"LOAD_GLOBAL", VM_LOAD_GLOBAL},
     {"VOLTAGE", VM_VOLTAGE},
     {"RECORD_TICK", VM_RECORD_TICK},
+    {"CALL", VM_CALL},
+    {"RETURN", VM_RETURN},
+    {"LOOP", VM_LOOP},
+    {"LOAD", VM_LOAD},
+    {"STORE", VM_STORE},
+    {"READ_LAYER", VM_READ_LAYER},
+    {"SET_PARAM", VM_SET_PARAM},
+    {"INPUT", VM_INPUT},
+    {"ACT", VM_ACT},
+    {"NATIVE_CALL", VM_NATIVE_CALL},
+    {"TRACE", VM_TRACE},
+    {"BREAK", VM_BREAK},
 };
 
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
@@ -3937,9 +4193,20 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
             } else if (op_found == VM_MEM_REPLAY) {
                 /* Operando opcional: tamano de la muestra (0 = defecto). */
                 if (*arg != '\0') instr.num = strtod(arg, NULL);
+            } else if (op_found == VM_NATIVE_CALL) {
+                /* "NATIVE_CALL idx argc": se empaqueta idx*10000+argc. */
+                char *end1 = NULL;
+                char *end2 = NULL;
+                long fn = strtol(arg, &end1, 10);
+                long na = (end1 != arg) ? strtol(end1, &end2, 10) : 0;
+                if (end1 == arg || end2 == end1) { failed = 1; break; }
+                instr.num = (double)(fn * 10000 + na);
             } else if (op_found == VM_PUSH_CONST || op_found == VM_JUMP ||
                 op_found == VM_JUMP_IF_FALSE ||
-                op_found == VM_BUILD_VECTOR || op_found == VM_BUILD_DICT) {
+                op_found == VM_BUILD_VECTOR || op_found == VM_BUILD_DICT ||
+                op_found == VM_CALL || op_found == VM_LOOP ||
+                op_found == VM_LOAD || op_found == VM_STORE ||
+                op_found == VM_TRACE) {
                 if (*arg == '\0') { failed = 1; break; }
                 instr.num = strtod(arg, NULL);
             } else if (op_found == VM_MEM_STORE || op_found == VM_MEM_RECALL ||

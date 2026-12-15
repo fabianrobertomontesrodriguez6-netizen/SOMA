@@ -1017,6 +1017,141 @@ static void test_vm_voltage_record_tick(void)
     }
 }
 
+static void test_vm_call_locals_builtins(void)
+{
+    /* CALL/RETURN + locales por frame: la subrutina anidada escribe su
+     * slot 0 sin tocar el del llamante (42 sobrevive). */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 42\n"   /* 0 */
+            "STORE 0\n"         /* 1 */
+            "CALL 5\n"          /* 2 */
+            "LOAD 0\n"          /* 3 */
+            "HALT\n"            /* 4 */
+            "CALL 7\n"          /* 5 */
+            "RETURN\n"          /* 6 */
+            "PUSH_CONST 7\n"    /* 7 */
+            "STORE 0\n"         /* 8 */
+            "RETURN\n") == 0);  /* 9 */
+        double top = 0.0;
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 42.0, 1e-12);
+        vm_destroy(vm);
+
+        Vm *bad = vm_create(NULL);
+        CHECK(bad != NULL);
+        if (bad != NULL) {
+            CHECK(run_text(bad, "RETURN\nHALT\n") == -1);
+            vm_destroy(bad);
+        }
+        bad = vm_create(NULL);
+        CHECK(bad != NULL);
+        if (bad != NULL) {
+            /* Recursión sin condición: la profundidad 64 frena. */
+            CHECK(run_text(bad, "CALL 0\nHALT\n") == -1);
+            vm_destroy(bad);
+        }
+    }
+
+    /* LOOP: el cuerpo corre exactamente `contador` veces y lo consume. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "PUSH_CONST 3\n"
+            "PUSH_CONST 42\nPRINT\n"
+            "LOOP 1\n"
+            "HALT\n") == 0);
+        double top = 0.0;
+        CHECK(vm_stack_top(vm, &top) == -1); /* contador consumido */
+        vm_destroy(vm);
+    }
+
+    /* READ_LAYER = tamano de la capa del modelo; SET_PARAM/ACT fijan
+     * entradas y umbral en vivo. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        double top = 0.0;
+        CHECK(run_text(vm,
+            "PUSH_CONST 250\nNEW_NEURON\nPOP\n"
+            "PUSH_CONST 250\nNEW_NEURON\nPOP\n"
+            "PUSH_CONST -70\nPUSH_CONST 0.02\nPUSH_CONST 0.2\n"
+            "PUSH_CONST -65\nPUSH_CONST 8\nPUSH_CONST 10\n"
+            "NEW_NEURON_IZH\nPOP\n"
+            "PUSH_CONST 0\nREAD_LAYER\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 2.0, 1e-12); /* capa LIF = 2 (la Izh va sola) */
+        /* Apagar la neurona 0 con SET_PARAM i_ext=0: 0 spikes en 100 ms. */
+        CHECK(run_text(vm,
+            "POP\nPUSH_CONST 0\nPUSH_CONST 0\nPUSH_CONST 0\nSET_PARAM\nPOP\n"
+            "PUSH_CONST 1000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 0.0, 1e-12);
+        /* ACT fija (no suma): actuar sobre la 1 con 0 la apaga; su
+         * conteo queda en los 4 spikes del tick anterior (acumulativo). */
+        CHECK(run_text(vm,
+            "POP\nPUSH_CONST 1\nPUSH_CONST 0\nACT\nPOP\n"
+            "PUSH_CONST 1000\nTICK\nPUSH_CONST 0\nSPIKES\n"
+            "PUSH_CONST 1\nSPIKES\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 4.0, 1e-12);
+        /* SET_PARAM no soportado: tau_m en Izhikevich (idx 2). */
+        CHECK(run_text(vm,
+            "POP\nPUSH_CONST 2\nPUSH_CONST 2\nPUSH_CONST 20\nSET_PARAM\n"
+            "HALT\n") == -1);
+        vm_destroy(vm);
+    }
+
+    /* NATIVE_CALL: registro 0..7 (sqrt/min/max aqui; desconocida falla). */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        double top = 0.0;
+        CHECK(run_text(vm,
+            "PUSH_CONST 9\nNATIVE_CALL 2 1\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 3.0, 1e-12);
+        CHECK(run_text(vm,
+            "POP\nPUSH_CONST 3\nPUSH_CONST 7\nNATIVE_CALL 6 2\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 3.0, 1e-12);
+        CHECK(run_text(vm,
+            "POP\nPUSH_CONST 3\nPUSH_CONST 7\nNATIVE_CALL 7 2\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, 7.0, 1e-12);
+        vm_destroy(vm);
+
+        Vm *bad = vm_create(NULL);
+        CHECK(bad != NULL);
+        if (bad != NULL) {
+            CHECK(run_text(bad,
+                "PUSH_CONST 1\nNATIVE_CALL 99 1\nHALT\n") == -1);
+            vm_destroy(bad);
+        }
+    }
+
+    /* TRACE no detiene; BREAK detiene con exito sin ejecutar el resto. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        CHECK(run_text(vm,
+            "TRACE 1\nPUSH_CONST 1\nPOP\nTRACE 0\nHALT\n") == 0);
+        CHECK(run_text(vm,
+            "PUSH_CONST 1\nPRINT\nBREAK\nPUSH_CONST 2\nPRINT\nHALT\n") == 0);
+        double top = 0.0;
+        CHECK(vm_stack_top(vm, &top) == -1); /* el 2 nunca se imprimio */
+        vm_destroy(vm);
+    }
+}
+
 int main(void)
 {
     test_arithmetic();
@@ -1034,6 +1169,7 @@ int main(void)
     test_vm_registry_and_indexed_hybrid();
     test_vm_collections_globals_ops();
     test_vm_voltage_record_tick();
+    test_vm_call_locals_builtins();
     test_bad_program();
 
     if (failures != 0) {

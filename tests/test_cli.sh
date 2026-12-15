@@ -138,6 +138,17 @@ coll_out=$("$BIN" vm examples/vm_collections_demo.txt)
 [ "$(echo "$coll_out" | sed -n 4p)" = "200" ]
 [ "$(echo "$coll_out" | sed -n 5p)" = "1" ]
 
+# Control §4.7: NATIVE_CALL sqrt y LOOP (contador 3 imprime 42 tres veces)
+ctrl_out=$("$BIN" vm examples/vm_control_demo.txt)
+[ "$(echo "$ctrl_out" | sed -n 1p)" = "3" ]
+[ "$(echo "$ctrl_out" | sed -n 2p)" = "42" ]
+[ "$(echo "$ctrl_out" | sed -n 3p)" = "42" ]
+[ "$(echo "$ctrl_out" | sed -n 4p)" = "42" ]
+# INPUT lee un numero por linea de stdin; EOF sin datos es error
+printf 'PUSH_CONST 41\nINPUT\nADD\nPRINT\nHALT\n' > "$OUT_DIR/input_prog.txt"
+[ "$(printf '1\n' | "$BIN" vm "$OUT_DIR/input_prog.txt")" = "42" ]
+if "$BIN" vm "$OUT_DIR/input_prog.txt" </dev/null 2>/dev/null; then exit 1; fi
+
 # Monitor record de red: traza time_ms,v_mv de la neurona 1 (no eventos)
 "$BIN" network --n 10 --duration 10 --record 1 --out "$OUT_DIR/net_record.csv" >/dev/null
 [ "$(head -1 "$OUT_DIR/net_record.csv")" = "time_ms,v_mv" ]

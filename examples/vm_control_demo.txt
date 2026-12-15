@@ -1,0 +1,11 @@
+# Demo VM de control (§4.7): NATIVE_CALL y LOOP con contador en pila.
+# Ejecutar: soma_sim vm examples/vm_control_demo.txt [db]
+# Salida: 3 (sqrt 9), luego 42 tres veces (LOOP con contador 3)
+PUSH_CONST 9
+NATIVE_CALL 2 1
+PRINT
+PUSH_CONST 3
+PUSH_CONST 42
+PRINT
+LOOP 4
+HALT

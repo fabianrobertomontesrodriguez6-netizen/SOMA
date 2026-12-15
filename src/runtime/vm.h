@@ -97,6 +97,32 @@ extern "C" {
  *   RECORD_TICK       -> pop indice, pop pasos; imprime la cabecera
  *                        time_ms,v_mv y una fila por paso con el
  *                        voltaje de la neurona (monitor record)
+ *   CALL k            -> salta a k empujando la vuelta en la pila de
+ *                        llamadas (max 64); RETURN la restaura
+ *                        (RETURN sin CALL: error)
+ *   LOAD s / STORE s  -> slot local s (0..31) del frame actual
+ *                        (cada frame tiene los suyos; nacen a 0)
+ *   LOOP k            -> contador en el tope: lo decrementa; si queda
+ *                        > 0 salta a k (el contador sigue en la pila);
+ *                        si llega a 0 lo consume y sigue. El cuerpo
+ *                        se ejecuta al menos una vez.
+ *   READ_LAYER        -> pop indice; push(nº de neuronas del mismo
+ *                        modelo que esa neurona: tamano de su capa)
+ *   SET_PARAM         -> pop valor, pop param, pop indice; fija el
+ *                        parametro (0 i_ext, 1 v_thresh, 2 tau_m,
+ *                        3 i_dend); push(1.0). Sin soporte en el
+ *                        modelo: error.
+ *   INPUT             -> lee una linea de stdin y push su numero
+ *                        (EOF o linea no numerica: error)
+ *   ACT               -> pop valor, pop indice; fija base_ext[idx]
+ *                        = valor (a diferencia de EXCITE, que suma);
+ *                        push(1.0)
+ *   NATIVE_CALL i a   -> pop a argumentos y push el resultado de la
+ *                        funcion nativa i (0 sin, 1 cos, 2 sqrt,
+ *                        3 exp, 4 log, 5 abs, 6 min, 7 max)
+ *   TRACE 0|1         -> activa/desactiva el volcado de traza por
+ *                        stderr (pc, opcode, profundidad de pila)
+ *   BREAK             -> detiene la ejecucion con exito (como HALT)
  *   PRINT            -> pop y printf("%g\n")
  *   HALT             -> fin del programa (rc=0)
  *
@@ -177,7 +203,19 @@ typedef enum {
     VM_STORE_GLOBAL,
     VM_LOAD_GLOBAL,
     VM_VOLTAGE,
-    VM_RECORD_TICK
+    VM_RECORD_TICK,
+    VM_CALL,
+    VM_RETURN,
+    VM_LOOP,
+    VM_LOAD,
+    VM_STORE,
+    VM_READ_LAYER,
+    VM_SET_PARAM,
+    VM_INPUT,
+    VM_ACT,
+    VM_NATIVE_CALL,
+    VM_TRACE,
+    VM_BREAK
 } VmOpcode;
 
 typedef struct {

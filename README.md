@@ -97,7 +97,7 @@ src/
   runtime/
     neuron.h/c     LIF, Izhikevich, AdEx, Hodgkin-Huxley y Multi2 (API y ecuaciones)
     sim.h/c        Simulación (neurona, par, red E/I con topologías/plasticidad) y salida CSV/eventos
-    vm.h/c         VM de pila + memoria SQLite (5 modelos, colecciones §4.7, triplet/BCM/homeostasis/poda, replay muestreado, record)
+    vm.h/c         VM de pila + memoria SQLite (5 modelos, §4.7 completo: colecciones/control/nativos, triplet/BCM/homeostasis/poda, replay muestreado, record)
     main.c         CLI soma_sim (lif/izh/adex/hh/multi/two/network/vm/script-info)
   soma/            Frontend del lenguaje en Python (lexer, parser, codegen C y VM)
 assets/            Logo de Soma (logo.webp original, logo.png 512px)
