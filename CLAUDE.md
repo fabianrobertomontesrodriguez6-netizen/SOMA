@@ -107,8 +107,8 @@ diff antes de commitearlo; `make test` no lo necesita.
   `bytecode`/`aprobado`/`recalls.session_id` según arriba.
 - Modelo semántico propio empaquetado (hoy el embedder externo hay que
   aportarlo por `SOMA_EMBED_CMD`).
-- **LM nativo en Soma (futuro, no para ahora)**: un modelo de lenguaje
-  escrito *en el propio lenguaje* (programas `.soma` con cuerpos
+- **AGI nativo en Soma (futuro, no para ahora)**: una AGI construida
+  *en el propio lenguaje* (programas `.soma` con cuerpos
   neuronales que aprenden en línea), no un driver de Python que maneje
   la VM desde fuera. Objetivo declarado por el usuario: aprender y
   mejorar **con las interacciones** (sin preentrenar con datasets
@@ -122,6 +122,8 @@ diff antes de commitearlo; `make test` no lo necesita.
   texto en el lenguaje, tareas de aprendizaje con recompensa
   expresables en `.soma`, y sinaptogénesis (altas estructurales).
   Un prototipo reservoir+Python se descartó por no cumplir esto.
+  Nombre del objetivo: **AGI** (en el sentido funcional de arriba:
+  conducta que aprende y recuerda, no experiencia subjetiva).
 - **Crecimiento desarrollista (visión del lenguaje)**: que el cuerpo
   *crezca* mientras aprende, como un cerebro en desarrollo — crear
   neuronas y sinapsis nuevas bajo demanda (disparadas por actividad,
@@ -130,7 +132,7 @@ diff antes de commitearlo; `make test` no lo necesita.
   (la generación O(E) abarata remodelarla reconstruyendo la CSR,
   pero el runtime aún no admite altas en caliente ni arrays
   dinámicos de neuronas/sinapsis en la VM — topes actuales 1024/4096).
-  El LLM nativo de arriba sería un programa que crece así.
+  La AGI nativa de arriba sería un programa que crece así.
 - Solver: `midpoint`/`rk4` verdaderos en neurona única LIF vía C
   (`sim_run_lif_ex2`) y en par/red con la corriente sináptica
   congelada por paso (`sim_lif_step`); la VM sigue exigiendo Euler.
