@@ -64,6 +64,26 @@ static long query_count(const char *db_path, const char *sql)
     return out;
 }
 
+/* Como query_count pero sin registrar fallo si la consulta no aplica
+ * (p. ej. la extension vec0 no cargo en este entorno). */
+static long query_count_soft(const char *db_path, const char *sql)
+{
+    sqlite3 *db = NULL;
+    if (sqlite3_open(db_path, &db) != 0 || db == NULL) return -1;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != 0 || stmt == NULL) {
+        sqlite3_close(db);
+        return -1;
+    }
+    long out = -1;
+    if (sqlite3_step(stmt) == 100) {
+        out = (long)sqlite3_column_int64(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return out;
+}
+
 static int run_text(Vm *vm, const char *text)
 {
     VmInstr *code = NULL;
@@ -819,6 +839,12 @@ static void test_vm_registry_and_indexed_hybrid(void)
     CHECK(run_text(vm, "PUSH_CONST 4\nMEM_FORGET_ID\nHALT\n") == 0);
     CHECK(run_text(vm, "POP\nHALT\n") == 0);
     CHECK(query_count(tmpl, "SELECT COUNT(*) FROM engrams_fts;") == 3);
+    /* vec0 (si la extension cargo): 4 almacenados - 1 olvidado = 3. */
+    {
+        long vc = query_count_soft(tmpl,
+                                   "SELECT COUNT(*) FROM engram_vec;");
+        if (vc >= 0) CHECK(vc == 3);
+    }
 
     /* Snapshot NMDA: registro del Apendice B poblado en la misma tx. */
     CHECK(run_text(vm,
@@ -1270,6 +1296,98 @@ static void test_vm_literal_migration(void)
     unlink(tmpl);
 }
 
+static void test_vm_prototype_tables_migration(void)
+{
+    char tmpl[] = "/tmp/soma_vm_prototype_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    /* BD con las tablas del prototipo (scripts/recalls viejos y ts
+     * REAL en metrics/audit_log/consolidations). */
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(tmpl, &db) == 0);
+    if (db == NULL) return;
+    char *err = NULL;
+    int rc = sqlite3_exec(db,
+        "CREATE TABLE engrams(id INTEGER PRIMARY KEY,"
+        " text TEXT NOT NULL, score REAL NOT NULL);"
+        "INSERT INTO engrams VALUES(1, 'hola viejo', 0.8);"
+        "CREATE TABLE scripts(id INTEGER PRIMARY KEY,"
+        " name TEXT NOT NULL UNIQUE, body TEXT NOT NULL,"
+        " created_ms REAL NOT NULL, hash TEXT,"
+        " version INTEGER DEFAULT 1, parent_hash TEXT, author TEXT);"
+        "INSERT INTO scripts VALUES(1,'demo1','PUSH_CONST 42',100.0,"
+        " 'abc',1,'par','alice');"
+        "CREATE TABLE script_versions(id INTEGER PRIMARY KEY,"
+        " name TEXT NOT NULL, version INTEGER NOT NULL,"
+        " body TEXT NOT NULL, hash TEXT NOT NULL,"
+        " created_ms REAL NOT NULL, parent_hash TEXT, author TEXT);"
+        "INSERT INTO script_versions VALUES(1,'demo1',1,"
+        "'PUSH_CONST 42','abc',100.0,'par','alice');"
+        "CREATE TABLE recalls(id INTEGER PRIMARY KEY,"
+        " engram_id INTEGER, query TEXT NOT NULL,"
+        " score REAL NOT NULL, at_ms REAL NOT NULL);"
+        "INSERT INTO recalls VALUES(1,1,'hola',0.9,50.0);"
+        "CREATE TABLE consolidations(id INTEGER PRIMARY KEY,"
+        " ran_at_ms REAL NOT NULL, merged INTEGER NOT NULL,"
+        " forgotten INTEGER NOT NULL, replayed INTEGER);"
+        "INSERT INTO consolidations VALUES(1,10.0,2,1,0);"
+        "CREATE TABLE metrics(id INTEGER PRIMARY KEY,"
+        " session_id INTEGER, nombre TEXT NOT NULL,"
+        " valor REAL NOT NULL, unidad TEXT, ts REAL NOT NULL);"
+        "INSERT INTO metrics VALUES(1,NULL,'x',1.0,'u',10.0);"
+        "CREATE TABLE audit_log(id INTEGER PRIMARY KEY,"
+        " ts REAL NOT NULL, session_id INTEGER,"
+        " actor TEXT NOT NULL, accion TEXT NOT NULL,"
+        " objeto TEXT, detalle_json TEXT NOT NULL DEFAULT '{}');"
+        "INSERT INTO audit_log VALUES(1,10.0,NULL,'vm','old',NULL,'{}');",
+        NULL, NULL, &err);
+    CHECK(rc == 0);
+    sqlite3_close(db);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) {
+        unlink(tmpl);
+        return;
+    }
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM scripts WHERE nombre='demo1'"
+        " AND brain_id='default';") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM script_versions WHERE procedencia='alice'"
+        " AND fuente LIKE '%42%' AND typeof(creado_en)='text';") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM recalls WHERE consulta='hola'"
+        " AND elegidos_json='[1]' AND typeof(ts)='text';") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM consolidations"
+        " WHERE typeof(ts)='text' AND fusiones=2;") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM metrics WHERE typeof(ts)='text';") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM audit_log WHERE typeof(ts)='text';") >= 1);
+    /* El script migrado sigue ejecutable por nombre. */
+    {
+        char buf[4096];
+        CHECK(vm_run_script_sandboxed(tmpl, "demo1", 5.0,
+                                      buf, sizeof(buf)) == 0);
+    }
+    /* Y una recuperacion nueva escribe recalls literal. */
+    CHECK(run_text(vm, "MEM_RECALL \"hola\"\nHALT\n") == 0);
+    double top = 0.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 0.8, 1e-12);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM recalls WHERE consulta='hola'"
+        " AND elegidos_json='[1]';") == 2);
+    vm_destroy(vm);
+    unlink(tmpl);
+}
+
 int main(void)
 {
     test_arithmetic();
@@ -1290,6 +1408,7 @@ int main(void)
     test_vm_call_locals_builtins();
     test_vm_engram_metadata();
     test_vm_literal_migration();
+    test_vm_prototype_tables_migration();
     test_bad_program();
 
     if (failures != 0) {

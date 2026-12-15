@@ -42,6 +42,7 @@ int sqlite3_prepare_v2(sqlite3 *db, const char *sql, int nbyte,
 int sqlite3_bind_text(sqlite3_stmt *stmt, int idx, const char *text, int n,
                       void *destructor);
 int sqlite3_bind_double(sqlite3_stmt *stmt, int idx, double value);
+int sqlite3_bind_int64(sqlite3_stmt *stmt, int idx, long long value);
 int sqlite3_bind_null(sqlite3_stmt *stmt, int idx);
 int sqlite3_bind_blob(sqlite3_stmt *stmt, int idx, const void *data, int n,
                       void *destructor);
@@ -49,6 +50,8 @@ const void *sqlite3_column_blob(sqlite3_stmt *stmt, int col);
 int sqlite3_column_bytes(sqlite3_stmt *stmt, int col);
 int sqlite3_step(sqlite3_stmt *stmt);
 int sqlite3_get_autocommit(sqlite3 *db);
+int sqlite3_load_extension(sqlite3 *db, const char *zFile,
+                           const char *zProc, char **pzErrMsg);
 int sqlite3_finalize(sqlite3_stmt *stmt);
 int sqlite3_reset(sqlite3_stmt *stmt);
 double sqlite3_column_double(sqlite3_stmt *stmt, int col);
@@ -135,6 +138,7 @@ struct Vm {
     char *global_names[VM_MAX_GLOBALS];
     double global_values[VM_MAX_GLOBALS];
     int n_globals;
+    int vec0_loaded;
     VmFrame call_stack[VM_CALL_MAX_DEPTH];
     int call_depth;
     double locals[VM_MAX_LOCALS];
@@ -475,6 +479,21 @@ static int vm_store_vector(sqlite3 *db, long long engram_id, const char *text)
         if (own_tx) vm_exec_quiet(db, "ROLLBACK;");
         return -1;
     }
+    /* Indice vec0 (best-effort): si la tabla virtual no esta creada
+     * en esta conexion, se omite sin fallar el almacenamiento. */
+    {
+        sqlite3_stmt *vstmt = NULL;
+        if (sqlite3_prepare_v2(db,
+                "INSERT OR REPLACE INTO engram_vec(rowid, embedding)"
+                " VALUES(?1, ?2);", -1, &vstmt, NULL) == VM_SQLITE_OK &&
+            vstmt != NULL) {
+            sqlite3_bind_int64(vstmt, 1, engram_id);
+            sqlite3_bind_blob(vstmt, 2, vec, (int)sizeof(vec),
+                              VM_SQLITE_TRANSIENT);
+            sqlite3_step(vstmt);
+            sqlite3_finalize(vstmt);
+        }
+    }
     if (own_tx) vm_exec_quiet(db, "COMMIT;");
     return 0;
 }
@@ -787,7 +806,7 @@ static int vm_migrate_core_literal(sqlite3 *db)
         " id INTEGER PRIMARY KEY,"
         " session_id TEXT REFERENCES sessions(id),"
         " nombre TEXT NOT NULL, valor REAL NOT NULL,"
-        " unidad TEXT, ts REAL NOT NULL);"
+        " unidad TEXT, ts TEXT NOT NULL);"
         "INSERT INTO metrics_new(id, session_id, nombre, valor, unidad,"
         " ts)"
         " SELECT id, CAST(session_id AS TEXT), nombre, valor, unidad, ts"
@@ -835,7 +854,7 @@ static int vm_migrate_core_literal(sqlite3 *db)
         "CREATE TABLE IF NOT EXISTS metrics("
         " id INTEGER PRIMARY KEY, session_id INTEGER,"
         " nombre TEXT NOT NULL, valor REAL NOT NULL,"
-        " unidad TEXT, ts REAL NOT NULL);");
+        " unidad TEXT, ts TEXT NOT NULL);");
     vm_exec_quiet(db, "PRAGMA foreign_keys=OFF;");
     char *err = NULL;
     int rc = sqlite3_exec(db, script, NULL, NULL, &err);
@@ -847,6 +866,273 @@ static int vm_migrate_core_literal(sqlite3 *db)
     }
     vm_exec_quiet(db, "PRAGMA foreign_keys=ON;");
     return 0;
+}
+
+/* Tipo declarado de una columna ("" si no existe). */
+static void vm_column_type(sqlite3 *db, const char *table, const char *col,
+                           char *out, size_t cap)
+{
+    out[0] = '\0';
+    char sql[128];
+    snprintf(sql, sizeof(sql), "PRAGMA table_xinfo(%s);", table);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
+        stmt == NULL) {
+        return;
+    }
+    int rc = sqlite3_step(stmt);
+    while (rc == VM_SQLITE_ROW) {
+        const char *name = sqlite3_column_text(stmt, 1);
+        if (name != NULL && strcmp(name, col) == 0) {
+            const char *type = sqlite3_column_text(stmt, 2);
+            snprintf(out, cap, "%s", type != NULL ? type : "");
+            break;
+        }
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+}
+
+static int vm_exec_script(sqlite3 *db, const char *script)
+{
+    vm_exec_quiet(db, "PRAGMA foreign_keys=OFF;");
+    char *err = NULL;
+    int rc = sqlite3_exec(db, script, NULL, NULL, &err);
+    if (err != NULL) {
+        fprintf(stderr, "migracion literal: %s\n", err);
+        sqlite3_free(err);
+    }
+    if (rc != VM_SQLITE_OK) {
+        vm_exec_quiet(db, "ROLLBACK;");
+        vm_exec_quiet(db, "PRAGMA foreign_keys=ON;");
+        return -1;
+    }
+    vm_exec_quiet(db, "PRAGMA foreign_keys=ON;");
+    return 0;
+}
+
+/* Tablas del prototipo a su forma del Apéndice B: scripts +
+ * script_versions (id/brain_id/nombre y script_id/fuente/padre/
+ * procedencia/creado_en), recalls (consulta/limite/JSONs/ts TEXT),
+ * consolidations (entradas/fusiones/promociones/podas/ts) y ts
+ * REAL->TEXT en metrics/audit_log/engrams. Todo transaccional e
+ * idempotente (detecta la forma por table_xinfo). */
+static int vm_migrate_prototype_tables(sqlite3 *db)
+{
+    char typebuf[64];
+
+    if (vm_table_column(db, "scripts", "name", NULL)) {
+        static const char script[] =
+            "BEGIN;"
+            "INSERT OR IGNORE INTO brains(id, nombre, version,"
+            " dim_embedding, creado_en, actualizado_en)"
+            " VALUES('default','default',0,64,'0','0');"
+            "CREATE TABLE scripts_new("
+            " id INTEGER PRIMARY KEY,"
+            " brain_id TEXT NOT NULL REFERENCES brains(id),"
+            " nombre TEXT NOT NULL,"
+            " UNIQUE (brain_id, nombre));"
+            "INSERT INTO scripts_new(id, brain_id, nombre)"
+            " SELECT id, 'default', name FROM scripts;"
+            "DROP TABLE scripts;"
+            "ALTER TABLE scripts_new RENAME TO scripts;"
+            "CREATE TABLE script_versions_new("
+            " id INTEGER PRIMARY KEY,"
+            " script_id INTEGER NOT NULL REFERENCES scripts(id),"
+            " version INTEGER NOT NULL, fuente TEXT NOT NULL,"
+            " bytecode BLOB, hash TEXT NOT NULL,"
+            " padre_hash TEXT, procedencia TEXT,"
+            " capacidades_json TEXT NOT NULL DEFAULT '[]',"
+            " aprobado INTEGER NOT NULL DEFAULT 0,"
+            " creado_en TEXT NOT NULL,"
+            " UNIQUE (script_id, version));"
+            "INSERT INTO script_versions_new(id, script_id, version,"
+            " fuente, bytecode, hash, padre_hash, procedencia,"
+            " capacidades_json, aprobado, creado_en)"
+            " SELECT sv.id, s.id, sv.version, sv.body, NULL, sv.hash,"
+            " sv.parent_hash, sv.author, '[]', 0,"
+            " CAST(sv.created_ms AS TEXT)"
+            " FROM script_versions sv"
+            " JOIN scripts s ON s.nombre=sv.name"
+            "  AND s.brain_id='default';"
+            "DROP TABLE script_versions;"
+            "ALTER TABLE script_versions_new RENAME TO script_versions;"
+            "COMMIT;";
+        if (vm_exec_script(db, script) != 0) return -1;
+    }
+
+    if (vm_table_column(db, "recalls", "query", NULL)) {
+        static const char script[] =
+            "BEGIN;"
+            "CREATE TABLE recalls_new("
+            " id INTEGER PRIMARY KEY,"
+            " session_id TEXT REFERENCES sessions(id),"
+            " consulta TEXT NOT NULL, limite INTEGER NOT NULL,"
+            " candidatos_json TEXT NOT NULL,"
+            " elegidos_json TEXT NOT NULL,"
+            " usado INTEGER NOT NULL DEFAULT 0,"
+            " ts TEXT NOT NULL);"
+            "INSERT INTO recalls_new(id, session_id, consulta, limite,"
+            " candidatos_json, elegidos_json, usado, ts)"
+            " SELECT id, NULL, query, 1, '[]',"
+            " CASE WHEN engram_id IS NOT NULL"
+            "  THEN '[' || engram_id || ']' ELSE '[]' END,"
+            " 0, CAST(at_ms AS TEXT) FROM recalls;"
+            "DROP TABLE recalls;"
+            "ALTER TABLE recalls_new RENAME TO recalls;"
+            "CREATE INDEX IF NOT EXISTS idx_recalls_session"
+            " ON recalls(session_id, ts);"
+            "COMMIT;";
+        if (vm_exec_script(db, script) != 0) return -1;
+    }
+
+    if (vm_table_column(db, "consolidations", "ran_at_ms", NULL)) {
+        static const char script[] =
+            "BEGIN;"
+            "INSERT OR IGNORE INTO brains(id, nombre, version,"
+            " dim_embedding, creado_en, actualizado_en)"
+            " VALUES('default','default',0,64,'0','0');"
+            "CREATE TABLE consolidations_new("
+            " id INTEGER PRIMARY KEY,"
+            " brain_id TEXT REFERENCES brains(id),"
+            " session_id TEXT REFERENCES sessions(id),"
+            " entradas INTEGER NOT NULL,"
+            " fusiones INTEGER NOT NULL,"
+            " promociones INTEGER NOT NULL,"
+            " podas INTEGER NOT NULL,"
+            " ts TEXT NOT NULL,"
+            " detalle_json TEXT NOT NULL DEFAULT '{}');"
+            "INSERT INTO consolidations_new(id, brain_id, session_id,"
+            " entradas, fusiones, promociones, podas, ts, detalle_json)"
+            " SELECT id, 'default', NULL,"
+            " merged + forgotten + replayed, merged, replayed,"
+            " forgotten, CAST(ran_at_ms AS TEXT), '{}'"
+            " FROM consolidations;"
+            "DROP TABLE consolidations;"
+            "ALTER TABLE consolidations_new RENAME TO consolidations;"
+            "COMMIT;";
+        if (vm_exec_script(db, script) != 0) return -1;
+    }
+
+    vm_column_type(db, "metrics", "ts", typebuf, sizeof(typebuf));
+    if (typebuf[0] != '\0' && strcmp(typebuf, "TEXT") != 0) {
+        static const char script[] =
+            "BEGIN;"
+            "CREATE TABLE metrics_new("
+            " id INTEGER PRIMARY KEY,"
+            " session_id TEXT REFERENCES sessions(id),"
+            " nombre TEXT NOT NULL, valor REAL NOT NULL,"
+            " unidad TEXT, ts TEXT NOT NULL);"
+            "INSERT INTO metrics_new(id, session_id, nombre, valor,"
+            " unidad, ts)"
+            " SELECT id, CAST(session_id AS TEXT), nombre, valor,"
+            " unidad, CAST(ts AS TEXT) FROM metrics;"
+            "DROP TABLE metrics;"
+            "ALTER TABLE metrics_new RENAME TO metrics;"
+            "COMMIT;";
+        if (vm_exec_script(db, script) != 0) return -1;
+    }
+
+    vm_column_type(db, "audit_log", "ts", typebuf, sizeof(typebuf));
+    if (typebuf[0] != '\0' && strcmp(typebuf, "TEXT") != 0) {
+        static const char script[] =
+            "BEGIN;"
+            "CREATE TABLE audit_log_new("
+            " id INTEGER PRIMARY KEY, ts TEXT NOT NULL,"
+            " session_id TEXT,"
+            " actor TEXT NOT NULL, accion TEXT NOT NULL,"
+            " objeto TEXT, detalle_json TEXT NOT NULL DEFAULT '{}');"
+            "INSERT INTO audit_log_new(id, ts, session_id, actor,"
+            " accion, objeto, detalle_json)"
+            " SELECT id, CAST(ts AS TEXT), CAST(session_id AS TEXT),"
+            " actor, accion, objeto, detalle_json FROM audit_log;"
+            "DROP TABLE audit_log;"
+            "ALTER TABLE audit_log_new RENAME TO audit_log;"
+            "COMMIT;";
+        if (vm_exec_script(db, script) != 0) return -1;
+    }
+
+    vm_column_type(db, "engrams", "creado_en", typebuf, sizeof(typebuf));
+    if (typebuf[0] != '\0' && strcmp(typebuf, "TEXT") != 0) {
+        static const char script[] =
+            "BEGIN;"
+            "CREATE TABLE engrams_new("
+            " id INTEGER PRIMARY KEY,"
+            " contenido TEXT NOT NULL, saliencia REAL NOT NULL,"
+            " brain_id TEXT NOT NULL DEFAULT 'default',"
+            " tipo TEXT NOT NULL DEFAULT 'episodica',"
+            " procedencia TEXT,"
+            " veces_acceso INTEGER NOT NULL DEFAULT 0,"
+            " ultimo_acceso TEXT,"
+            " creado_en TEXT NOT NULL DEFAULT '');"
+            "INSERT INTO engrams_new(id, contenido, saliencia,"
+            " brain_id, tipo, procedencia, veces_acceso,"
+            " ultimo_acceso, creado_en)"
+            " SELECT id, contenido, saliencia, brain_id, tipo,"
+            " procedencia, veces_acceso,"
+            " CAST(ultimo_acceso AS TEXT), CAST(creado_en AS TEXT)"
+            " FROM engrams;"
+            "DROP TABLE engrams;"
+            "ALTER TABLE engrams_new RENAME TO engrams;"
+            "DROP TRIGGER IF EXISTS trg_engrams_fts_ai;"
+            "DROP TRIGGER IF EXISTS trg_engrams_fts_ad;"
+            "DROP TRIGGER IF EXISTS trg_engrams_fts_au;"
+            "CREATE TRIGGER trg_engrams_fts_ai"
+            " AFTER INSERT ON engrams BEGIN"
+            " INSERT INTO engrams_fts(rowid, contenido)"
+            " VALUES(new.id, new.contenido); END;"
+            "CREATE TRIGGER trg_engrams_fts_ad"
+            " AFTER DELETE ON engrams BEGIN"
+            " DELETE FROM engrams_fts WHERE rowid=old.id; END;"
+            "CREATE TRIGGER trg_engrams_fts_au"
+            " AFTER UPDATE OF contenido ON engrams BEGIN"
+            " DELETE FROM engrams_fts WHERE rowid=old.id;"
+            " INSERT INTO engrams_fts(rowid, contenido)"
+            " VALUES(new.id, new.contenido); END;"
+            "COMMIT;";
+        if (vm_exec_script(db, script) != 0) return -1;
+    }
+    return 0;
+}
+
+/* Carga la extension vec0 (sqlite-vec) si esta disponible: ruta de
+ * SOMA_VEC0_PATH, o extensions/vec0.so junto al ejecutable (build/..)
+ * o en el cwd. Sin extension, la recuperacion sigue con FTS+dims. */
+static void vm_try_load_vec0(Vm *vm)
+{
+    char exe[4096];
+    char rel[4096];
+    const char *candidates[3];
+    const char *env = getenv("SOMA_VEC0_PATH");
+    candidates[0] = env;
+    candidates[1] = NULL;
+    candidates[2] = "extensions/vec0.so";
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+            size_t el = strlen(exe);
+            if (el + 22 < sizeof(rel)) {
+                memcpy(rel, exe, el);
+                memcpy(rel + el, "/../extensions/vec0.so", 22);
+                rel[el + 22] = '\0';
+                candidates[1] = rel;
+            }
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (candidates[i] == NULL || candidates[i][0] == '\0') continue;
+        char *err = NULL;
+        if (sqlite3_load_extension(vm->db, candidates[i], NULL, &err)
+            == VM_SQLITE_OK) {
+            vm->vec0_loaded = 1;
+            if (err != NULL) sqlite3_free(err);
+            return;
+        }
+        if (err != NULL) sqlite3_free(err);
+    }
 }
 
 static Vm *vm_create_internal(const char *db_path, int readonly)
@@ -869,6 +1155,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
         free(vm);
         return NULL;
     }
+    vm_try_load_vec0(vm);
     if (!readonly) {
         /* Forma fisica literal: migra DBs de cortes anteriores antes
          * de crear el esquema vigente (idempotente en DBs nuevas). */
@@ -890,22 +1177,23 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             "                   'asociativa','identidad','emocional')),"
             " procedencia TEXT,"
             " veces_acceso INTEGER NOT NULL DEFAULT 0,"
-            " ultimo_acceso REAL,"
-            " creado_en REAL NOT NULL DEFAULT 0);"
+            " ultimo_acceso TEXT,"
+            " creado_en TEXT NOT NULL DEFAULT '');"
             "CREATE TABLE IF NOT EXISTS scripts ("
             " id INTEGER PRIMARY KEY,"
-            " name TEXT NOT NULL UNIQUE,"
-            " body TEXT NOT NULL,"
-            " created_ms REAL NOT NULL,"
-            " hash TEXT,"
-            " version INTEGER DEFAULT 1,"
-            " parent_hash TEXT,"
-            " author TEXT);"
+            " brain_id TEXT NOT NULL REFERENCES brains(id),"
+            " nombre TEXT NOT NULL,"
+            " UNIQUE (brain_id, nombre));"
             "CREATE TABLE IF NOT EXISTS consolidations ("
             " id INTEGER PRIMARY KEY,"
-            " ran_at_ms REAL NOT NULL,"
-            " merged INTEGER NOT NULL,"
-            " forgotten INTEGER NOT NULL);"
+            " brain_id TEXT REFERENCES brains(id),"
+            " session_id TEXT REFERENCES sessions(id),"
+            " entradas INTEGER NOT NULL,"
+            " fusiones INTEGER NOT NULL,"
+            " promociones INTEGER NOT NULL,"
+            " podas INTEGER NOT NULL,"
+            " ts TEXT NOT NULL,"
+            " detalle_json TEXT NOT NULL DEFAULT '{}');"
             "CREATE TABLE IF NOT EXISTS snapshot_neurons ("
             " brain TEXT NOT NULL, idx INTEGER NOT NULL,"
             " tau_m REAL NOT NULL, v_rest REAL NOT NULL,"
@@ -945,17 +1233,28 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             "  CHECK (estado IN ('abierta','cerrada','abortada')),"
             " version_inicio INTEGER NOT NULL, pid INTEGER, host TEXT);"
             "CREATE TABLE IF NOT EXISTS script_versions ("
-            " id INTEGER PRIMARY KEY, name TEXT NOT NULL,"
-            " version INTEGER NOT NULL, body TEXT NOT NULL,"
-            " hash TEXT NOT NULL, created_ms REAL NOT NULL,"
-            " parent_hash TEXT, author TEXT);"
+            " id INTEGER PRIMARY KEY,"
+            " script_id INTEGER NOT NULL REFERENCES scripts(id),"
+            " version INTEGER NOT NULL, fuente TEXT NOT NULL,"
+            " bytecode BLOB, hash TEXT NOT NULL,"
+            " padre_hash TEXT, procedencia TEXT,"
+            " capacidades_json TEXT NOT NULL DEFAULT '[]',"
+            " aprobado INTEGER NOT NULL DEFAULT 0"
+            "  CHECK (aprobado IN (0,1)),"
+            " creado_en TEXT NOT NULL,"
+            " UNIQUE (script_id, version));"
             "CREATE TABLE IF NOT EXISTS engram_links ("
             " e1 INTEGER NOT NULL, e2 INTEGER NOT NULL,"
             " weight REAL NOT NULL);"
             "CREATE TABLE IF NOT EXISTS recalls ("
-            " id INTEGER PRIMARY KEY, engram_id INTEGER,"
-            " query TEXT NOT NULL, score REAL NOT NULL,"
-            " at_ms REAL NOT NULL);"
+            " id INTEGER PRIMARY KEY,"
+            " session_id TEXT REFERENCES sessions(id),"
+            " consulta TEXT NOT NULL, limite INTEGER NOT NULL,"
+            " candidatos_json TEXT NOT NULL,"
+            " elegidos_json TEXT NOT NULL,"
+            " usado INTEGER NOT NULL DEFAULT 0"
+            "  CHECK (usado IN (0,1)),"
+            " ts TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS brains ("
             " id TEXT PRIMARY KEY, nombre TEXT NOT NULL,"
             " version INTEGER NOT NULL DEFAULT 1,"
@@ -1025,9 +1324,9 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " id INTEGER PRIMARY KEY,"
             " session_id TEXT REFERENCES sessions(id),"
             " nombre TEXT NOT NULL, valor REAL NOT NULL,"
-            " unidad TEXT, ts REAL NOT NULL);"
+            " unidad TEXT, ts TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS audit_log ("
-            " id INTEGER PRIMARY KEY, ts REAL NOT NULL,"
+            " id INTEGER PRIMARY KEY, ts TEXT NOT NULL,"
             " session_id TEXT,"
             " actor TEXT NOT NULL, accion TEXT NOT NULL,"
             " objeto TEXT, detalle_json TEXT NOT NULL DEFAULT '{}');"
@@ -1060,7 +1359,10 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " VALUES(new.id, new.contenido); END;",
             NULL, NULL, &err);
         if (rc != VM_SQLITE_OK) {
-            if (err != NULL) sqlite3_free(err);
+            if (err != NULL) {
+                fprintf(stderr, "esquema VM: %s\n", err);
+                sqlite3_free(err);
+            }
             sqlite3_close(vm->db);
             free(vm);
             return NULL;
@@ -1117,6 +1419,14 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 if (merr != NULL) sqlite3_free(merr); /* duplicada: ok */
             }
         }
+        if (vm_migrate_prototype_tables(vm->db) != 0) {
+            sqlite3_close(vm->db);
+            free(vm);
+            return NULL;
+        }
+        vm_exec_quiet(vm->db,
+                      "CREATE INDEX IF NOT EXISTS idx_recalls_session"
+                      " ON recalls(session_id, ts);");
         /* Ensure primero: si el algoritmo cambio recomputa todo de una
          * vez; backfill despues solo rellena huecos puntuales. */
         vm_embed_ensure_current(vm->db);
@@ -1130,6 +1440,21 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 "WHERE id NOT IN (SELECT rowid FROM engrams_fts);",
                 NULL, NULL, &ferr);
             if (ferr != NULL) sqlite3_free(ferr);
+        }
+        /* Tabla virtual vec0 (sqlite-vec) si la extension cargo:
+         * indice vectorial real, con backfill desde engram_vectors. */
+        if (vm->vec0_loaded) {
+            char *verr = NULL;
+            int vrc = sqlite3_exec(vm->db,
+                "CREATE VIRTUAL TABLE IF NOT EXISTS engram_vec"
+                " USING vec0(embedding float[64]);"
+                "INSERT OR IGNORE INTO engram_vec(rowid, embedding)"
+                " SELECT engram_id, vec FROM engram_vectors v"
+                " WHERE NOT EXISTS"
+                "  (SELECT 1 FROM engram_vec e WHERE e.rowid=v.engram_id);",
+                NULL, NULL, &verr);
+            if (verr != NULL) sqlite3_free(verr);
+            if (vrc != VM_SQLITE_OK) vm->vec0_loaded = 0;
         }
         /* Registro de migraciones aplicadas (INV6). */
         {
@@ -1260,7 +1585,11 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
     } else {
         sqlite3_bind_null(stmt, 5);
     }
-    sqlite3_bind_double(stmt, 6, vm->time_ms);
+    {
+        char tbuf[64];
+        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        sqlite3_bind_text(stmt, 6, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
@@ -1281,7 +1610,42 @@ static void vm_touch_engram(Vm *vm, long long id)
         " ultimo_acceso=?2 WHERE id=?1;", -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) return;
     sqlite3_bind_double(stmt, 1, (double)id);
-    sqlite3_bind_double(stmt, 2, vm->time_ms);
+    {
+        char tbuf[64];
+        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        sqlite3_bind_text(stmt, 2, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+}
+
+/* Fila literal de recalls (una por operacion de recuperacion):
+ * candidatos/elegidos como JSON de ids, ts TEXT, sesion si la hay. */
+static void vm_log_recall(Vm *vm, const char *query, long limite,
+                          const char *cand_json, const char *elegidos_json,
+                          int usado)
+{
+    char tbuf[64];
+    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO recalls(session_id, consulta, limite,"
+        " candidatos_json, elegidos_json, usado, ts)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return;
+    if (vm->session_id != 0) {
+        char idbuf[32];
+        snprintf(idbuf, sizeof(idbuf), "%ld", vm->session_id);
+        sqlite3_bind_text(stmt, 1, idbuf, -1, VM_SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 1);
+    }
+    sqlite3_bind_text(stmt, 2, query, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 3, (double)limite);
+    sqlite3_bind_text(stmt, 4, cand_json, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, elegidos_json, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 6, usado ? 1.0 : 0.0);
+    sqlite3_bind_text(stmt, 7, tbuf, -1, VM_SQLITE_TRANSIENT);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 }
@@ -1311,23 +1675,33 @@ static int vm_mem_recall(Vm *vm, const char *query, double *out)
     if (found_id >= 0) vm_touch_engram(vm, found_id);
 
     /* Log de recuperacion (procedencia, §5.5). */
-    rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO recalls(engram_id, query, score, at_ms) "
-        "VALUES(?1, ?2, ?3, ?4);",
-        -1, &stmt, NULL);
-    if (rc == VM_SQLITE_OK && stmt != NULL) {
+    {
+        char jsonbuf[64];
         if (found_id >= 0) {
-            sqlite3_bind_double(stmt, 1, (double)found_id);
+            snprintf(jsonbuf, sizeof(jsonbuf), "[%lld]", found_id);
         } else {
-            sqlite3_bind_null(stmt, 1);
+            snprintf(jsonbuf, sizeof(jsonbuf), "[]");
         }
-        sqlite3_bind_text(stmt, 2, query, -1, VM_SQLITE_TRANSIENT);
-        sqlite3_bind_double(stmt, 3, *out);
-        sqlite3_bind_double(stmt, 4, vm->time_ms);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        vm_log_recall(vm, query, 1, jsonbuf, jsonbuf, found_id >= 0);
     }
     return 0;
+}
+
+/* Asegura la fila brains(id) de un cuerpo (para FKs del registro). */
+static void vm_ensure_brain(Vm *vm, const char *brain)
+{
+    char tbuf[64];
+    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "INSERT OR IGNORE INTO brains(id, nombre, version,"
+        " dim_embedding, creado_en, actualizado_en)"
+        " VALUES(?1, ?1, 0, 64, ?2, ?2);", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return;
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, tbuf, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
 }
 
 /* Log append-only de auditoria (INV6): best-effort, nunca derriba la
@@ -1344,7 +1718,11 @@ static void vm_audit_event(Vm *vm, const char *actor, const char *accion,
         " detalle_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) return;
-    sqlite3_bind_double(stmt, 1, vm->time_ms);
+    {
+        char tbuf[64];
+        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        sqlite3_bind_text(stmt, 1, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
     if (vm->session_id != 0) {
         char idbuf[32];
         snprintf(idbuf, sizeof(idbuf), "%ld", vm->session_id);
@@ -1389,37 +1767,57 @@ static void vm_record_metric(Vm *vm, const char *nombre, double valor,
     } else {
         sqlite3_bind_null(stmt, 4);
     }
-    sqlite3_bind_double(stmt, 5, vm->time_ms);
+    {
+        char tbuf[64];
+        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        sqlite3_bind_text(stmt, 5, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 }
 
 static int vm_audit2(Vm *vm, long merged, long forgotten, long replayed)
 {
+    const char *brain = vm->session_brain != NULL ? vm->session_brain
+                                                  : "default";
+    vm_ensure_brain(vm, brain);
+    char detalle[160];
+    snprintf(detalle, sizeof(detalle),
+             "{\"merged\":%ld,\"forgotten\":%ld,\"replayed\":%ld}",
+             merged, forgotten, replayed);
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO consolidations(ran_at_ms, merged, forgotten, replayed) "
-        "VALUES(?1, ?2, ?3, ?4);",
+        "INSERT INTO consolidations(brain_id, session_id, entradas,"
+        " fusiones, promociones, podas, ts, detalle_json)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare auditoria");
     }
-    sqlite3_bind_double(stmt, 1, vm->time_ms);
-    sqlite3_bind_double(stmt, 2, (double)merged);
-    sqlite3_bind_double(stmt, 3, (double)forgotten);
-    sqlite3_bind_double(stmt, 4, (double)replayed);
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    if (vm->session_id != 0) {
+        char idbuf[32];
+        snprintf(idbuf, sizeof(idbuf), "%ld", vm->session_id);
+        sqlite3_bind_text(stmt, 2, idbuf, -1, VM_SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 2);
+    }
+    sqlite3_bind_double(stmt, 3, (double)(merged + forgotten + replayed));
+    sqlite3_bind_double(stmt, 4, (double)merged);
+    sqlite3_bind_double(stmt, 5, (double)replayed);
+    sqlite3_bind_double(stmt, 6, (double)forgotten);
+    {
+        char tbuf[64];
+        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        sqlite3_bind_text(stmt, 7, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
+    sqlite3_bind_text(stmt, 8, detalle, -1, VM_SQLITE_TRANSIENT);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
         return vm_fail(vm, "sqlite: auditoria");
     }
-    {
-        char detalle[160];
-        snprintf(detalle, sizeof(detalle),
-                 "{\"merged\":%ld,\"forgotten\":%ld,\"replayed\":%ld}",
-                 merged, forgotten, replayed);
-        vm_audit_event(vm, "vm", "consolidate", NULL, detalle);
-    }
+    vm_audit_event(vm, "vm", "consolidate", NULL, detalle);
     return 0;
 }
 
@@ -1537,7 +1935,30 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         }
     }
 
-    /* --- Etapa 1b: candidatos por dimensiones del embedding --------- */
+    /* --- Etapa 1b: candidatos vec0 (KNN real si la extension cargo) - */
+    if (n_cand == 0 && vm->vec0_loaded) {
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(vm->db,
+            "SELECT rowid FROM engram_vec WHERE embedding MATCH ?1"
+            " AND k=500;", -1, &stmt, NULL);
+        if (rc == VM_SQLITE_OK && stmt != NULL) {
+            sqlite3_bind_blob(stmt, 1, qv, (int)sizeof(qv),
+                              VM_SQLITE_TRANSIENT);
+            rc = sqlite3_step(stmt);
+            while (rc == VM_SQLITE_ROW) {
+                if (vm_cand_push(&cand, &n_cand, &cap_cand,
+                                 sqlite3_column_int64(stmt, 0)) != 0) {
+                    sqlite3_finalize(stmt);
+                    free(cand);
+                    return vm_fail(vm, "sin memoria en hibrida");
+                }
+                rc = sqlite3_step(stmt);
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
+
+    /* --- Etapa 1c: candidatos por dimensiones del embedding --------- */
     if (n_cand == 0) {
         int qdims[VM_EMB_DIM];
         int n_qd = 0;
@@ -1671,24 +2092,42 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
     long to_print = (long)n_hits;
     if (to_print > k) to_print = k;
 
-    sqlite3_stmt *log_stmt = NULL;
-    sqlite3_prepare_v2(vm->db,
-        "INSERT INTO recalls(engram_id, query, score, at_ms) "
-        "VALUES(?1, ?2, ?3, ?4);",
-        -1, &log_stmt, NULL);
     for (long i = 0; i < to_print; ++i) {
         printf("%g\n", hits[i].hybrid);
         vm_touch_engram(vm, hits[i].id);
-        if (log_stmt != NULL) {
-            sqlite3_bind_double(log_stmt, 1, (double)hits[i].id);
-            sqlite3_bind_text(log_stmt, 2, query, -1, VM_SQLITE_TRANSIENT);
-            sqlite3_bind_double(log_stmt, 3, hits[i].hybrid);
-            sqlite3_bind_double(log_stmt, 4, vm->time_ms);
-            sqlite3_step(log_stmt);
-            sqlite3_reset(log_stmt);
-        }
     }
-    if (log_stmt != NULL) sqlite3_finalize(log_stmt);
+    /* Una fila de recalls por operacion: candidatos = todos los hits
+     * reordenados, elegidos = los impresos (top-k). */
+    {
+        size_t cap_c = (n_hits > 0 ? n_hits : 1) * 24 + 3;
+        size_t cap_e = (size_t)(to_print > 0 ? to_print : 1) * 24 + 3;
+        char *cand_json = (char *)malloc(cap_c);
+        char *eleg_json = (char *)malloc(cap_e);
+        if (cand_json != NULL && eleg_json != NULL) {
+            size_t off = 0;
+            off += (size_t)snprintf(cand_json + off, cap_c - off, "[");
+            for (size_t i = 0; i < n_hits; ++i) {
+                off += (size_t)snprintf(cand_json + off, cap_c - off,
+                                        "%s%lld", i > 0 ? "," : "",
+                                        hits[i].id);
+                if (off >= cap_c) break;
+            }
+            snprintf(cand_json + off, cap_c - off, "]");
+            off = 0;
+            off += (size_t)snprintf(eleg_json + off, cap_e - off, "[");
+            for (long i = 0; i < to_print; ++i) {
+                off += (size_t)snprintf(eleg_json + off, cap_e - off,
+                                        "%s%lld", i > 0 ? "," : "",
+                                        hits[i].id);
+                if (off >= cap_e) break;
+            }
+            snprintf(eleg_json + off, cap_e - off, "]");
+            vm_log_recall(vm, query, k, cand_json, eleg_json,
+                          to_print > 0);
+        }
+        free(cand_json);
+        free(eleg_json);
+    }
     free(hits);
     *out_found = to_print;
     return 0;
@@ -1736,12 +2175,15 @@ int vm_script_save_ex(Vm *vm, const char *name, const char *body,
         author_eff = "unknown";
     }
 
+    vm_ensure_brain(vm, "default");
     int version = 1;
     char prev_hash[17];
     prev_hash[0] = '\0';
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "SELECT COALESCE(MAX(version),0) FROM script_versions WHERE name=?1;",
+        "SELECT COALESCE(MAX(sv.version),0) FROM script_versions sv "
+        "JOIN scripts s ON s.id=sv.script_id "
+        "WHERE s.brain_id='default' AND s.nombre=?1;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare version");
@@ -1756,7 +2198,10 @@ int vm_script_save_ex(Vm *vm, const char *name, const char *body,
     const char *parent_eff = parent_hash;
     if (parent_eff == NULL) {
         rc = sqlite3_prepare_v2(vm->db,
-            "SELECT hash FROM scripts WHERE name=?1;", -1, &stmt, NULL);
+            "SELECT sv.hash FROM script_versions sv "
+            "JOIN scripts s ON s.id=sv.script_id "
+            "WHERE s.brain_id='default' AND s.nombre=?1 "
+            "ORDER BY sv.version DESC LIMIT 1;", -1, &stmt, NULL);
         if (rc == VM_SQLITE_OK && stmt != NULL) {
             sqlite3_bind_text(stmt, 1, name, -1, VM_SQLITE_TRANSIENT);
             if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
@@ -1771,53 +2216,58 @@ int vm_script_save_ex(Vm *vm, const char *name, const char *body,
     }
 
     rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO scripts(name, body, hash, version, created_ms,"
-        " parent_hash, author) "
-        "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) "
-        "ON CONFLICT(name) DO UPDATE SET body=excluded.body, "
-        "hash=excluded.hash, version=excluded.version, "
-        "created_ms=excluded.created_ms, "
-        "parent_hash=excluded.parent_hash, author=excluded.author;",
+        "INSERT INTO scripts(brain_id, nombre) VALUES('default', ?1) "
+        "ON CONFLICT(brain_id, nombre) DO NOTHING;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare script");
     }
     sqlite3_bind_text(stmt, 1, name, -1, VM_SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, body, -1, VM_SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, hash, -1, VM_SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 4, (double)version);
-    sqlite3_bind_double(stmt, 5, vm->time_ms);
-    if (parent_eff != NULL) {
-        sqlite3_bind_text(stmt, 6, parent_eff, -1, VM_SQLITE_TRANSIENT);
-    } else {
-        sqlite3_bind_null(stmt, 6);
-    }
-    sqlite3_bind_text(stmt, 7, author_eff, -1, VM_SQLITE_TRANSIENT);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
         return vm_fail(vm, "sqlite: guardar script");
     }
 
+    long long script_id = -1;
     rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO script_versions(name, version, body, hash, created_ms,"
-        " parent_hash, author) "
-        "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        "SELECT id FROM scripts WHERE brain_id='default' AND nombre=?1;",
+        -1, &stmt, NULL);
+    if (rc == VM_SQLITE_OK && stmt != NULL) {
+        sqlite3_bind_text(stmt, 1, name, -1, VM_SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
+            script_id = sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+    }
+    if (script_id < 0) {
+        return vm_fail(vm, "sqlite: localizar script");
+    }
+
+    rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO script_versions(script_id, version, fuente,"
+        " bytecode, hash, padre_hash, procedencia, capacidades_json,"
+        " aprobado, creado_en)"
+        " VALUES(?1, ?2, ?3, NULL, ?4, ?5, ?6, '[]', 0, ?7);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare version historial");
     }
-    sqlite3_bind_text(stmt, 1, name, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 1, (double)script_id);
     sqlite3_bind_double(stmt, 2, (double)version);
     sqlite3_bind_text(stmt, 3, body, -1, VM_SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, hash, -1, VM_SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 5, vm->time_ms);
     if (parent_eff != NULL) {
-        sqlite3_bind_text(stmt, 6, parent_eff, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 5, parent_eff, -1, VM_SQLITE_TRANSIENT);
     } else {
-        sqlite3_bind_null(stmt, 6);
+        sqlite3_bind_null(stmt, 5);
     }
-    sqlite3_bind_text(stmt, 7, author_eff, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, author_eff, -1, VM_SQLITE_TRANSIENT);
+    {
+        char tbuf[64];
+        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        sqlite3_bind_text(stmt, 7, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
@@ -1855,8 +2305,10 @@ int vm_script_info(Vm *vm, const char *name, int *out_version,
     }
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "SELECT version, hash, parent_hash, author FROM scripts "
-        "WHERE name=?1;", -1, &stmt, NULL);
+        "SELECT sv.version, sv.hash, sv.padre_hash, sv.procedencia "
+        "FROM scripts s JOIN script_versions sv ON sv.script_id=s.id "
+        "WHERE s.brain_id='default' AND s.nombre=?1 "
+        "ORDER BY sv.version DESC LIMIT 1;", -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return -1;
     }
@@ -1881,7 +2333,9 @@ int vm_script_version(Vm *vm, const char *name, int *out_version)
     }
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "SELECT version FROM scripts WHERE name=?1;", -1, &stmt, NULL);
+        "SELECT COALESCE(MAX(sv.version),0) FROM scripts s "
+        "JOIN script_versions sv ON sv.script_id=s.id "
+        "WHERE s.brain_id='default' AND s.nombre=?1;", -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return -1;
     }
@@ -1906,7 +2360,10 @@ static int vm_script_load(const char *db_path, const char *name,
     }
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db,
-        "SELECT body FROM scripts WHERE name=?1;", -1, &stmt, NULL);
+        "SELECT sv.fuente FROM scripts s "
+        "JOIN script_versions sv ON sv.script_id=s.id "
+        "WHERE s.brain_id='default' AND s.nombre=?1 "
+        "ORDER BY sv.version DESC LIMIT 1;", -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         sqlite3_close(db);
         return -1;
@@ -3237,6 +3694,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (rc != VM_SQLITE_DONE) {
                 return vm_fail(vm, "sqlite: FORGET");
             }
+            vm_exec_quiet(vm->db,
+                "DELETE FROM engram_vec WHERE rowid NOT IN"
+                " (SELECT id FROM engrams);");
             if (vm_audit(vm, 0, deleted) != 0) return -1;
             if (vm_push(vm, (double)deleted) != 0) return -1;
             break;
@@ -3249,6 +3709,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                     &merged) != 0) {
                 return -1;
             }
+            vm_exec_quiet(vm->db,
+                "DELETE FROM engram_vec WHERE rowid NOT IN"
+                " (SELECT id FROM engrams);");
             if (vm_audit(vm, merged, 0) != 0) return -1;
             if (vm_push(vm, (double)merged) != 0) return -1;
             break;
@@ -3428,6 +3891,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (rc != VM_SQLITE_DONE) {
                 return vm_fail(vm, "sqlite: FORGET_ID");
             }
+            vm_exec_quiet(vm->db,
+                "DELETE FROM engram_vec WHERE rowid NOT IN"
+                " (SELECT id FROM engrams);");
             if (vm_audit(vm, 0, deleted) != 0) return -1;
             if (vm_push(vm, (double)deleted) != 0) return -1;
             break;
@@ -4345,9 +4811,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             sqlite3_stmt *stmt = NULL;
             int rc = sqlite3_prepare_v2(vm->db,
-                "SELECT engram_id, COUNT(*) FROM recalls "
-                "WHERE engram_id IS NOT NULL "
-                "GROUP BY engram_id ORDER BY engram_id;",
+                "SELECT CAST(j.value AS INTEGER), COUNT(*) FROM recalls r,"
+                " json_each(r.elegidos_json) j"
+                " GROUP BY CAST(j.value AS INTEGER)"
+                " ORDER BY CAST(j.value AS INTEGER);",
                 -1, &stmt, NULL);
             if (rc != VM_SQLITE_OK || stmt == NULL) {
                 return vm_fail(vm, "sqlite: prepare REPLAY");
