@@ -5,6 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/build/soma_sim"
 OUT_DIR="$ROOT/build/tmp"
 mkdir -p "$OUT_DIR"
+# DBs de VM/scripts: borrar al inicio para que el script sea idempotente
+# (sin esto, vm_hybrid.db acumula engramas y la hibrida devuelve
+# duplicados empatados en la segunda corrida).
+rm -f "$OUT_DIR/vm_hybrid.db" "$OUT_DIR/vm.db" "$OUT_DIR/soma.db"
 cd "$ROOT"
 
 alive="$("$BIN" alive)"
