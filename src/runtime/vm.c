@@ -1652,6 +1652,76 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_push(vm, (double)rc) != 0) return -1;
             break;
         }
+        case VM_NEW_SYNAPSE_BASIC_REV: {
+            double rev_d;
+            double delay_d;
+            double cond_d;
+            double post_d;
+            double pre_d;
+            if (vm_pop(vm, &rev_d) != 0 || vm_pop(vm, &delay_d) != 0 ||
+                vm_pop(vm, &cond_d) != 0 || vm_pop(vm, &post_d) != 0 ||
+                vm_pop(vm, &pre_d) != 0) {
+                return -1;
+            }
+            int pre = (int)pre_d;
+            int post = (int)post_d;
+            if (pre < 0 || pre >= vm->n_neurons ||
+                post < 0 || post >= vm->n_neurons) {
+                return vm_fail(vm, "indice de neurona fuera de rango");
+            }
+            if (delay_d < 0.0 || cond_d < 0.0) {
+                return vm_fail(vm, "NEW_SYNAPSE_BASIC_REV con valores negativos");
+            }
+            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
+                return vm_fail(vm, "demasiadas sinapsis");
+            }
+            int e = vm->n_synapses;
+            synapse_init(&vm->basics[e], delay_d, cond_d, rev_d, post);
+            vm->syn_is_basic[e] = 1;
+            vm->syn_pre[e] = pre;
+            vm->syn_post[e] = post;
+            vm->n_synapses++;
+            break;
+        }
+        case VM_NEW_SYNAPSE_TAUS_REV: {
+            double rev_d;
+            double decay_d;
+            double rise_d;
+            double delay_d;
+            double cond_d;
+            double post_d;
+            double pre_d;
+            if (vm_pop(vm, &rev_d) != 0 || vm_pop(vm, &decay_d) != 0 ||
+                vm_pop(vm, &rise_d) != 0 || vm_pop(vm, &delay_d) != 0 ||
+                vm_pop(vm, &cond_d) != 0 || vm_pop(vm, &post_d) != 0 ||
+                vm_pop(vm, &pre_d) != 0) {
+                return -1;
+            }
+            int pre = (int)pre_d;
+            int post = (int)post_d;
+            if (pre < 0 || pre >= vm->n_neurons ||
+                post < 0 || post >= vm->n_neurons) {
+                return vm_fail(vm, "indice de neurona fuera de rango");
+            }
+            if (delay_d < 0.0 || cond_d < 0.0 || rise_d <= 0.0 ||
+                decay_d <= rise_d) {
+                return vm_fail(vm, "NEW_SYNAPSE_TAUS_REV con valores invalidos");
+            }
+            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
+                return vm_fail(vm, "demasiadas sinapsis");
+            }
+            int e = vm->n_synapses;
+            chemical_init(&vm->synapses[e], delay_d, cond_d, rise_d,
+                          decay_d, rev_d, post);
+            vm->syn_is_basic[e] = 0;
+            vm->syn_pre[e] = pre;
+            vm->syn_post[e] = post;
+            vm->syn_decay_g[e] = exp(-VM_DT_MS / decay_d);
+            vm->syn_decay_rise[e] = exp(-VM_DT_MS / rise_d);
+            vm->syn_peak[e] = chemical_normalization_peak(&vm->synapses[e]);
+            vm->n_synapses++;
+            break;
+        }
         case VM_MEM_LINK: {
             double weight;
             double e2_d;
@@ -1753,6 +1823,8 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"MEM_LINK", VM_MEM_LINK},
     {"MEM_RECALL_HYBRID", VM_MEM_RECALL_HYBRID},
     {"MEM_REPLAY", VM_MEM_REPLAY},
+    {"NEW_SYNAPSE_BASIC_REV", VM_NEW_SYNAPSE_BASIC_REV},
+    {"NEW_SYNAPSE_TAUS_REV", VM_NEW_SYNAPSE_TAUS_REV},
 };
 
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)

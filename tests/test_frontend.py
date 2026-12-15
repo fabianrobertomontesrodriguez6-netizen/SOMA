@@ -182,6 +182,11 @@ class TestSomaRun(unittest.TestCase):
         # Con delay=5ms el post no puede disparar antes de ~pre+delay.
         self.assertGreaterEqual(first_post, first_pre + 5.0 * 0.9)
 
+    def test_run_with_body_is_rejected_in_c_path(self):
+        result, _ = run_soma_cli("run", str(EXAMPLES / "vm_body_demo.soma"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("via VM", result.stdout + result.stderr)
+
     def test_run_network_example(self):
         result, lines = run_soma_cli(
             "run", str(EXAMPLES / "example5_network.soma"))
@@ -284,6 +289,14 @@ class TestVmCodegen(unittest.TestCase):
         )
         self.assertIn('MEM_RECALL_HYBRID "gato" 3.0', text)
         self.assertIn("MEM_REPLAY", text)
+
+    def test_vmrun_network_matches_c_path(self):
+        # La VM replica la generacion de sim_run_network (semilla 1):
+        # mismos conteos por neurona que `soma run` (9/9/18, total 36).
+        result, _ = run_soma_cli(
+            "vmrun", str(EXAMPLES / "example5_network.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines(), ["9", "9", "18"])
 
     def test_vmrun_example4_chemical_pair(self):
         result, _ = run_soma_cli(

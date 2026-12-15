@@ -272,6 +272,12 @@ class CodegenC:
     def generate_main(self) -> str:
         program = self.program
 
+        if program.body:
+            raise ValueError(
+                "las sentencias del cuerpo (pensar/recordar/...) aun no "
+                "estan en la via C: ejecuta con `soma vmrun` (via VM)"
+            )
+
         neurons = program.neurons
         synapses = program.synapses
 

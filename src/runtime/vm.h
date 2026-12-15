@@ -26,6 +26,8 @@ extern "C" {
  *                       retardo, STDP pairwise y entrega programada
  *   NEW_SYNAPSE_TAUS -> como NEW_SYNAPSE pero pop decay, pop rise antes
  *                       del retardo (taus AMPA explicitos)
+ *   NEW_SYNAPSE_BASIC_REV  -> como BASIC pero pop reversal tras el retardo
+ *   NEW_SYNAPSE_TAUS_REV   -> como TAUS pero pop reversal tras el decay
  *   DUP / SWAP       -> duplica / intercambia el tope de la pila
  *   JUMP k           -> pc = k (indice de instruccion)
  *   JUMP_IF_FALSE k  -> pop; si es 0, pc = k
@@ -110,7 +112,9 @@ typedef enum {
     VM_RUN_SCRIPT,
     VM_MEM_LINK,
     VM_MEM_RECALL_HYBRID,
-    VM_MEM_REPLAY
+    VM_MEM_REPLAY,
+    VM_NEW_SYNAPSE_BASIC_REV,
+    VM_NEW_SYNAPSE_TAUS_REV
 } VmOpcode;
 
 typedef struct {

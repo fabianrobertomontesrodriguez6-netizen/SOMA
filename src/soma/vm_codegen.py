@@ -3,14 +3,45 @@
 Soporta:
   * 1 neurona (LIF con cualquier parámetro, o Izhikevich);
   * 2 neuronas + 1 sinapsis (basic o chemical con taus explícitos);
-  * network de <=64 neuronas totalmente conectadas (basic/chemical o sin
-    sinapsis plantilla), que imprime el conteo de spikes por neurona.
+  * network de <=64 neuronas replicando la generacion de sim_run_network
+    (semilla 1: conectividad, heterogeneidad e inhibidoras del runtime),
+    que imprime el conteo de spikes por neurona.
 Con cuerpo de sentencias presente, estas sustituyen al tick implícito.
 Todo lo demás levanta ValueError con el motivo.
 """
 from __future__ import annotations
 
+import math
+
 from src.soma.ast_nodes import NeuronType, SynapseType
+
+_MASK64 = (1 << 64) - 1
+
+
+class _Rng:
+    """Espejo del xorshift64* de sim.c, para reproducir la misma red."""
+
+    def __init__(self, state):
+        self.state = state & _MASK64
+
+    def next_u64(self):
+        x = self.state
+        x ^= x >> 12
+        x ^= (x << 25) & _MASK64
+        x ^= x >> 27
+        self.state = x & _MASK64
+        return (self.state * 0x2545F4914F6CDD1D) & _MASK64
+
+    def uniform(self):
+        return (self.next_u64() >> 11) * (1.0 / 9007199254740992.0)
+
+
+def _is_inhibitory(idx, n, n_inhib):
+    if n_inhib <= 0:
+        return False
+    if n_inhib >= n:
+        return True
+    return (idx + 1) * n_inhib // n > idx * n_inhib // n
 
 _DEFAULT_LIF = {
     "tau_m": 20.0,
@@ -136,29 +167,71 @@ def soma_vm_text(soma_text: str) -> str:
         if len(synapses) > 1:
             raise ValueError("network VM: como maximo 1 sinapsis plantilla")
         syn = synapses[0] if synapses else None
-        for n in neurons:
-            _emit_neuron(lines, n)
+        # Replicar la generacion de sim_run_network (misma semilla=1):
+        # heterogeneidad por neurona/sinapsis con su propio RNG y
+        # reparto inhibidor uniforme, para que VM y via C coincidan.
+        sp_net = syn.params if syn is not None else {}
+        base = neurons[0].params
+        het_rng = _Rng(((1 * 0x9E3779B97F4A7C15) ^ 0xA0761D6477A8D3D9) & _MASK64)
+        if het_rng.state == 0:
+            het_rng.state = 0x9E3779B97F4A7C15
+        for _ in neurons:
+            tau_factor = 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.3
+            ext_factor = max(0.05, 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.5)
+            lines.append(
+                f"PUSH_CONST {float(base.get('i_ext', 0.0)) * ext_factor!r}")
+            lines.append(
+                f"PUSH_CONST {float(base.get('tau_m', 20.0)) * tau_factor!r}")
+            lines.append(f"PUSH_CONST {float(base.get('v_rest', -70.0))!r}")
+            lines.append(f"PUSH_CONST {float(base.get('v_thresh', -55.0))!r}")
+            lines.append(f"PUSH_CONST {float(base.get('v_reset', -75.0))!r}")
+            lines.append(f"PUSH_CONST {float(base.get('r_m', 100.0))!r}")
+            lines.append("NEW_NEURON_PARAMS")
             lines.append("POP")
         if syn is not None:
             sp = syn.params
-            cond = float(sp.get("conductance", 50.0))
+            cond_base = float(sp.get("conductance", 50.0))
             delay = float(sp.get("delay", 5.0))
             rise = float(sp.get("tau_rise", 0.5))
             decay = float(sp.get("tau_decay", 5.0))
-            for i in range(len(neurons)):
-                for j in range(len(neurons)):
+            rev_exc = float(sp.get("reversal", 0.0))
+            inh_frac = float(sp.get("inhibitory_fraction", 0.2))
+            inh_rev = float(sp.get("inhibitory_reversal", -80.0))
+            inh_cond = float(sp.get("inhibitory_conductance", 50.0))
+            inh_delay = float(sp.get("inhibitory_delay", 2.0))
+            inh_rise = float(sp.get("inhibitory_tau_rise", 0.3))
+            inh_decay = float(sp.get("inhibitory_tau_decay", 3.0))
+            n_neur = len(neurons)
+            n_inhib = int(math.ceil(inh_frac * n_neur))
+            prob = float(sp.get(
+                "connect_prob", 1.0 if n_neur <= 10 else 0.01))
+            conn_rng = _Rng(1 | 1)
+            for i in range(n_neur):
+                for j in range(n_neur):
                     if i == j:
                         continue
+                    if conn_rng.uniform() >= prob:
+                        continue
+                    cond_factor = max(
+                        0.05, 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.5)
+                    inhib = _is_inhibitory(i, n_neur, n_inhib)
+                    cond = (inh_cond if inhib else cond_base) * cond_factor
+                    rev = inh_rev if inhib else rev_exc
+                    delay_e = inh_delay if inhib else delay
                     lines.append(f"PUSH_CONST {i}.0")
                     lines.append(f"PUSH_CONST {j}.0")
                     lines.append(f"PUSH_CONST {cond!r}")
-                    lines.append(f"PUSH_CONST {delay!r}")
+                    lines.append(f"PUSH_CONST {delay_e!r}")
                     if syn.kind == SynapseType.CHEMICAL:
-                        lines.append(f"PUSH_CONST {rise!r}")
-                        lines.append(f"PUSH_CONST {decay!r}")
-                        lines.append("NEW_SYNAPSE_TAUS")
+                        lines.append(
+                            f"PUSH_CONST {(inh_rise if inhib else rise)!r}")
+                        lines.append(
+                            f"PUSH_CONST {(inh_decay if inhib else decay)!r}")
+                        lines.append(f"PUSH_CONST {rev!r}")
+                        lines.append("NEW_SYNAPSE_TAUS_REV")
                     else:
-                        lines.append("NEW_SYNAPSE_BASIC")
+                        lines.append(f"PUSH_CONST {rev!r}")
+                        lines.append("NEW_SYNAPSE_BASIC_REV")
         if not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")
@@ -198,9 +271,11 @@ def soma_vm_text(soma_text: str) -> str:
         if syn.kind == SynapseType.CHEMICAL:
             lines.append(f"PUSH_CONST {float(sp.get('tau_rise', 0.5))!r}")
             lines.append(f"PUSH_CONST {float(sp.get('tau_decay', 5.0))!r}")
-            lines.append("NEW_SYNAPSE_TAUS")
+            lines.append(f"PUSH_CONST {float(sp.get('reversal', 0.0))!r}")
+            lines.append("NEW_SYNAPSE_TAUS_REV")
         else:
-            lines.append("NEW_SYNAPSE_BASIC")
+            lines.append(f"PUSH_CONST {float(sp.get('reversal', 0.0))!r}")
+            lines.append("NEW_SYNAPSE_BASIC_REV")
         if not has_body:
             lines.append(f"PUSH_CONST {_steps(program)}.0")
             lines.append("TICK")
