@@ -1,0 +1,161 @@
+#define _POSIX_C_SOURCE 200809L /* mkstemp con -std=c11 estricto */
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "vm.h"
+
+static int failures = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            fprintf(stderr, "FALLO %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            failures++;                                                      \
+        }                                                                    \
+    } while (0)
+
+#define CHECK_NEAR(actual, expected, tol)                                       \
+    do {                                                                        \
+        double _a = (actual);                                                   \
+        double _e = (expected);                                                 \
+        if (fabs(_a - _e) > (tol)) {                                            \
+            fprintf(stderr, "FALLO %s:%d: %s = %.12g, esperado %.12g\n",        \
+                    __FILE__, __LINE__, #actual, _a, _e);                       \
+            failures++;                                                         \
+        }                                                                       \
+    } while (0)
+
+static int run_text(Vm *vm, const char *text)
+{
+    VmInstr *code = NULL;
+    size_t len = 0;
+    if (vm_load_text(text, &code, &len) != 0) {
+        return -2;
+    }
+    int rc = vm_run(vm, code, len);
+    vm_free_program(code, len);
+    return rc;
+}
+
+static void test_arithmetic(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+
+    /* 2 + 3*4 = 14 */
+    CHECK(run_text(vm,
+        "PUSH_CONST 2\n"
+        "PUSH_CONST 3\n"
+        "PUSH_CONST 4\n"
+        "MUL\n"
+        "ADD\n"
+        "HALT\n") == 0);
+    double top = 0.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 14.0, 1e-12);
+
+    /* Division por cero y underflow son errores, no crashes. */
+    Vm *vm2 = vm_create(NULL);
+    CHECK(vm2 != NULL);
+    if (vm2 != NULL) {
+        CHECK(run_text(vm2, "PUSH_CONST 1\nPUSH_CONST 0\nDIV\n") == -1);
+        vm_destroy(vm2);
+    }
+    Vm *vm3 = vm_create(NULL);
+    CHECK(vm3 != NULL);
+    if (vm3 != NULL) {
+        CHECK(run_text(vm3, "ADD\n") == -1);
+        vm_destroy(vm3);
+    }
+    vm_destroy(vm);
+}
+
+static void test_neuron_tick(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+
+    /* Neurona con 250 pA durante 1000 pasos de 0.1 ms: 4 spikes
+     * (a 18.3, 40.3, 62.3 y 84.3 ms, como el LIF de la CLI). */
+    CHECK(run_text(vm,
+        "PUSH_CONST 250\n"
+        "NEW_NEURON\n"
+        "PUSH_CONST 1000\n"
+        "TICK\n"
+        "SPIKES\n"
+        "HALT\n") == 0);
+    double top = -1.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 4.0, 1e-12);
+    vm_destroy(vm);
+}
+
+static void test_memory_persists(void)
+{
+    char tmpl[] = "/tmp/soma_vm_test_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl); /* sqlite lo crea con el esquema */
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm,
+        "PUSH_CONST 0.9\n"
+        "MEM_STORE \"gato negro\"\n"
+        "HALT\n") == 0);
+    vm_destroy(vm);
+
+    /* Reabrir la misma DB en otra VM: el engrama sigue ahi. */
+    Vm *vm2 = vm_create(tmpl);
+    CHECK(vm2 != NULL);
+    if (vm2 == NULL) {
+        unlink(tmpl);
+        return;
+    }
+    double top = 0.0;
+    CHECK(run_text(vm2,
+        "MEM_RECALL \"gato\"\n"
+        "HALT\n") == 0);
+    CHECK(vm_stack_top(vm2, &top) == 0);
+    CHECK_NEAR(top, 0.9, 1e-12);
+
+    CHECK(run_text(vm2,
+        "MEM_RECALL \"pez\"\n"
+        "HALT\n") == 0);
+    CHECK(vm_stack_top(vm2, &top) == 0);
+    CHECK_NEAR(top, -1.0, 1e-12);
+    vm_destroy(vm2);
+    unlink(tmpl);
+}
+
+static void test_bad_program(void)
+{
+    VmInstr *code = NULL;
+    size_t len = 0;
+    CHECK(vm_load_text("FOO 1\n", &code, &len) == -1);
+    CHECK(code == NULL);
+}
+
+int main(void)
+{
+    test_arithmetic();
+    test_neuron_tick();
+    test_memory_persists();
+    test_bad_program();
+
+    if (failures != 0) {
+        fprintf(stderr, "%d test(s) fallaron\n", failures);
+        return 1;
+    }
+    printf("test_vm: todos los tests pasaron\n");
+    return 0;
+}

@@ -662,6 +662,67 @@ static void test_network_modes(void)
     }
 }
 
+static void test_noise_and_adaptation(void)
+{
+    NetworkConfig cfg;
+    network_config_default(&cfg);
+    cfg.n_neurons = 50;
+    cfg.duration_ms = 100.0;
+    cfg.dt_ms = 0.1;
+    cfg.i_ext_pa = 250.0;
+    cfg.driven_fraction = 1.0;
+    cfg.connect_prob = 0.0;
+    cfg.inhibitory_fraction = 0.0;
+    cfg.i_ext_spread = 0.0;
+    cfg.tau_spread = 0.0;
+    cfg.conductance_spread = 0.0;
+    cfg.seed = 5;
+
+    NetworkResult base_r;
+    NetworkResult noise_r1;
+    NetworkResult noise_r2;
+    NetworkResult adapt_r;
+    FILE *f;
+
+    f = tmpfile(); CHECK(f != NULL); if (f == NULL) return;
+    CHECK(sim_run_network(f, &cfg, &base_r) == 0);
+    CHECK(base_r.total_spikes == 200); /* 50 neuronas x 4 tónicas */
+    fclose(f);
+
+    /* Ruido: determinista con la misma semilla. */
+    {
+        NetworkConfig noisy = cfg;
+        noisy.noise_sigma_pa = 100.0;
+        f = tmpfile(); CHECK(f != NULL); if (f == NULL) return;
+        CHECK(sim_run_network(f, &noisy, &noise_r1) == 0);
+        fclose(f);
+        f = tmpfile(); CHECK(f != NULL); if (f == NULL) return;
+        CHECK(sim_run_network(f, &noisy, &noise_r2) == 0);
+        fclose(f);
+        CHECK(noise_r1.total_spikes == noise_r2.total_spikes);
+    }
+
+    /* Adaptación fuerte por spike: suprime la tasa tónica. */
+    {
+        NetworkConfig adapted = cfg;
+        adapted.adapt_step_pa = 200.0;
+        adapted.adapt_tau_ms = 100.0;
+        f = tmpfile(); CHECK(f != NULL); if (f == NULL) return;
+        CHECK(sim_run_network(f, &adapted, &adapt_r) == 0);
+        fclose(f);
+        CHECK(adapt_r.total_spikes < base_r.total_spikes);
+    }
+
+    /* Sigma negativa -> -1. */
+    {
+        NetworkConfig bad = cfg;
+        bad.noise_sigma_pa = -1.0;
+        f = tmpfile(); CHECK(f != NULL); if (f == NULL) return;
+        CHECK(sim_run_network(f, &bad, NULL) == -1);
+        fclose(f);
+    }
+}
+
 /* Preset balanceado calibrado (ver Documento M5/balance): heterogeneidad
  * + inhibicion rapida contienen la avalancha frente a solo-excitatoria
  * con la misma conectividad. */
@@ -722,6 +783,7 @@ int main(void)
     test_chemical_stdp_signs_bounds_scale();
     test_pair_lif_params();
     test_network_modes();
+    test_noise_and_adaptation();
     test_network_balanced_preset();
     test_pair_basic_delayed();
     test_pair_chemical_delayed();

@@ -105,6 +105,9 @@ typedef struct {
     double i_ext_spread;
     double tau_spread;
     double conductance_spread;
+    double noise_sigma_pa;  /* sigma del ruido gaussiano por neurona/paso (0=off) */
+    double adapt_step_pa;   /* corriente de adaptacion que suma cada spike (0=off) */
+    double adapt_tau_ms;    /* decaimiento de la adaptacion */
     unsigned long seed;    /* RNG determinista de la conectividad */
     int synapse_kind;      /* SynapseKind; chemical incluye STDP pairwise */
     LIFParams lif_params;  /* base por neurona (tau_m se escala con tau_spread) */

@@ -1,0 +1,13 @@
+# Programa VM de ejemplo: neurona + memoria SQL.
+# Ejecutar: soma_sim vm examples/vm_demo.txt [db]
+PUSH_CONST 250
+NEW_NEURON
+PUSH_CONST 1000
+TICK
+SPIKES
+PRINT
+PUSH_CONST 0.9
+MEM_STORE "gato negro"
+MEM_RECALL "gato"
+PRINT
+HALT

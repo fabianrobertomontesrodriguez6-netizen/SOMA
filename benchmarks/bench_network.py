@@ -133,15 +133,18 @@ def main():
     for n, prob, duration in configs:
         run_one(n, prob, duration)
 
-    # Escenario balanceado calibrado (preset del informe de balance E/I):
-    # drive tónico heterogéneo cerca del umbral + inhibición rápida.
-    print("Escenario balanceado (i-ext=115 heterogéneo, conductance=1.5, "
-          "inhibitory-frac=0.2, inhibitory-conductance=4.5):")
+    # Escenario balanceado calibrado (preset del informe de regimen
+    # balanceado): drive heterogeneo cerca del umbral + inhibicion rapida
+    # + ruido gaussiano y adaptacion por spike.
+    print("Escenario balanceado (i-ext=115 heterogeneo, conductance=1.5, "
+          "inhibitory-frac=0.2, inhibitory-conductance=4.5, "
+          "noise-sigma=150, adapt-step=25, adapt-tau=80):")
     run_one(
-        1000, 0.01, 500.0,
+        1000, 0.01, 1000.0,
         extra=[
             "--i-ext", "115", "--driven-frac", "1.0",
             "--conductance", "1.5", "--inhibitory-conductance", "4.5",
+            "--noise-sigma", "150", "--adapt-step", "25", "--adapt-tau", "80",
         ],
         metrics=True,
     )

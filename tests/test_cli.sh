@@ -93,5 +93,10 @@ inh_post=$(awk -F, 'NR>1 && $6==1 {n++} END {print n+0}' "$OUT_DIR/two_inh.csv")
 if "$BIN" network --n 10 --p 1.5 --out "$OUT_DIR/bad.csv" 2>/dev/null; then exit 1; fi
 if "$BIN" network --bogus 2>/dev/null; then exit 1; fi
 
+# VM de pila + memoria SQLite: demo imprime spikes y score recuperado
+vm_out=$("$BIN" vm examples/vm_demo.txt "$OUT_DIR/vm.db")
+[ "$(echo "$vm_out" | sed -n 1p)" = "4" ]
+[ "$(echo "$vm_out" | sed -n 2p)" = "0.9" ]
+
 echo "CLI OK: LIF 250pA=$spikes spikes, LIF 0pA=0, Izh I=10 $izh_spikes spikes, Izh I=0 0"
 echo "CLI OK: two chemical pre=$chem_pre post=$chem_post; basic pre=$basic_pre post=$basic_post"

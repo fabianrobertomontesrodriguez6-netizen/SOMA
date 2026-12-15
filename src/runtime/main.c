@@ -5,6 +5,7 @@
 
 #include "neuron.h"
 #include "sim.h"
+#include "vm.h"
 
 static void usage(FILE *out)
 {
@@ -17,6 +18,7 @@ static void usage(FILE *out)
         "  soma_sim izh [opciones]\n"
         "  soma_sim two [opciones]\n"
         "  soma_sim network [opciones]\n"
+        "  soma_sim vm PROGRAMA.txt [DB]   VM de pila + memoria SQLite\n"
         "\n"
         "Opciones comunes:\n"
         "  --duration MS   duracion de la simulacion en ms\n"
@@ -75,6 +77,9 @@ static void usage(FILE *out)
         "  --tau-spread F dispersion de tau_m por neurona (0.3)\n"
         "  --conductance-spread F dispersion de conductancia por sinapsis (0.5)\n"
         "  --tau-m/--v-rest/--v-thresh/--v-reset/--r-m params LIF base (20/-70/-55/-75/100)\n"
+        "  --noise-sigma PA sigma de ruido gaussiano por paso (0)\n"
+        "  --adapt-step PA adaptacion por spike en pA (0)\n"
+        "  --adapt-tau MS constante de la adaptacion (100)\n"
         "  --delay MS       retardo sinaptico (5)\n"
         "  --conductance NS conductancia (50)\n"
         "  --reversal MV    potencial de inversion (0)\n"
@@ -456,6 +461,12 @@ static int cmd_network(int argc, char **argv)
             if (next_double(argc, argv, &i, arg, &cfg.lif_params.v_reset) != 0) return 2;
         } else if (strcmp(arg, "--r-m") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.lif_params.r_m) != 0) return 2;
+        } else if (strcmp(arg, "--noise-sigma") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.noise_sigma_pa) != 0) return 2;
+        } else if (strcmp(arg, "--adapt-step") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.adapt_step_pa) != 0) return 2;
+        } else if (strcmp(arg, "--adapt-tau") == 0) {
+            if (next_double(argc, argv, &i, arg, &cfg.adapt_tau_ms) != 0) return 2;
         } else if (strcmp(arg, "--delay") == 0) {
             if (next_double(argc, argv, &i, arg, &cfg.delay_ms) != 0) return 2;
         } else if (strcmp(arg, "--conductance") == 0) {
@@ -522,6 +533,63 @@ static int cmd_network(int argc, char **argv)
     return 0;
 }
 
+static int cmd_vm(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "Uso: soma_sim vm PROGRAMA.txt [DB]\n");
+        return 2;
+    }
+    const char *prog_path = argv[2];
+    const char *db_path = (argc >= 4) ? argv[3] : NULL;
+
+    FILE *f = fopen(prog_path, "rb");
+    if (f == NULL) {
+        fprintf(stderr, "error: no se pudo abrir '%s'\n", prog_path);
+        return 1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 1;
+    }
+    long size = ftell(f);
+    if (size < 0) {
+        fclose(f);
+        return 1;
+    }
+    rewind(f);
+    char *text = (char *)malloc((size_t)size + 1);
+    if (text == NULL) {
+        fclose(f);
+        return 1;
+    }
+    size_t readn = fread(text, 1, (size_t)size, f);
+    text[readn] = '\0';
+    fclose(f);
+
+    VmInstr *code = NULL;
+    size_t len = 0;
+    if (vm_load_text(text, &code, &len) != 0) {
+        fprintf(stderr, "error: no se pudo ensamblar '%s'\n", prog_path);
+        free(text);
+        return 1;
+    }
+    free(text);
+
+    Vm *vm = vm_create(db_path);
+    if (vm == NULL) {
+        fprintf(stderr, "error: no se pudo abrir la base de datos VM\n");
+        vm_free_program(code, len);
+        return 1;
+    }
+    int rc = vm_run(vm, code, len);
+    if (rc != 0) {
+        fprintf(stderr, "error VM: %s\n", vm_error(vm));
+    }
+    vm_destroy(vm);
+    vm_free_program(code, len);
+    return (rc == 0) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -543,6 +611,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "network") == 0) {
         return cmd_network(argc, argv);
+    }
+    if (strcmp(argv[1], "vm") == 0) {
+        return cmd_vm(argc, argv);
     }
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         usage(stdout);

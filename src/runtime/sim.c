@@ -337,6 +337,9 @@ void network_config_default(NetworkConfig *cfg)
     cfg->i_ext_spread = 0.5;
     cfg->tau_spread = 0.3;
     cfg->conductance_spread = 0.5;
+    cfg->noise_sigma_pa = 0.0;
+    cfg->adapt_step_pa = 0.0;
+    cfg->adapt_tau_ms = 100.0;
     cfg->seed = 1;
     cfg->synapse_kind = SOMA_SYNAPSE_CHEMICAL;
     cfg->lif_params = (LIFParams){20.0, -70.0, -55.0, -75.0, 100.0};
@@ -377,6 +380,29 @@ static double net_rng_uniform(NetRng *rng) /* [0, 1) */
     return (double)(net_rng_next(rng) >> 11) * (1.0 / 9007199254740992.0);
 }
 
+/* Gaussiana por Box-Muller con resto cacheado (flujo determinista propio,
+ * separado del de conectividad y del de heterogeneidad). */
+typedef struct {
+    NetRng rng;
+    double spare;
+    int has_spare;
+} GaussRng;
+
+static double gauss_next(GaussRng *g)
+{
+    if (g->has_spare) {
+        g->has_spare = 0;
+        return g->spare;
+    }
+    double u1 = 1.0 - net_rng_uniform(&g->rng); /* (0,1] */
+    double u2 = net_rng_uniform(&g->rng);
+    double r = sqrt(-2.0 * log(u1));
+    double theta = 6.283185307179586 * u2;
+    g->spare = r * sin(theta);
+    g->has_spare = 1;
+    return r * cos(theta);
+}
+
 int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
 {
     if (out == 0 || cfg == 0) {
@@ -392,6 +418,8 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         cfg->tau_spread < 0.0 || cfg->tau_spread > 0.9 ||
         cfg->conductance_spread < 0.0 || cfg->conductance_spread > 0.95 ||
         cfg->lif_params.tau_m <= 0.0 || cfg->lif_params.r_m <= 0.0 ||
+        cfg->noise_sigma_pa < 0.0 || cfg->adapt_step_pa < 0.0 ||
+        (cfg->adapt_step_pa > 0.0 && cfg->adapt_tau_ms <= 0.0) ||
         cfg->connect_prob < 0.0 || cfg->connect_prob > 1.0) {
         return -1;
     }
@@ -420,6 +448,7 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     int *spike_list = NULL;
     double *last_pre = NULL;
     double *last_post = NULL;
+    double *adapt = NULL;
     int *syn_pre = NULL;
     int *syn_post = NULL;
     ChemicalSynapse *chems = NULL;
@@ -437,8 +466,10 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     spike_list = (int *)malloc((size_t)n * sizeof(int));
     last_pre = (double *)malloc((size_t)n * sizeof(double));
     last_post = (double *)malloc((size_t)n * sizeof(double));
+    adapt = (double *)calloc((size_t)n, sizeof(double));
     if (neurons == NULL || i_syn == NULL || spiked == NULL ||
-        spike_list == NULL || last_pre == NULL || last_post == NULL) {
+        spike_list == NULL || last_pre == NULL || last_post == NULL ||
+        adapt == NULL) {
         goto fail;
     }
     NetRng het_rng;
@@ -610,6 +641,20 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         chem_peak_inh = chemical_normalization_peak(&tmp);
     }
 
+    /* Ruido y adaptacion: flujos deterministas propios por semilla. */
+    GaussRng noise_rng;
+    noise_rng.has_spare = 0;
+    noise_rng.spare = 0.0;
+    noise_rng.rng.state = ((unsigned long long)cfg->seed *
+                           0xD1B54A32D192ED03ULL) ^ 0x8CB92BA72F3D8DD7ULL;
+    if (noise_rng.rng.state == 0) {
+        noise_rng.rng.state = 0x8CB92BA72F3D8DD7ULL;
+    }
+    double adapt_factor = 1.0;
+    if (cfg->adapt_step_pa > 0.0) {
+        adapt_factor = exp(-cfg->dt_ms / cfg->adapt_tau_ms);
+    }
+
     fprintf(out, "time_ms,neuron\n");
     long total_spikes = 0;
 
@@ -652,11 +697,21 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
 
         int n_spiked = 0;
         for (int i = 0; i < n; ++i) {
-            lif_integrate_i(&neurons[i], cfg->dt_ms,
-                            neurons[i].i_ext + i_syn[i]);
+            double i_total = neurons[i].i_ext + i_syn[i];
+            if (cfg->adapt_step_pa > 0.0) {
+                adapt[i] *= adapt_factor;
+                i_total -= adapt[i];
+            }
+            if (cfg->noise_sigma_pa > 0.0) {
+                i_total += cfg->noise_sigma_pa * gauss_next(&noise_rng);
+            }
+            lif_integrate_i(&neurons[i], cfg->dt_ms, i_total);
             if (lif_check_spike(&neurons[i], t)) {
                 spiked[i] = 1;
                 spike_list[n_spiked++] = i;
+                if (cfg->adapt_step_pa > 0.0) {
+                    adapt[i] += cfg->adapt_step_pa;
+                }
             }
         }
         total_spikes += n_spiked;
@@ -720,6 +775,7 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
     free(spike_list);
     free(last_pre);
     free(last_post);
+    free(adapt);
     free(syn_pre);
     free(syn_post);
     free(chems);
@@ -737,6 +793,7 @@ fail:
     free(spike_list);
     free(last_pre);
     free(last_post);
+    free(adapt);
     free(syn_pre);
     free(syn_post);
     free(chems);
