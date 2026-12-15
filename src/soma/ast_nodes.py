@@ -44,8 +44,9 @@ class Launch:
 class BodyStatement:
     """Sentencia ejecutable del cuerpo del programa (post-construccion).
 
-    kind: pensar|excitar|spikes|recordar|recuperar|olvidar|consolidar|
-          guardar|cargar|abrir_sesion|cerrar_sesion|en_transaccion
+    kind: pensar|excitar|spikes|recordar|recuperar|recuperar_hibrido|
+          olvidar|consolidar|replay|guardar|cargar|abrir_sesion|
+          cerrar_sesion|en_transaccion|ejecutar
     text: cadena entre comillas (recordar/recuperar/guardar/cargar/abrir_sesion)
     value: numero principal (pasos, indice, cantidad, saliencia, id)
     value2: numero secundario (cantidad en excitar, limite en recuperar)

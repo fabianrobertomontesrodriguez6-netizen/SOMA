@@ -1,0 +1,9 @@
+# Demo VM memoria hibrida: embeddings por hashing + hit textual.
+# Ejecutar: soma_sim vm examples/vm_hybrid_demo.txt [db]
+PUSH_CONST 0.8
+MEM_STORE "gato negro"
+PUSH_CONST 0.8
+MEM_STORE "perro blanco"
+MEM_RECALL_HYBRID "gato" 2
+PRINT
+HALT

@@ -39,6 +39,12 @@ extern "C" {
  *                       reciente), push(duplicados eliminados), audita
  *   MEM_LIST "txt" k -> imprime hasta k scores (mas recientes primero)
  *                       y push(conteo impreso)   [num = k]
+ *   MEM_RECALL_HYBRID "txt" k -> como MEM_LIST pero ordena por score
+ *                       hibrido (0.7*coseno de embeddings + 0.3*hit
+ *                       textual) y loguea cada recuperacion [num = k]
+ *   MEM_REPLAY       -> refuerza (+0.05 por recuperacion, tope 1.0) los
+ *                       engramas presentes en el log de recalls;
+ *                       push(conteo reforzado) y audita
  *   SNAPSHOT_SAVE "b" -> persiste neuronas+sinapsis de la VM bajo el
  *                        nombre de cuerpo b (sustituye snapshot previo)
  *   SNAPSHOT_LOAD "b" -> reemplaza neuronas/sinapsis por el snapshot b
@@ -102,7 +108,9 @@ typedef enum {
     VM_NEW_NEURON_IZH,
     VM_NEW_SYNAPSE_BASIC,
     VM_RUN_SCRIPT,
-    VM_MEM_LINK
+    VM_MEM_LINK,
+    VM_MEM_RECALL_HYBRID,
+    VM_MEM_REPLAY
 } VmOpcode;
 
 typedef struct {

@@ -76,7 +76,7 @@ class Parser:
     BODY_KEYWORDS = {
         "pensar", "excitar", "spikes", "recordar", "recuperar", "olvidar",
         "consolidar", "guardar", "cargar", "abrir_sesion", "cerrar_sesion",
-        "en_transaccion", "ejecutar",
+        "en_transaccion", "ejecutar", "recuperar_hibrido", "replay",
     }
 
     # Lista de keywords para neuronas
@@ -380,6 +380,18 @@ class Parser:
                     self._consume("EQ")
                 saliencia = self._parse_number_value()
             return BodyStatement(kind=kw, text=text, value=saliencia)
+        if kw == "recuperar_hibrido":
+            text = self._parse_string_value()
+            limite = 5.0
+            nxt = self._peek()
+            if nxt is not None and nxt.type == "IDENT" and nxt.value == "limite":
+                self._consume("IDENT")
+                if self._peek() and self._peek().type == "EQ":
+                    self._consume("EQ")
+                limite = self._parse_number_value()
+            return BodyStatement(kind=kw, text=text, value2=limite)
+        if kw == "replay":
+            return BodyStatement(kind=kw)
         if kw == "recuperar":
             text = self._parse_string_value()
             limite = None

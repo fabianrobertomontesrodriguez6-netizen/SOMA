@@ -266,6 +266,25 @@ class TestVmCodegen(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.strip().splitlines(), ["4", "0.9"])
 
+    def test_hybrid_and_replay_statements(self):
+        from src.soma.vm_codegen import soma_vm_text
+
+        prog = parse_soma(
+            "neuron LIF { i_ext: 250pA }\n"
+            'recuperar_hibrido "gato" limite = 3\n'
+            "replay\n"
+        )
+        self.assertEqual([s.kind for s in prog.body],
+                         ["recuperar_hibrido", "replay"])
+        self.assertEqual(prog.body[0].value2, 3.0)
+        text = soma_vm_text(
+            "neuron LIF { i_ext: 250pA }\n"
+            'recuperar_hibrido "gato" limite = 3\n'
+            "replay\n"
+        )
+        self.assertIn('MEM_RECALL_HYBRID "gato" 3.0', text)
+        self.assertIn("MEM_REPLAY", text)
+
     def test_vmrun_example4_chemical_pair(self):
         result, _ = run_soma_cli(
             "vmrun", str(EXAMPLES / "example4_two_chemical.soma"))

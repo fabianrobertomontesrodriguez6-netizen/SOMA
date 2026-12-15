@@ -86,6 +86,13 @@ def _emit_body(lines, statements):
                 lines.append(
                     f"MEM_LIST {_quoted(stmt.text)} {_num(stmt.value2)}")
             lines.append("PRINT")
+        elif kind == "recuperar_hibrido":
+            lines.append(
+                f"MEM_RECALL_HYBRID {_quoted(stmt.text)} {_num(stmt.value2)}")
+            lines.append("PRINT")
+        elif kind == "replay":
+            lines.append("MEM_REPLAY")
+            lines.append("POP")
         elif kind == "olvidar":
             lines.append(f"PUSH_CONST {_num(stmt.value)}")
             lines.append("MEM_FORGET_ID")

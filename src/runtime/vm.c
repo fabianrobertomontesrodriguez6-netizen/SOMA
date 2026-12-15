@@ -43,6 +43,10 @@ int sqlite3_bind_text(sqlite3_stmt *stmt, int idx, const char *text, int n,
                       void *destructor);
 int sqlite3_bind_double(sqlite3_stmt *stmt, int idx, double value);
 int sqlite3_bind_null(sqlite3_stmt *stmt, int idx);
+int sqlite3_bind_blob(sqlite3_stmt *stmt, int idx, const void *data, int n,
+                      void *destructor);
+const void *sqlite3_column_blob(sqlite3_stmt *stmt, int col);
+int sqlite3_column_bytes(sqlite3_stmt *stmt, int col);
 int sqlite3_step(sqlite3_stmt *stmt);
 int sqlite3_finalize(sqlite3_stmt *stmt);
 int sqlite3_reset(sqlite3_stmt *stmt);
@@ -93,6 +97,96 @@ static int vm_fail(Vm *vm, const char *message)
 {
     snprintf(vm->error, sizeof(vm->error), "%s", message);
     return -1;
+}
+
+/* Embedding determinista por hashing: cada token suma +/-1 en un bucket
+ * de 64 dims segun FNV-1a (sin dependencias externas; no es semantica de
+ * lenguaje natural, es el vectorizador del prototipo). */
+#define VM_EMB_DIM 64
+
+static void vm_embed_text(const char *text, float out[VM_EMB_DIM])
+{
+    memset(out, 0, sizeof(float) * VM_EMB_DIM);
+    unsigned long long h = 1469598103934665603ULL;
+    int in_token = 0;
+    for (const unsigned char *p = (const unsigned char *)text; ; ++p) {
+        int alnum = isalnum(*p) != 0;
+        if (alnum) {
+            h ^= (unsigned long long)*p;
+            h *= 1099511628211ULL;
+            in_token = 1;
+        } else if (in_token) {
+            size_t idx = (size_t)(h % VM_EMB_DIM);
+            out[idx] += ((h >> 32) & 1ULL) ? -1.0f : 1.0f;
+            h = 1469598103934665603ULL;
+            in_token = 0;
+        }
+        if (*p == '\0') break;
+    }
+    double norm = 0.0;
+    for (int i = 0; i < VM_EMB_DIM; ++i) norm += (double)out[i] * out[i];
+    norm = sqrt(norm);
+    if (norm > 0.0) {
+        for (int i = 0; i < VM_EMB_DIM; ++i) out[i] = (float)(out[i] / norm);
+    }
+}
+
+static int vm_store_vector(sqlite3 *db, long long engram_id, const char *text)
+{
+    float vec[VM_EMB_DIM];
+    vm_embed_text(text, vec);
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "INSERT OR REPLACE INTO engram_vectors(engram_id, dim, vec) "
+        "VALUES(?1, ?2, ?3);",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return -1;
+    sqlite3_bind_double(stmt, 1, (double)engram_id);
+    sqlite3_bind_double(stmt, 2, (double)VM_EMB_DIM);
+    sqlite3_bind_blob(stmt, 3, vec, (int)sizeof(vec), VM_SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return (rc == VM_SQLITE_DONE) ? 0 : -1;
+}
+
+/* Rellena vectores de engramas antiguos sin vector (DBs previas al corte). */
+static void vm_backfill_vectors(sqlite3 *db)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT id, text FROM engrams WHERE id NOT IN "
+            "(SELECT engram_id FROM engram_vectors);",
+            -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+        return;
+    }
+    long long *ids = NULL;
+    char **texts = NULL;
+    size_t n = 0;
+    size_t cap = 0;
+    int rc = sqlite3_step(stmt);
+    while (rc == VM_SQLITE_ROW) {
+        if (n == cap) {
+            cap = (cap == 0) ? 16 : cap * 2;
+            ids = (long long *)realloc(ids, cap * sizeof(long long));
+            texts = (char **)realloc(texts, cap * sizeof(char *));
+            if (ids == NULL || texts == NULL) break;
+        }
+        const char *t = (const char *)sqlite3_column_text(stmt, 1);
+        ids[n] = sqlite3_column_int64(stmt, 0);
+        texts[n] = (char *)malloc(strlen(t != NULL ? t : "") + 1);
+        if (texts[n] != NULL) strcpy(texts[n], t != NULL ? t : "");
+        n++;
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    for (size_t i = 0; i < n; ++i) {
+        if (texts[i] != NULL) {
+            vm_store_vector(db, ids[i], texts[i]);
+            free(texts[i]);
+        }
+    }
+    free(ids);
+    free(texts);
 }
 
 static Vm *vm_create_internal(const char *db_path, int readonly)
@@ -156,7 +250,10 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " query TEXT NOT NULL, score REAL NOT NULL,"
             " at_ms REAL NOT NULL);"
             "CREATE TABLE IF NOT EXISTS brains ("
-            " name TEXT PRIMARY KEY, created_ms REAL NOT NULL);",
+            " name TEXT PRIMARY KEY, created_ms REAL NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS engram_vectors ("
+            " engram_id INTEGER PRIMARY KEY,"
+            " dim INTEGER NOT NULL, vec BLOB NOT NULL);",
             NULL, NULL, &err);
         if (rc != VM_SQLITE_OK) {
             if (err != NULL) sqlite3_free(err);
@@ -177,6 +274,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 "ALTER TABLE snapshot_neurons ADD COLUMN izh_v REAL DEFAULT -70.0;",
                 "ALTER TABLE snapshot_neurons ADD COLUMN izh_u REAL DEFAULT 0.0;",
                 "ALTER TABLE snapshot_synapses ADD COLUMN is_basic INTEGER DEFAULT 0;",
+                "ALTER TABLE brains ADD COLUMN version INTEGER DEFAULT 0;",
+                "ALTER TABLE consolidations ADD COLUMN replayed INTEGER DEFAULT 0;",
             };
             for (size_t i = 0; i < sizeof(migrations) / sizeof(migrations[0]); ++i) {
                 char *merr = NULL;
@@ -184,6 +283,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 if (merr != NULL) sqlite3_free(merr); /* duplicada: ok */
             }
         }
+        vm_backfill_vectors(vm->db);
     }
     vm->db_path = (char *)malloc(strlen(path) + 1);
     if (vm->db_path == NULL) {
@@ -271,6 +371,9 @@ static int vm_mem_store(Vm *vm, const char *text, double score)
     if (rc != VM_SQLITE_DONE) {
         return vm_fail(vm, "sqlite: INSERT");
     }
+    if (vm_store_vector(vm->db, sqlite3_last_insert_rowid(vm->db), text) != 0) {
+        return vm_fail(vm, "sqlite: guardar vector");
+    }
     return 0;
 }
 
@@ -317,12 +420,12 @@ static int vm_mem_recall(Vm *vm, const char *query, double *out)
     return 0;
 }
 
-static int vm_audit(Vm *vm, long merged, long forgotten)
+static int vm_audit2(Vm *vm, long merged, long forgotten, long replayed)
 {
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO consolidations(ran_at_ms, merged, forgotten) "
-        "VALUES(?1, ?2, ?3);",
+        "INSERT INTO consolidations(ran_at_ms, merged, forgotten, replayed) "
+        "VALUES(?1, ?2, ?3, ?4);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare auditoria");
@@ -330,11 +433,106 @@ static int vm_audit(Vm *vm, long merged, long forgotten)
     sqlite3_bind_double(stmt, 1, vm->time_ms);
     sqlite3_bind_double(stmt, 2, (double)merged);
     sqlite3_bind_double(stmt, 3, (double)forgotten);
+    sqlite3_bind_double(stmt, 4, (double)replayed);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
         return vm_fail(vm, "sqlite: auditoria");
     }
+    return 0;
+}
+
+static int vm_audit(Vm *vm, long merged, long forgotten)
+{
+    return vm_audit2(vm, merged, forgotten, 0);
+}
+
+typedef struct {
+    long long id;
+    double hybrid;
+} HybridHit;
+
+static int vm_hybrid_cmp(const void *pa, const void *pb)
+{
+    double a = ((const HybridHit *)pa)->hybrid;
+    double b = ((const HybridHit *)pb)->hybrid;
+    if (a < b) return 1;
+    if (a > b) return -1;
+    return 0;
+}
+
+static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
+                                long *out_found)
+{
+    float qv[VM_EMB_DIM];
+    vm_embed_text(query, qv);
+
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "SELECT e.id, e.text, v.vec FROM engrams e "
+        "LEFT JOIN engram_vectors v ON v.engram_id=e.id;",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare hibrida");
+    }
+    HybridHit *hits = NULL;
+    size_t n_hits = 0;
+    size_t cap = 0;
+    rc = sqlite3_step(stmt);
+    while (rc == VM_SQLITE_ROW) {
+        const char *text = (const char *)sqlite3_column_text(stmt, 1);
+        double cosine = 0.0;
+        const void *blob = sqlite3_column_blob(stmt, 2);
+        int nbytes = sqlite3_column_bytes(stmt, 2);
+        if (blob != NULL && nbytes == (int)sizeof(float) * VM_EMB_DIM) {
+            const float *vec = (const float *)blob;
+            double dot = 0.0;
+            for (int i = 0; i < VM_EMB_DIM; ++i) dot += (double)qv[i] * vec[i];
+            cosine = dot; /* ambos normalizados en origen */
+        }
+        double hit_text = (text != NULL && strstr(text, query) != NULL)
+                              ? 1.0 : 0.0;
+        double hybrid = 0.7 * ((cosine + 1.0) / 2.0) + 0.3 * hit_text;
+        if (n_hits == cap) {
+            cap = (cap == 0) ? 16 : cap * 2;
+            hits = (HybridHit *)realloc(hits, cap * sizeof(HybridHit));
+            if (hits == NULL) {
+                sqlite3_finalize(stmt);
+                return vm_fail(vm, "sin memoria en hibrida");
+            }
+        }
+        hits[n_hits].id = sqlite3_column_int64(stmt, 0);
+        hits[n_hits].hybrid = hybrid;
+        n_hits++;
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+
+    if (n_hits > 1) {
+        qsort(hits, n_hits, sizeof(HybridHit), vm_hybrid_cmp);
+    }
+    long to_print = (long)n_hits;
+    if (to_print > k) to_print = k;
+
+    sqlite3_stmt *log_stmt = NULL;
+    sqlite3_prepare_v2(vm->db,
+        "INSERT INTO recalls(engram_id, query, score, at_ms) "
+        "VALUES(?1, ?2, ?3, ?4);",
+        -1, &log_stmt, NULL);
+    for (long i = 0; i < to_print; ++i) {
+        printf("%g\n", hits[i].hybrid);
+        if (log_stmt != NULL) {
+            sqlite3_bind_double(log_stmt, 1, (double)hits[i].id);
+            sqlite3_bind_text(log_stmt, 2, query, -1, VM_SQLITE_TRANSIENT);
+            sqlite3_bind_double(log_stmt, 3, hits[i].hybrid);
+            sqlite3_bind_double(log_stmt, 4, vm->time_ms);
+            sqlite3_step(log_stmt);
+            sqlite3_reset(log_stmt);
+        }
+    }
+    if (log_stmt != NULL) sqlite3_finalize(log_stmt);
+    free(hits);
+    *out_found = to_print;
     return 0;
 }
 
@@ -854,17 +1052,31 @@ static int vm_session_open(Vm *vm, const char *brain)
     if (vm->session_id != 0) {
         return vm_fail(vm, "ya hay una sesion abierta");
     }
+    /* Bloqueo optimista: la version vive en brains; abrir sesion lee la
+     * version actual y TX_COMMIT solo avanza si nadie la movio. */
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "SELECT COALESCE(MAX(version),0) FROM sessions WHERE brain=?1;",
+        "INSERT INTO brains(name, created_ms, version) VALUES(?1, ?2, 0) "
+        "ON CONFLICT(name) DO NOTHING;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare sesion");
     }
     sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
-    int version = 1;
+    sqlite3_bind_double(stmt, 2, vm->time_ms);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    rc = sqlite3_prepare_v2(vm->db,
+        "SELECT version FROM brains WHERE name=?1;",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare sesion");
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    int version = 0;
     if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
-        version = (int)sqlite3_column_int64(stmt, 0) + 1;
+        version = (int)sqlite3_column_int64(stmt, 0);
     }
     sqlite3_finalize(stmt);
 
@@ -1300,11 +1512,30 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         case VM_TX_COMMIT: {
             if (!vm->in_tx) return vm_fail(vm, "TX_COMMIT sin transaccion");
             if (vm->session_id != 0) {
-                char sql[128];
-                snprintf(sql, sizeof(sql),
-                         "UPDATE sessions SET version=version+1 WHERE id=%ld;",
-                         vm->session_id);
-                if (vm_exec_sql(vm, sql) != 0) return -1;
+                /* Optimista: solo avanza la version si sigue siendo la
+                 * leida al abrir; si otro proceso commiteo antes, abortar. */
+                sqlite3_stmt *stmt = NULL;
+                int rc = sqlite3_prepare_v2(vm->db,
+                    "UPDATE brains SET version=version+1 "
+                    "WHERE name=?1 AND version=?2;",
+                    -1, &stmt, NULL);
+                if (rc != VM_SQLITE_OK || stmt == NULL) {
+                    return vm_fail(vm, "sqlite: prepare version");
+                }
+                sqlite3_bind_text(stmt, 1, vm->session_brain, -1,
+                                  VM_SQLITE_TRANSIENT);
+                sqlite3_bind_double(stmt, 2, (double)vm->session_version);
+                rc = sqlite3_step(stmt);
+                long changed = (long)sqlite3_changes(vm->db);
+                sqlite3_finalize(stmt);
+                if (rc != VM_SQLITE_DONE) {
+                    return vm_fail(vm, "sqlite: version");
+                }
+                if (changed == 0) {
+                    vm_exec_sql(vm, "ROLLBACK;");
+                    vm->in_tx = 0;
+                    return vm_fail(vm, "conflicto de version optimista");
+                }
                 vm->session_version++;
             }
             if (vm_exec_sql(vm, "COMMIT;") != 0) return -1;
@@ -1447,6 +1678,32 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_push(vm, 1.0) != 0) return -1;
             break;
         }
+        case VM_MEM_RECALL_HYBRID: {
+            if (in->text == NULL) return vm_fail(vm, "MEM_RECALL_HYBRID sin texto");
+            long k = (long)in->num;
+            if (k <= 0 || k > 10000) {
+                return vm_fail(vm, "MEM_RECALL_HYBRID con limite invalido");
+            }
+            long found = 0;
+            if (vm_mem_recall_hybrid(vm, in->text, k, &found) != 0) return -1;
+            if (vm_push(vm, (double)found) != 0) return -1;
+            break;
+        }
+        case VM_MEM_REPLAY: {
+            long reinforced = 0;
+            if (vm_exec_count(vm,
+                    "UPDATE engrams SET score=MIN(1.0, score + 0.05 * "
+                    "(SELECT COUNT(*) FROM recalls "
+                    "WHERE recalls.engram_id=engrams.id)) "
+                    "WHERE id IN (SELECT engram_id FROM recalls "
+                    "WHERE engram_id IS NOT NULL);",
+                    &reinforced) != 0) {
+                return -1;
+            }
+            if (vm_audit2(vm, 0, 0, reinforced) != 0) return -1;
+            if (vm_push(vm, (double)reinforced) != 0) return -1;
+            break;
+        }
         default:
             return vm_fail(vm, "opcode desconocido");
         }
@@ -1494,6 +1751,8 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"NEW_SYNAPSE_BASIC", VM_NEW_SYNAPSE_BASIC},
     {"RUN_SCRIPT", VM_RUN_SCRIPT},
     {"MEM_LINK", VM_MEM_LINK},
+    {"MEM_RECALL_HYBRID", VM_MEM_RECALL_HYBRID},
+    {"MEM_REPLAY", VM_MEM_REPLAY},
 };
 
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
@@ -1544,8 +1803,8 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
             instr.op = op_found;
             instr.num = 0.0;
             instr.text = NULL;
-            if (op_found == VM_MEM_LIST) {
-                /* MEM_LIST "texto" k */
+            if (op_found == VM_MEM_LIST || op_found == VM_MEM_RECALL_HYBRID) {
+                /* MEM_LIST / MEM_RECALL_HYBRID "texto" k */
                 if (*arg != '"') { failed = 1; break; }
                 const char *closeq = strchr(arg + 1, '"');
                 if (closeq == NULL) { failed = 1; break; }

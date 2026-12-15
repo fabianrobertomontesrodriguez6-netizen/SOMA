@@ -458,6 +458,67 @@ static void test_vm_v2_ops(void)
     }
 }
 
+static void test_hybrid_replay_optimistic(void)
+{
+    char tmpl[] = "/tmp/soma_vm_hyb_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    double top = 0.0;
+
+    CHECK(run_text(vm, "PUSH_CONST 0.8\nMEM_STORE \"gato negro\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.8\nMEM_STORE \"perro blanco\"\nHALT\n") == 0);
+
+    /* Hibrida: encuentra ambos y empuja el conteo. */
+    CHECK(run_text(vm, "MEM_RECALL_HYBRID \"gato\" 2\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 2.0, 1e-12);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+
+    /* Replay: una recuperacion logueada (arriba) refuerza +0.05. */
+    CHECK(run_text(vm, "MEM_REPLAY\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK(top >= 1.0);
+    CHECK(run_text(vm, "POP\nHALT\nHALT\n") == 0);
+    CHECK(run_text(vm, "MEM_RECALL \"gato\"\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK(top > 0.8);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    vm_destroy(vm);
+
+    /* Optimista: A commitea y avanza la version; B, abierto antes,
+     * debe fallar al commitear con error de conflicto. */
+    Vm *va = vm_create(tmpl);
+    Vm *vb = vm_create(tmpl);
+    CHECK(va != NULL && vb != NULL);
+    if (va == NULL || vb == NULL) {
+        if (va != NULL) vm_destroy(va);
+        if (vb != NULL) vm_destroy(vb);
+        unlink(tmpl);
+        return;
+    }
+    CHECK(run_text(va, "SESSION_OPEN \"shared\"\nHALT\n") == 0);
+    CHECK(run_text(vb, "SESSION_OPEN \"shared\"\nHALT\n") == 0);
+    CHECK(run_text(va, "TX_BEGIN\nHALT\n") == 0);
+    CHECK(run_text(va, "PUSH_CONST 0.5\nMEM_STORE \"deA\"\nHALT\n") == 0);
+    CHECK(run_text(va, "TX_COMMIT\nHALT\n") == 0);
+    CHECK(run_text(vb, "TX_BEGIN\nHALT\n") == 0);
+    CHECK(run_text(vb, "PUSH_CONST 0.5\nMEM_STORE \"deB\"\nHALT\n") == 0);
+    CHECK(run_text(vb, "TX_COMMIT\nHALT\n") == -1);
+    CHECK(strstr(vm_error(vb), "conflicto") != NULL);
+    CHECK(run_text(va, "SESSION_CLOSE\nHALT\n") == 0);
+    CHECK(run_text(vb, "SESSION_CLOSE\nHALT\n") == 0);
+    vm_destroy(va);
+    vm_destroy(vb);
+    unlink(tmpl);
+}
+
 int main(void)
 {
     test_arithmetic();
@@ -468,6 +529,7 @@ int main(void)
     test_forget_consolidate_and_scripts();
     test_snapshot_session_tx_list();
     test_vm_v2_ops();
+    test_hybrid_replay_optimistic();
     test_bad_program();
 
     if (failures != 0) {
