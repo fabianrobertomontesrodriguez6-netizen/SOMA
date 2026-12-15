@@ -445,13 +445,25 @@ class Parser:
         if kw == "recordar":
             text = self._parse_string_value()
             saliencia = 0.5
+            tipo = None
             nxt = self._peek()
+            if nxt is not None and nxt.type == "IDENT" and nxt.value == "como":
+                self._consume("IDENT")
+                tipo_tok = self._expect("IDENT")
+                if tipo_tok.value not in (
+                        "episodica", "semantica", "procedimental",
+                        "asociativa", "identidad", "emocional"):
+                    raise SyntaxError(
+                        f"tipo de engrama no valido: {tipo_tok.value}",
+                        tipo_tok.line, tipo_tok.column)
+                tipo = tipo_tok.value
+                nxt = self._peek()
             if nxt is not None and nxt.type == "IDENT" and nxt.value == "saliencia":
                 self._consume("IDENT")
                 if self._peek() and self._peek().type == "EQ":
                     self._consume("EQ")
                 saliencia = self._parse_number_value()
-            return BodyStatement(kind=kw, text=text, value=saliencia)
+            return BodyStatement(kind=kw, text=text, value=saliencia, tipo=tipo)
         if kw == "recuperar_hibrido":
             text = self._parse_string_value()
             limite = 5.0

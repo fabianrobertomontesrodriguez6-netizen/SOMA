@@ -583,8 +583,16 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
         int rc = sqlite3_exec(vm->db,
             "CREATE TABLE IF NOT EXISTS engrams ("
             " id INTEGER PRIMARY KEY,"
-            " text TEXT NOT NULL,"
-            " score REAL NOT NULL);"
+            " text TEXT NOT NULL," /* contenido (nombre del prototipo) */
+            " score REAL NOT NULL," /* saliencia */
+            " brain_id TEXT NOT NULL DEFAULT 'default',"
+            " tipo TEXT NOT NULL DEFAULT 'episodica'"
+            "  CHECK (tipo IN ('episodica','semantica','procedimental',"
+            "                   'asociativa','identidad','emocional')),"
+            " procedencia TEXT,"
+            " veces_acceso INTEGER NOT NULL DEFAULT 0,"
+            " ultimo_acceso REAL,"
+            " creado_en REAL NOT NULL DEFAULT 0);"
             "CREATE TABLE IF NOT EXISTS scripts ("
             " id INTEGER PRIMARY KEY,"
             " name TEXT NOT NULL UNIQUE,"
@@ -788,6 +796,14 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 "ALTER TABLE snapshot_neurons ADD COLUMN multi_idend REAL DEFAULT 0.0;",
                 "ALTER TABLE snapshot_synapses ADD COLUMN active INTEGER DEFAULT 1;",
                 "ALTER TABLE snapshot_synapses ADD COLUMN nmda INTEGER DEFAULT 0;",
+                "ALTER TABLE engrams ADD COLUMN brain_id TEXT NOT NULL DEFAULT 'default';",
+                "ALTER TABLE engrams ADD COLUMN tipo TEXT NOT NULL DEFAULT 'episodica'"
+                " CHECK (tipo IN ('episodica','semantica','procedimental',"
+                "                 'asociativa','identidad','emocional'));",
+                "ALTER TABLE engrams ADD COLUMN procedencia TEXT;",
+                "ALTER TABLE engrams ADD COLUMN veces_acceso INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE engrams ADD COLUMN ultimo_acceso REAL;",
+                "ALTER TABLE engrams ADD COLUMN creado_en REAL NOT NULL DEFAULT 0;",
             };
             for (size_t i = 0; i < sizeof(migrations) / sizeof(migrations[0]); ++i) {
                 char *merr = NULL;
@@ -903,17 +919,42 @@ int vm_stack_top(const Vm *vm, double *out)
     return 0;
 }
 
-static int vm_mem_store(Vm *vm, const char *text, double score)
+static const char *const VM_ENGRAM_TIPOS[6] = {
+    "episodica", "semantica", "procedimental",
+    "asociativa", "identidad", "emocional"
+};
+
+static int vm_mem_store(Vm *vm, const char *text, double score,
+                        const char *tipo)
 {
+    char procedencia[64];
+    const char *proc = NULL;
+    if (vm->session_id != 0) {
+        snprintf(procedencia, sizeof(procedencia), "session:%ld",
+                 vm->session_id);
+        proc = procedencia;
+    }
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO engrams(text, score) VALUES(?1, ?2);",
+        "INSERT INTO engrams(text, score, brain_id, tipo, procedencia,"
+        " veces_acceso, creado_en) VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare INSERT");
     }
     sqlite3_bind_text(stmt, 1, text, -1, VM_SQLITE_TRANSIENT);
     sqlite3_bind_double(stmt, 2, score);
+    sqlite3_bind_text(stmt, 3,
+                      vm->session_brain != NULL ? vm->session_brain
+                                                : "default",
+                      -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, tipo, -1, VM_SQLITE_TRANSIENT);
+    if (proc != NULL) {
+        sqlite3_bind_text(stmt, 5, proc, -1, VM_SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 5);
+    }
+    sqlite3_bind_double(stmt, 6, vm->time_ms);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
@@ -923,6 +964,20 @@ static int vm_mem_store(Vm *vm, const char *text, double score)
         return vm_fail(vm, "sqlite: guardar vector");
     }
     return 0;
+}
+
+/* Contadores de acceso (ultimo_acceso/veces_acceso): best-effort. */
+static void vm_touch_engram(Vm *vm, long long id)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "UPDATE engrams SET veces_acceso=veces_acceso+1,"
+        " ultimo_acceso=?2 WHERE id=?1;", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return;
+    sqlite3_bind_double(stmt, 1, (double)id);
+    sqlite3_bind_double(stmt, 2, vm->time_ms);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
 }
 
 static int vm_mem_recall(Vm *vm, const char *query, double *out)
@@ -947,6 +1002,7 @@ static int vm_mem_recall(Vm *vm, const char *query, double *out)
         *out = -1.0; /* sin coincidencias */
     }
     sqlite3_finalize(stmt);
+    if (found_id >= 0) vm_touch_engram(vm, found_id);
 
     /* Log de recuperacion (procedencia, §5.5). */
     rc = sqlite3_prepare_v2(vm->db,
@@ -1312,6 +1368,7 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         -1, &log_stmt, NULL);
     for (long i = 0; i < to_print; ++i) {
         printf("%g\n", hits[i].hybrid);
+        vm_touch_engram(vm, hits[i].id);
         if (log_stmt != NULL) {
             sqlite3_bind_double(log_stmt, 1, (double)hits[i].id);
             sqlite3_bind_text(log_stmt, 2, query, -1, VM_SQLITE_TRANSIENT);
@@ -2792,11 +2849,20 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_push(vm, (double)vm->spike_counts[idx]) != 0) return -1;
             break;
         }
-        case VM_MEM_STORE:
+        case VM_MEM_STORE: {
             if (in->text == NULL) return vm_fail(vm, "MEM_STORE sin texto");
+            /* Operando opcional: codigo de tipo (0..5, ver VM_ENGRAM_TIPOS). */
+            long tipo_code = (long)in->num;
+            if (in->num != (double)tipo_code || tipo_code < 0 ||
+                tipo_code > 5) {
+                return vm_fail(vm, "MEM_STORE con tipo invalido");
+            }
             if (vm_pop(vm, &a) != 0) return -1;
-            if (vm_mem_store(vm, in->text, a) != 0) return -1;
+            if (vm_mem_store(vm, in->text, a, VM_ENGRAM_TIPOS[tipo_code]) != 0) {
+                return -1;
+            }
             break;
+        }
         case VM_MEM_RECALL:
             if (in->text == NULL) return vm_fail(vm, "MEM_RECALL sin texto");
             if (vm_mem_recall(vm, in->text, &a) != 0) return -1;
@@ -4225,6 +4291,10 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
                 memcpy(t, arg + 1, tlen);
                 t[tlen] = '\0';
                 instr.text = t;
+                if (op_found == VM_MEM_STORE) {
+                    /* Tipo opcional tras la cadena: MEM_STORE "txt" 2 */
+                    instr.num = strtod(closeq + 1, NULL);
+                }
             }
             if (*out_len == cap) {
                 size_t new_cap = (cap == 0) ? 32 : cap * 2;

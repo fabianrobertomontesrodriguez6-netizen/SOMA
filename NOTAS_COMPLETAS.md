@@ -29,7 +29,7 @@ Regla clave: empezar con un lenguaje pequeño que funcione, no uno ambicioso a m
 | **M1** — un cuerpo guarda y recupera episodios entre dos sesiones distintas | ✅hecho |
 | **M2** — red LIF con sinapsis (retardo + AMPA) validada contra el runtime C | ✅hecho: basic y chemical con retardo real, par estable en tests |
 | **M3** — consolidación, olvido y script recuperado ejecutado desde la BD | ✅hecho (corte): `MEM_FORGET`/`MEM_CONSOLIDATE` con auditoría, snapshot de red en SQL, sesiones/transacciones SQLite (conflicto al abrir y optimista al commitear), scripts en sandbox con procedencia (padre/autor) y replay muestreado; primitivas de cuerpo en `.soma` compilables a VM; falta embeddings semánticos reales/indexados de §5.5 y el esquema completo del Apéndice B |
-| **M4** — frontend Soma: lexer, parser, codegen C, `soma run` end-to-end | ✅hecho: 40 tests de frontend en `make test`; STDP pairwise cableado en el par chemical; VM espeja las 5 topologías y las dinámicas (triplet/BCM/homeostasis/poda) de la vía C; colecciones/comparaciones/globales de §4.7 y monitor `record` en ambas vías |
+| **M4** — frontend Soma: lexer, parser, codegen C, `soma run` end-to-end | ✅hecho: 41 tests de frontend en `make test`; STDP pairwise cableado en el par chemical; VM espeja las 5 topologías y las dinámicas (triplet/BCM/homeostasis/poda) de la vía C; colecciones/comparaciones/globales de §4.7 y monitor `record` en ambas vías |
 | **M5** — network + benchmark 1000 neuronas con STDP | ✅hecho: `sim_run_network` + CLI `network` + codegen de red; `make bench`: 1000 neuronas, 1 s biológico en 0.65 s de CPU (actividad esparsa); balance E/I con heterogeneidad e inhibición rápida (preset CV-ISI 0.90, sync 3.5) |
 
 Tensión central: productividad (Python) vs. eficiencia (C++/Rust).

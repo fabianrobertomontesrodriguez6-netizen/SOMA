@@ -62,12 +62,14 @@ class BodyStatement:
     value: numero principal (pasos, indice, cantidad, saliencia, id)
     value2: numero secundario (cantidad en excitar, limite en recuperar)
     block: sentencias hijas (solo en_transaccion)
+    tipo: tipo de engrama (solo recordar: episodica/semantica/...)
     """
     kind: str
     text: Optional[str] = None
     value: Optional[float] = None
     value2: Optional[float] = None
     block: List["BodyStatement"] = field(default_factory=list)
+    tipo: Optional[str] = None
 
 
 @dataclass

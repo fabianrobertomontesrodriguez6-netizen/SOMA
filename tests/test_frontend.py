@@ -347,6 +347,29 @@ class TestVmCodegen(unittest.TestCase):
             "neuron LIF { i_ext: 250pA }\nreplay limite = 3\n")
         self.assertIn("MEM_REPLAY 3.0", text)
 
+    def test_recordar_como_tipo_parses_and_compiles(self):
+        from src.soma.vm_codegen import soma_vm_text
+        from src.soma.parser import SyntaxError as SomaSyntaxError
+
+        prog = parse_soma(
+            "neuron LIF { i_ext: 250pA }\n"
+            'recordar "clave" como procedimental saliencia = 0.8\n')
+        self.assertEqual(prog.body[0].tipo, "procedimental")
+        self.assertEqual(prog.body[0].value, 0.8)
+        text = soma_vm_text(
+            "neuron LIF { i_ext: 250pA }\n"
+            'recordar "clave" como procedimental saliencia = 0.8\n')
+        self.assertIn('MEM_STORE "clave" 2.0', text)
+        # Sin "como" sigue compilando el MEM_STORE clasico.
+        text2 = soma_vm_text(
+            "neuron LIF { i_ext: 250pA }\nrecordar \"clave\"\n")
+        self.assertIn('MEM_STORE "clave"', text2)
+        self.assertNotIn('MEM_STORE "clave" 0.0', text2)
+        with self.assertRaises(SomaSyntaxError):
+            parse_soma(
+                "neuron LIF { i_ext: 250pA }\n"
+                'recordar "clave" como inventado\n')
+
     def test_vmrun_network_matches_c_path(self):
         # La VM replica la generacion de sim_run_network (semilla 1):
         # mismos conteos por neurona que `soma run` (9/9/18, total 36).

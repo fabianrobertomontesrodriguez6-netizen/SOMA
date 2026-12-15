@@ -1152,6 +1152,52 @@ static void test_vm_call_locals_builtins(void)
     }
 }
 
+static void test_vm_engram_metadata(void)
+{
+    char tmpl[] = "/tmp/soma_vm_meta_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+
+    /* Con sesion abierta: brain_id/procedencia del cuerpo, tipo dado. */
+    CHECK(run_text(vm, "SESSION_OPEN \"cuerpo1\"\nHALT\n") == 0);
+    CHECK(run_text(vm,
+        "PUSH_CONST 0.9\nMEM_STORE \"uno\" 2\nHALT\n") == 0);
+    CHECK(run_text(vm, "SESSION_CLOSE\nHALT\n") == 0);
+    /* Sin sesion: defecto episodica/default, sin procedencia. */
+    CHECK(run_text(vm,
+        "PUSH_CONST 0.5\nMEM_STORE \"dos\"\nHALT\n") == 0);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM engrams WHERE tipo='procedimental'"
+        " AND brain_id='cuerpo1';") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM engrams WHERE tipo='episodica'"
+        " AND brain_id='default' AND procedencia IS NULL;") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM engrams WHERE procedencia LIKE 'session:%';")
+        == 1);
+
+    /* Tipo fuera de rango: error, no crash. */
+    CHECK(run_text(vm,
+        "PUSH_CONST 0.5\nMEM_STORE \"mal\" 9\nHALT\n") == -1);
+
+    /* Cada recuperacion incrementa veces_acceso. */
+    CHECK(run_text(vm, "MEM_RECALL \"uno\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "POP\nMEM_RECALL \"uno\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM engrams WHERE text='uno'"
+        " AND veces_acceso>=2;") == 1);
+    vm_destroy(vm);
+    unlink(tmpl);
+}
+
 int main(void)
 {
     test_arithmetic();
@@ -1170,6 +1216,7 @@ int main(void)
     test_vm_collections_globals_ops();
     test_vm_voltage_record_tick();
     test_vm_call_locals_builtins();
+    test_vm_engram_metadata();
     test_bad_program();
 
     if (failures != 0) {

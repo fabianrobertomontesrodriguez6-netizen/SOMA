@@ -289,7 +289,16 @@ def _emit_body(lines, statements):
             lines.append("PRINT")
         elif kind == "recordar":
             lines.append(f"PUSH_CONST {_num(stmt.value)}")
-            lines.append(f"MEM_STORE {_quoted(stmt.text)}")
+            if stmt.tipo is None:
+                lines.append(f"MEM_STORE {_quoted(stmt.text)}")
+            else:
+                tipo_codes = {"episodica": 0, "semantica": 1,
+                              "procedimental": 2, "asociativa": 3,
+                              "identidad": 4, "emocional": 5}
+                if stmt.tipo not in tipo_codes:
+                    raise ValueError(f"tipo de engrama no valido: {stmt.tipo!r}")
+                lines.append(
+                    f"MEM_STORE {_quoted(stmt.text)} {_num(float(tipo_codes[stmt.tipo]))}")
         elif kind == "recuperar":
             if stmt.value2 is None:
                 lines.append(f"MEM_RECALL {_quoted(stmt.text)}")

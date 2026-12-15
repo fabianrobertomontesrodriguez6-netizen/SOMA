@@ -31,7 +31,10 @@ extern "C" {
  *   DUP / SWAP       -> duplica / intercambia el tope de la pila
  *   JUMP k           -> pc = k (indice de instruccion)
  *   JUMP_IF_FALSE k  -> pop; si es 0, pc = k
- *   MEM_STORE "txt"  -> pop score, INSERT INTO engrams(text, score)
+ *   MEM_STORE "txt" [tipo] -> pop score, INSERT en engrams con
+ *                        brain_id (sesion actual o 'default'), tipo
+ *                        (0 episodica .. 5 emocional; defecto 0) y
+ *                        procedencia de sesion si la hay
  *   MEM_RECALL "txt" -> push(score del engrama mas reciente cuyo texto
  *                       contiene txt, o -1 si no hay ninguno)
  *   MEM_FORGET       -> pop umbral, DELETE engrams score<umbral,
