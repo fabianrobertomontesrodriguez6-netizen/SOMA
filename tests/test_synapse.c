@@ -1089,6 +1089,54 @@ static void test_correlated_noise(void)
     fclose(f);
 }
 
+static void test_solver_pair_network(void)
+{
+    /* Par con RK4 (corriente congelada por paso): corre y dispara. */
+    PairConfig pcfg;
+    pair_config_default(&pcfg);
+    pcfg.solver = SOMA_SOLVER_RK4;
+    PairResult pres;
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_pair(f, &pcfg, &pres) == 0);
+    fclose(f);
+    CHECK(pres.pre_spikes == 4);
+    CHECK(pres.post_spikes > 0);
+
+    /* Red con midpoint: determinista y con spikes. */
+    NetworkConfig ncfg;
+    network_config_default(&ncfg);
+    ncfg.n_neurons = 50;
+    ncfg.duration_ms = 100.0;
+    ncfg.dt_ms = 0.1;
+    ncfg.solver = SOMA_SOLVER_MIDPOINT;
+    NetworkResult nres1;
+    NetworkResult nres2;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &ncfg, &nres1) == 0);
+    fclose(f);
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &ncfg, &nres2) == 0);
+    fclose(f);
+    CHECK(nres1.total_spikes == nres2.total_spikes);
+    CHECK(nres1.total_spikes > 0);
+
+    /* Solver invalido en red: configuracion rechazada. */
+    NetworkConfig bad = ncfg;
+    bad.solver = 99;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    NetworkResult dummy;
+    CHECK(sim_run_network(f, &bad, &dummy) != 0);
+    fclose(f);
+}
+
 int main(void)
 {
     test_lif_integrate_i();
@@ -1107,6 +1155,7 @@ int main(void)
     test_topologies_counts();
     test_homeostasis_and_pruning();
     test_correlated_noise();
+    test_solver_pair_network();
     test_pair_basic_delayed();
     test_pair_chemical_delayed();
 

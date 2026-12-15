@@ -100,9 +100,10 @@ diff antes de commitearlo; `make test` no lo necesita.
   `bytecode`/`aprobado`/`recalls.session_id` según arriba.
 - Modelo semántico propio empaquetado (hoy el embedder externo hay que
   aportarlo por `SOMA_EMBED_CMD`).
-- Solver: `midpoint`/`rk4` verdaderos solo en neurona única LIF vía C
-  (`sim_run_lif_ex2`); en par/red/VM se rechazan explícitos (Euler).
-  RK4 con corrientes variables por etapa (par/red) sigue pendiente.
+- Solver: `midpoint`/`rk4` verdaderos en neurona única LIF vía C
+  (`sim_run_lif_ex2`) y en par/red con la corriente sináptica
+  congelada por paso (`sim_lif_step`); la VM sigue exigiendo Euler.
+  RK4 por etapas con corrientes variables dentro del paso pendiente.
 - Sin hardware/librerías en esta máquina: GPU/Loihi/SpiNNaker, HDF5.
 - Envío del paper al workshop (PDF y vídeo ya existen) y rellenar
   autor/director/institución en la TESIS.

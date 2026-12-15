@@ -6,6 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Paso LIF con solver: la corriente (sinaptica incluida) se congela
+ * durante el paso; midpoint/RK4 integran la neurona con esa corriente. */
+static void sim_lif_step(LIF *n, double dt, double i_total, int solver)
+{
+    switch (solver) {
+    case SOMA_SOLVER_MIDPOINT:
+        lif_integrate_midpoint_i(n, dt, i_total);
+        break;
+    case SOMA_SOLVER_RK4:
+        lif_integrate_rk4_i(n, dt, i_total);
+        break;
+    default:
+        lif_integrate_i(n, dt, i_total);
+        break;
+    }
+}
+
 static long sim_steps(double duration_ms, double dt_ms)
 {
     return (long)(duration_ms / dt_ms + 0.5);
@@ -227,6 +244,7 @@ void pair_config_default(PairConfig *cfg)
     cfg->synapse_kind = SOMA_SYNAPSE_CHEMICAL;
     cfg->dopamine = 1.0;
     cfg->plasticity_mode = SOMA_PLASTICITY_PAIRWISE;
+    cfg->solver = SOMA_SOLVER_EULER;
 }
 
 static void write_pair_row(FILE *out, double t, const LIF *pre, const LIF *post,
@@ -269,7 +287,8 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
         (cfg->tau_rise_ms <= 0.0 || cfg->tau_decay_ms <= cfg->tau_rise_ms)) {
         return -1;
     }
-    if (cfg->plasticity_mode < 0 || cfg->plasticity_mode > 2) {
+    if (cfg->plasticity_mode < 0 || cfg->plasticity_mode > 2 ||
+        cfg->solver < SOMA_SOLVER_EULER || cfg->solver > SOMA_SOLVER_RK4) {
         return -1;
     }
     if (cfg->pre_params.tau_m <= 0.0 || cfg->pre_params.r_m <= 0.0 ||
@@ -311,8 +330,8 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
             double t = (double)k * cfg->dt_ms;
             double i_gap_post = cfg->conductance_ns * (pre.v - post.v);
             double i_gap_pre = -i_gap_post;
-            lif_integrate_i(&pre, cfg->dt_ms, cfg->pre_i_ext + i_gap_pre);
-            lif_integrate_i(&post, cfg->dt_ms, cfg->post_i_ext + i_gap_post);
+            sim_lif_step(&pre, cfg->dt_ms, cfg->pre_i_ext + i_gap_pre, cfg->solver);
+            sim_lif_step(&post, cfg->dt_ms, cfg->post_i_ext + i_gap_post, cfg->solver);
             int pre_spike = lif_check_spike(&pre, t);
             int post_spike = lif_check_spike(&post, t);
             if (pre_spike) {
@@ -353,8 +372,8 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
             double i_syn = synapse_current_pa(delivered_g, cfg->reversal_mv, post.v);
 
             /* 4. Integrar neuronas. */
-            lif_integrate_i(&pre, cfg->dt_ms, cfg->pre_i_ext);
-            lif_integrate_i(&post, cfg->dt_ms, cfg->post_i_ext + i_syn);
+            sim_lif_step(&pre, cfg->dt_ms, cfg->pre_i_ext, cfg->solver);
+            sim_lif_step(&post, cfg->dt_ms, cfg->post_i_ext + i_syn, cfg->solver);
 
             /* 5. Registrar spike post. El pre ya se conto al programar
              * la entrega (paso 1); no volver a contarlo aqui. */
@@ -416,8 +435,8 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
 
             /* 2. Integrar neuronas. */
             double i_syn = chemical_current_pa(&chem, post.v);
-            lif_integrate_i(&pre, cfg->dt_ms, cfg->pre_i_ext);
-            lif_integrate_i(&post, cfg->dt_ms, cfg->post_i_ext + i_syn);
+            sim_lif_step(&pre, cfg->dt_ms, cfg->pre_i_ext, cfg->solver);
+            sim_lif_step(&post, cfg->dt_ms, cfg->post_i_ext + i_syn, cfg->solver);
 
             /* 3. Registrar spikes. */
             int pre_spike = lif_check_spike(&pre, t);
@@ -507,6 +526,7 @@ void network_config_default(NetworkConfig *cfg)
     cfg->tau_decay_ms = 5.0;
     cfg->dopamine = 1.0;
     cfg->plasticity_mode = SOMA_PLASTICITY_PAIRWISE;
+    cfg->solver = SOMA_SOLVER_EULER;
     cfg->topology = SOMA_TOPOLOGY_RANDOM;
     cfg->topo_param = 0.0;
     cfg->homeo_target_hz = 0.0;
@@ -647,6 +667,7 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
         cfg->record_idx < -1 || cfg->record_idx >= cfg->n_neurons ||
         cfg->topology < 0 || cfg->topology > 4 ||
         cfg->plasticity_mode < 0 || cfg->plasticity_mode > 2 ||
+        cfg->solver < SOMA_SOLVER_EULER || cfg->solver > SOMA_SOLVER_RK4 ||
         cfg->connect_prob < 0.0 || cfg->connect_prob > 1.0) {
         return -1;
     }
@@ -1081,7 +1102,7 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
                 theta_arr[i] += (cfg->dt_ms / 1000.0) *
                                 (post_act[i] * post_act[i] - theta_arr[i]);
             }
-            lif_integrate_i(&neurons[i], cfg->dt_ms, i_total);
+            sim_lif_step(&neurons[i], cfg->dt_ms, i_total, cfg->solver);
             if (lif_check_spike(&neurons[i], t)) {
                 spiked[i] = 1;
                 spike_list[n_spiked++] = i;

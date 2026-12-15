@@ -22,7 +22,8 @@ int sim_run_izh(FILE *out, Izhikevich *n, double duration_ms, double dt_ms);
 int sim_run_lif_ex(FILE *out, LIF *n, double duration_ms, double dt_ms,
                    int spikes_only);
 
-/* Solver de integracion para neurona unica (launch.solver). */
+/* Solver de integracion (launch.solver): en par/red se aplica a las
+ * neuronas LIF con la corriente sinaptica congelada por paso. */
 enum {
     SOMA_SOLVER_EULER = 0,
     SOMA_SOLVER_MIDPOINT = 1,
@@ -96,6 +97,7 @@ typedef struct {
     int synapse_kind; /* SynapseKind */
     double dopamine;      /* factor modulador del STDP (defecto 1) */
     int plasticity_mode;  /* SOMA_PLASTICITY_* */
+    int solver;           /* SOMA_SOLVER_* (defecto Euler) */
 } PairConfig;
 
 typedef struct {
@@ -159,6 +161,7 @@ typedef struct {
     LIFParams lif_params;  /* base por neurona (tau_m se escala con tau_spread) */
     double dopamine;       /* factor modulador del STDP (defecto 1) */
     int plasticity_mode;   /* SOMA_PLASTICITY_* */
+    int solver;            /* SOMA_SOLVER_* (defecto Euler) */
     int topology;          /* SOMA_TOPOLOGY_* */
     double topo_param;     /* sigma (spatial) / beta (smallworld) /
                               m (scalefree) / capas (layered); <=0 = defecto */

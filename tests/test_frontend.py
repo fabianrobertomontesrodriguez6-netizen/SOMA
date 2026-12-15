@@ -242,7 +242,7 @@ class TestSomaRun(unittest.TestCase):
         self.assertEqual(result.returncode, 0,
                          result.stdout + result.stderr)
         self.assertIn("LIF: 4 spikes", result.stdout)
-        # Midpoint en un par: rechazo explicito (antes era Euler silencioso).
+        # Midpoint en un par: corre con corriente congelada por paso.
         text2 = read_example("example3_two_basic.soma").replace(
             "dt 0.1", "dt 0.1 solver midpoint")
         with tempfile.NamedTemporaryFile(
@@ -253,9 +253,9 @@ class TestSomaRun(unittest.TestCase):
             result2, _ = run_soma_cli("run", path2)
         finally:
             Path(path2).unlink(missing_ok=True)
-        self.assertEqual(result2.returncode, 1)
-        self.assertIn("solo soportado en neurona unica LIF",
-                      result2.stdout + result2.stderr)
+        self.assertEqual(result2.returncode, 0,
+                         result2.stdout + result2.stderr)
+        self.assertIn("pre 4 spikes, post 4 spikes", result2.stdout)
 
     def test_run_with_body_is_rejected_in_c_path(self):
         result, _ = run_soma_cli("run", str(EXAMPLES / "vm_body_demo.soma"))

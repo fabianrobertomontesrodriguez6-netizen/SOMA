@@ -434,6 +434,15 @@ static int cmd_multi(int argc, char **argv)
     return finish_output(out, to_stdout, spikes, "Multi2", duration, dt, out_path);
 }
 
+static int parse_solver_arg(const char *text, int *out)
+{
+    if (strcmp(text, "euler") == 0) *out = SOMA_SOLVER_EULER;
+    else if (strcmp(text, "midpoint") == 0) *out = SOMA_SOLVER_MIDPOINT;
+    else if (strcmp(text, "rk4") == 0) *out = SOMA_SOLVER_RK4;
+    else return -1;
+    return 0;
+}
+
 static int cmd_two(int argc, char **argv)
 {
     PairConfig cfg;
@@ -516,6 +525,13 @@ static int cmd_two(int argc, char **argv)
             else if (strcmp(pl, "triplet") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_TRIPLET;
             else if (strcmp(pl, "bcm") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_BCM;
             else { fprintf(stderr, "error: --plasticity debe ser 'pairwise', 'triplet' o 'bcm'\n"); return 2; }
+        } else if (strcmp(arg, "--solver") == 0) {
+            const char *sv = 0;
+            if (next_string(argc, argv, &i, arg, &sv) != 0) return 2;
+            if (parse_solver_arg(sv, &cfg.solver) != 0) {
+                fprintf(stderr, "error: --solver debe ser 'euler', 'midpoint' o 'rk4'\n");
+                return 2;
+            }
         } else if (strcmp(arg, "--spikes") == 0) {
             spikes_only = 1;
         } else if (strcmp(arg, "--out") == 0) {
@@ -691,6 +707,13 @@ static int cmd_network(int argc, char **argv)
             else if (strcmp(pl, "triplet") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_TRIPLET;
             else if (strcmp(pl, "bcm") == 0) cfg.plasticity_mode = SOMA_PLASTICITY_BCM;
             else { fprintf(stderr, "error: --plasticity debe ser 'pairwise', 'triplet' o 'bcm'\n"); return 2; }
+        } else if (strcmp(arg, "--solver") == 0) {
+            const char *sv = 0;
+            if (next_string(argc, argv, &i, arg, &sv) != 0) return 2;
+            if (parse_solver_arg(sv, &cfg.solver) != 0) {
+                fprintf(stderr, "error: --solver debe ser 'euler', 'midpoint' o 'rk4'\n");
+                return 2;
+            }
         } else if (strcmp(arg, "--topology") == 0) {
             const char *topo = 0;
             if (next_string(argc, argv, &i, arg, &topo) != 0) return 2;

@@ -26,6 +26,12 @@ _PLASTICITY_CONST = {
     "bcm": "SOMA_PLASTICITY_BCM",
 }
 
+_SOLVER_CONST = {
+    "euler": "SOMA_SOLVER_EULER",
+    "midpoint": "SOMA_SOLVER_MIDPOINT",
+    "rk4": "SOMA_SOLVER_RK4",
+}
+
 _TOPOLOGY_CONST = {
     "random": "SOMA_TOPOLOGY_RANDOM",
     "spatial": "SOMA_TOPOLOGY_SPATIAL",
@@ -338,6 +344,8 @@ class CodegenC:
             f"    cfg.dopamine = {_c_double(sp.get('dopamine', 1.0))};")
         lines.append(
             f"    cfg.plasticity_mode = {_plasticity_const(sp)};")
+        lines.append(
+            "    cfg.solver = " + _SOLVER_CONST[self.program.launch.solver] + ";")
         self._open_output(lines)
         lines += [
             "    PairResult res;",
@@ -422,6 +430,7 @@ class CodegenC:
             f"    cfg.prune_period_steps = {int(sp.get('prune_period', 0))};",
             f"    cfg.prune_w_threshold = {_c_double(sp.get('prune_w_threshold', 0.05))};",
             f"    cfg.record_idx = {self.program.launch.record if self.program.launch.record is not None else -1};",
+            "    cfg.solver = " + _SOLVER_CONST[self.program.launch.solver] + ";",
             f"    cfg.noise_sigma_pa = {_c_double(sp.get('noise_sigma', 0.0))};",
             f"    cfg.corr_noise_frac = {_c_double(sp.get('corr_noise_frac', 0.0))};",
             f"    cfg.adapt_step_pa = {_c_double(sp.get('adapt_step', 0.0))};",
@@ -464,22 +473,10 @@ class CodegenC:
                 f"solver no soportado en la via C: {program.launch.solver!r} "
                 "(usa euler, midpoint o rk4)"
             )
-        if program.launch.solver != "euler":
-            # midpoint/RK4 verdaderos solo en neurona unica LIF (corriente
-            # constante por paso); en par/red la corriente varia dentro
-            # del paso y exigirian etapas sinapticas: se rechaza explicito
-            # en vez de integrar Euler en silencio como antes.
-            single_lif = (
-                not program.networks
-                and len(program.neurons) == 1
-                and not program.synapses
-                and program.neurons[0].type == NeuronType.LIF
-            )
-            if not single_lif:
-                raise ValueError(
-                    f"solver {program.launch.solver!r} solo soportado en "
-                    "neurona unica LIF (usa euler en par/red)"
-                )
+        # midpoint/RK4: verdaderos en neurona unica LIF; en par/red se
+        # aplican a las neuronas LIF con la corriente sinaptica
+        # congelada por paso (metodo definido en sim.h). La VM sigue
+        # exigiendo euler (rechazo explicito alli).
         if program.launch.mode not in ("full", "spikes"):
             raise ValueError(
                 f"mode no soportado en launch: {program.launch.mode!r} "
