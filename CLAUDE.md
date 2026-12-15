@@ -107,12 +107,19 @@ diff antes de commitearlo; `make test` no lo necesita.
   `bytecode`/`aprobado`/`recalls.session_id` según arriba.
 - Modelo semántico propio empaquetado (hoy el embedder externo hay que
   aportarlo por `SOMA_EMBED_CMD`).
-- **LLM nativo en Soma (futuro, no para ahora)**: un modelo de lenguaje
+- **LM nativo en Soma (futuro, no para ahora)**: un modelo de lenguaje
   escrito *en el propio lenguaje* (programas `.soma` con cuerpos
   neuronales que aprenden en línea), no un driver de Python que maneje
-  la VM desde fuera. Requiere antes que el lenguaje tenga casi todo el
-  stack: bucles y variables en el frontend de cuerpo, E/S de texto
-  tokenizado en el lenguaje, tareas de aprendizaje con recompensa
+  la VM desde fuera. Objetivo declarado por el usuario: aprender y
+  mejorar **con las interacciones** (sin preentrenar con datasets
+  gigantescos ni consumir recursos masivos; corre en CPU modesta),
+  con **memoria persistente recuperable por relevancia** (SQL/vec0/
+  FTS) en vez de depender de una ventana de contexto finita, y con
+  **voz como interfaz** (escuchar por micrófono y hablar, vía STT/TTS
+  externos como primitivas del lenguaje) en vez de que generar tokens
+  sea el fin. Requiere antes que el lenguaje tenga casi todo el
+  stack: bucles y variables en el frontend de cuerpo, E/S de voz/
+  texto en el lenguaje, tareas de aprendizaje con recompensa
   expresables en `.soma`, y sinaptogénesis (altas estructurales).
   Un prototipo reservoir+Python se descartó por no cumplir esto.
 - **Crecimiento desarrollista (visión del lenguaje)**: que el cuerpo
