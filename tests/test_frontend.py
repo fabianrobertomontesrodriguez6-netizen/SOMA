@@ -370,6 +370,51 @@ class TestVmCodegen(unittest.TestCase):
                 "neuron LIF { i_ext: 250pA }\n"
                 'recordar "clave" como inventado\n')
 
+    def test_vmrun_external_embedder_semantic_match(self):
+        # Embedder externo del operador (SOMA_EMBED_CMD): mapea
+        # gato/felino al mismo eje -> la consulta "felino" casa con el
+        # documento "gato duerme" con coseno 1 (score 0.7 sin hit).
+        script = (
+            "import sys\n"
+            "text = sys.stdin.read().lower()\n"
+            "v = [0.0] * 64\n"
+            "if any(w in text for w in ('gato', 'felino')):\n"
+            "    v[0] = 1.0\n"
+            "if any(w in text for w in ('perro', 'can')):\n"
+            "    v[1] = 1.0\n"
+            "if v[0] == 0 and v[1] == 0:\n"
+            "    v[2] = 1.0\n"
+            "print(' '.join(repr(x) for x in v))\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".py", delete=False) as f:
+            f.write(script)
+            script_path = f.name
+        prog = ("neuron LIF { i_ext: 250pA }\n"
+                'recordar "gato duerme" saliencia = 0.9\n'
+                'recuperar_hibrido "felino" limite = 1\n')
+        old = os.environ.get("SOMA_EMBED_CMD")
+        try:
+            os.environ["SOMA_EMBED_CMD"] = f"{sys.executable} {script_path}"
+            result, _ = self._run_text("vmrun", prog)
+            self.assertEqual(result.returncode, 0,
+                             result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip().splitlines(),
+                             ["0.7", "1"])
+            # Comando inexistente: cae al hashing interno sin romper.
+            os.environ["SOMA_EMBED_CMD"] = "/nonexistent-xyz-embed"
+            result2, _ = self._run_text("vmrun", prog)
+            self.assertEqual(result2.returncode, 0,
+                             result2.stdout + result2.stderr)
+            self.assertGreaterEqual(
+                float(result2.stdout.strip().splitlines()[0]), 0.0)
+        finally:
+            Path(script_path).unlink(missing_ok=True)
+            if old is None:
+                os.environ.pop("SOMA_EMBED_CMD", None)
+            else:
+                os.environ["SOMA_EMBED_CMD"] = old
+
     def test_vmrun_network_matches_c_path(self):
         # La VM replica la generacion de sim_run_network (semilla 1):
         # mismos conteos por neurona que `soma run` (9/9/18, total 36).

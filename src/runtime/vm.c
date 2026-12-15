@@ -282,9 +282,86 @@ static unsigned long long vm_fnv1a_str(const char *text)
     return h;
 }
 
+/* Embedder externo opcional (§5.3, interfaz Embedder): si la variable
+ * de entorno SOMA_EMBED_CMD apunta a un comando del operador, se le
+ * pasa el texto por stdin y debe devolver VM_EMB_DIM floats separados
+ * por espacios en stdout. Cualquier fallo (comando ausente, salida
+ * invalida) cae al hashing interno. Es configuracion de confianza del
+ * operador (se ejecuta via /bin/sh -c); un script recuperado no la
+ * controla. Coste: un fork+exec por vector (aceptable en prototipo;
+ * el backfill de una BD grande con embedder externo es lento). */
+static int vm_embed_external(const char *text, float out[VM_EMB_DIM])
+{
+    const char *cmd = getenv("SOMA_EMBED_CMD");
+    if (cmd == NULL || *cmd == '\0') return -1;
+    int inpipe[2];
+    int outpipe[2];
+    if (pipe(inpipe) != 0 || pipe(outpipe) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(inpipe[0], STDIN_FILENO);
+        dup2(outpipe[1], STDOUT_FILENO);
+        close(inpipe[0]);
+        close(inpipe[1]);
+        close(outpipe[0]);
+        close(outpipe[1]);
+        execlp("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) {
+        close(inpipe[0]);
+        close(inpipe[1]);
+        close(outpipe[0]);
+        close(outpipe[1]);
+        return -1;
+    }
+    close(inpipe[0]);
+    close(outpipe[1]);
+    signal(SIGPIPE, SIG_IGN);
+    size_t len = strlen(text);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(inpipe[1], text + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    close(inpipe[1]);
+    char buf[8192];
+    size_t total = 0;
+    ssize_t r;
+    while (total < sizeof(buf) - 1 &&
+           (r = read(outpipe[0], buf + total, sizeof(buf) - 1 - total)) > 0) {
+        total += (size_t)r;
+    }
+    close(outpipe[0]);
+    buf[total] = '\0';
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        return -1;
+    }
+    char *p = buf;
+    double vals[VM_EMB_DIM];
+    for (int i = 0; i < VM_EMB_DIM; ++i) {
+        char *end = NULL;
+        vals[i] = strtod(p, &end);
+        if (end == p) return -1;
+        p = end;
+    }
+    double norm = 0.0;
+    for (int i = 0; i < VM_EMB_DIM; ++i) norm += vals[i] * vals[i];
+    norm = sqrt(norm);
+    if (norm <= 0.0) return -1;
+    for (int i = 0; i < VM_EMB_DIM; ++i) {
+        out[i] = (float)(vals[i] / norm);
+    }
+    return 0;
+}
+
 static void vm_embed_text(const char *text, float out[VM_EMB_DIM])
 {
     memset(out, 0, sizeof(float) * VM_EMB_DIM);
+    if (vm_embed_external(text, out) == 0) return;
     unsigned long long h = 1469598103934665603ULL;
     int in_token = 0;
     int tok_len = 0;
@@ -592,7 +669,11 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " procedencia TEXT,"
             " veces_acceso INTEGER NOT NULL DEFAULT 0,"
             " ultimo_acceso REAL,"
-            " creado_en REAL NOT NULL DEFAULT 0);"
+            " creado_en REAL NOT NULL DEFAULT 0,"
+            /* Nombres literales del diseño como columnas generadas
+             * (alias de lectura sobre text/score del prototipo). */
+            " contenido TEXT GENERATED ALWAYS AS (text) VIRTUAL,"
+            " saliencia REAL GENERATED ALWAYS AS (score) VIRTUAL);"
             "CREATE TABLE IF NOT EXISTS scripts ("
             " id INTEGER PRIMARY KEY,"
             " name TEXT NOT NULL UNIQUE,"
@@ -641,7 +722,14 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             "CREATE TABLE IF NOT EXISTS sessions ("
             " id INTEGER PRIMARY KEY, brain TEXT NOT NULL,"
             " version INTEGER NOT NULL, opened_ms REAL NOT NULL,"
-            " closed INTEGER NOT NULL DEFAULT 0);"
+            " closed INTEGER NOT NULL DEFAULT 0,"
+            /* Forma literal del diseño como alias generados. */
+            " brain_id TEXT GENERATED ALWAYS AS (brain) VIRTUAL,"
+            " session_id TEXT GENERATED ALWAYS AS (CAST(id AS TEXT))"
+            "  VIRTUAL,"
+            " estado TEXT GENERATED ALWAYS AS"
+            "  (CASE WHEN closed=1 THEN 'cerrada' ELSE 'abierta' END)"
+            "  VIRTUAL);"
             "CREATE TABLE IF NOT EXISTS script_versions ("
             " id INTEGER PRIMARY KEY, name TEXT NOT NULL,"
             " version INTEGER NOT NULL, body TEXT NOT NULL,"
@@ -804,6 +892,11 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 "ALTER TABLE engrams ADD COLUMN veces_acceso INTEGER NOT NULL DEFAULT 0;",
                 "ALTER TABLE engrams ADD COLUMN ultimo_acceso REAL;",
                 "ALTER TABLE engrams ADD COLUMN creado_en REAL NOT NULL DEFAULT 0;",
+                "ALTER TABLE engrams ADD COLUMN contenido TEXT GENERATED ALWAYS AS (text) VIRTUAL;",
+                "ALTER TABLE engrams ADD COLUMN saliencia REAL GENERATED ALWAYS AS (score) VIRTUAL;",
+                "ALTER TABLE sessions ADD COLUMN brain_id TEXT GENERATED ALWAYS AS (brain) VIRTUAL;",
+                "ALTER TABLE sessions ADD COLUMN session_id TEXT GENERATED ALWAYS AS (CAST(id AS TEXT)) VIRTUAL;",
+                "ALTER TABLE sessions ADD COLUMN estado TEXT GENERATED ALWAYS AS (CASE WHEN closed=1 THEN 'cerrada' ELSE 'abierta' END) VIRTUAL;",
             };
             for (size_t i = 0; i < sizeof(migrations) / sizeof(migrations[0]); ++i) {
                 char *merr = NULL;

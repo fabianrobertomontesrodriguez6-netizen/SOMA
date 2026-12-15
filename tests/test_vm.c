@@ -1194,6 +1194,16 @@ static void test_vm_engram_metadata(void)
     CHECK(query_count(tmpl,
         "SELECT COUNT(*) FROM engrams WHERE text='uno'"
         " AND veces_acceso>=2;") == 1);
+    /* Alias literales del Apendice B (columnas generadas). */
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM engrams WHERE contenido='uno';") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM engrams WHERE saliencia>0.8;") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM sessions WHERE brain_id='cuerpo1'"
+        " AND estado='cerrada';") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM sessions WHERE session_id='1';") == 1);
     vm_destroy(vm);
     unlink(tmpl);
 }
