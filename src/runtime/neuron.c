@@ -30,6 +30,31 @@ void lif_integrate_i(LIF *n, double dt, double i_total_pa)
     n->v += (dt / n->tau_m) * (drive_mv - (n->v - n->v_rest));
 }
 
+static double lif_deriv(const LIF *n, double v, double i_total_pa)
+{
+    double drive_mv = n->r_m * i_total_pa * 1e-3;
+    return (drive_mv - (v - n->v_rest)) / n->tau_m;
+}
+
+void lif_integrate_midpoint_i(LIF *n, double dt, double i_total_pa)
+{
+    if (n == 0 || n->tau_m <= 0.0) return;
+    double k1 = lif_deriv(n, n->v, i_total_pa);
+    double v_mid = n->v + 0.5 * dt * k1;
+    n->v += dt * lif_deriv(n, v_mid, i_total_pa);
+}
+
+void lif_integrate_rk4_i(LIF *n, double dt, double i_total_pa)
+{
+    if (n == 0 || n->tau_m <= 0.0) return;
+    double v = n->v;
+    double k1 = lif_deriv(n, v, i_total_pa);
+    double k2 = lif_deriv(n, v + 0.5 * dt * k1, i_total_pa);
+    double k3 = lif_deriv(n, v + 0.5 * dt * k2, i_total_pa);
+    double k4 = lif_deriv(n, v + dt * k3, i_total_pa);
+    n->v = v + dt * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0;
+}
+
 void lif_integrate(LIF *n, double dt)
 {
     if (n == 0) {

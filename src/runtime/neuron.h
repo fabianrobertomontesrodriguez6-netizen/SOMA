@@ -23,6 +23,10 @@ typedef struct {
 void lif_init(LIF *n, double tau_m, double v_rest, double v_thresh,
               double v_reset, double r_m);
 void lif_integrate(LIF *n, double dt);
+/* Variantes de solver para LIF con corriente total constante por paso
+ * (punto medio RK2 y RK4 clasico; Euler es lif_integrate_i). */
+void lif_integrate_midpoint_i(LIF *n, double dt, double i_total_pa);
+void lif_integrate_rk4_i(LIF *n, double dt, double i_total_pa);
 /* Igual que lif_integrate, pero con una corriente total (pA) dada:
  * permite sumar corrientes sinapticas sin mutar n->i_ext. */
 void lif_integrate_i(LIF *n, double dt, double i_total_pa);

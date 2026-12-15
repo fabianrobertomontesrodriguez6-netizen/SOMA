@@ -163,7 +163,7 @@ class CodegenC:
         ]
         self._open_output(lines)
         lines += [
-            f"    int spikes = sim_run_lif_ex(out, &n, SIM_DURATION, SIM_DT, {self._spikes_flag()});",
+            f"    int spikes = sim_run_lif_ex2(out, &n, SIM_DURATION, SIM_DT, {self._spikes_flag()}, { {'euler': 'SOMA_SOLVER_EULER', 'midpoint': 'SOMA_SOLVER_MIDPOINT', 'rk4': 'SOMA_SOLVER_RK4'}[self.program.launch.solver] });",
             "    fclose(out);",
             "    if (spikes < 0) {",
             "        return 1;",
@@ -459,11 +459,27 @@ class CodegenC:
         if program.launch.record is not None and program.launch.record < 0:
             raise ValueError(
                 f"launch record negativo: {program.launch.record}")
-        if program.launch.solver not in ("euler", "midpoint"):
+        if program.launch.solver not in ("euler", "midpoint", "rk4"):
             raise ValueError(
                 f"solver no soportado en la via C: {program.launch.solver!r} "
-                "(usa euler o midpoint)"
+                "(usa euler, midpoint o rk4)"
             )
+        if program.launch.solver != "euler":
+            # midpoint/RK4 verdaderos solo en neurona unica LIF (corriente
+            # constante por paso); en par/red la corriente varia dentro
+            # del paso y exigirian etapas sinapticas: se rechaza explicito
+            # en vez de integrar Euler en silencio como antes.
+            single_lif = (
+                not program.networks
+                and len(program.neurons) == 1
+                and not program.synapses
+                and program.neurons[0].type == NeuronType.LIF
+            )
+            if not single_lif:
+                raise ValueError(
+                    f"solver {program.launch.solver!r} solo soportado en "
+                    "neurona unica LIF (usa euler en par/red)"
+                )
         if program.launch.mode not in ("full", "spikes"):
             raise ValueError(
                 f"mode no soportado en launch: {program.launch.mode!r} "

@@ -227,6 +227,36 @@ class TestSomaRun(unittest.TestCase):
                              vm_result.stdout + vm_result.stderr)
             self.assertEqual(vm_result.stdout.strip(), count, name)
 
+    def test_solver_rk4_single_lif_and_rejection_elsewhere(self):
+        # RK4 verdadero en neurona unica LIF: mismos 4 spikes.
+        text = read_example("example1_neuron.soma").replace(
+            "dt 0.1", "dt 0.1 solver rk4")
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".soma", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            result, lines = run_soma_cli("run", path)
+        finally:
+            Path(path).unlink(missing_ok=True)
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertIn("LIF: 4 spikes", result.stdout)
+        # Midpoint en un par: rechazo explicito (antes era Euler silencioso).
+        text2 = read_example("example3_two_basic.soma").replace(
+            "dt 0.1", "dt 0.1 solver midpoint")
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".soma", delete=False, encoding="utf-8") as f:
+            f.write(text2)
+            path2 = f.name
+        try:
+            result2, _ = run_soma_cli("run", path2)
+        finally:
+            Path(path2).unlink(missing_ok=True)
+        self.assertEqual(result2.returncode, 1)
+        self.assertIn("solo soportado en neurona unica LIF",
+                      result2.stdout + result2.stderr)
+
     def test_run_with_body_is_rejected_in_c_path(self):
         result, _ = run_soma_cli("run", str(EXAMPLES / "vm_body_demo.soma"))
         self.assertEqual(result.returncode, 1)

@@ -297,6 +297,37 @@ static void test_multi2_soma_vs_dendrite(void)
     CHECK(dend_spikes < soma_spikes);
 }
 
+static void test_lif_solvers_accuracy(void)
+{
+    /* v(10 ms) analitico con I=250 pA: -70 + 25*(1-exp(-10/20)). */
+    double analytic = -70.0 + 25.0 * (1.0 - exp(-0.5));
+    double err_euler, err_mid, err_rk4;
+    {
+        LIF n;
+        lif_init(&n, 20.0, -70.0, -55.0, -75.0, 100.0);
+        n.i_ext = 250.0;
+        for (int k = 0; k < 100; ++k) lif_integrate(&n, 0.1);
+        err_euler = fabs(n.v - analytic);
+    }
+    {
+        LIF n;
+        lif_init(&n, 20.0, -70.0, -55.0, -75.0, 100.0);
+        n.i_ext = 250.0;
+        for (int k = 0; k < 100; ++k) lif_integrate_midpoint_i(&n, 0.1, 250.0);
+        err_mid = fabs(n.v - analytic);
+    }
+    {
+        LIF n;
+        lif_init(&n, 20.0, -70.0, -55.0, -75.0, 100.0);
+        n.i_ext = 250.0;
+        for (int k = 0; k < 100; ++k) lif_integrate_rk4_i(&n, 0.1, 250.0);
+        err_rk4 = fabs(n.v - analytic);
+    }
+    CHECK(err_rk4 < err_mid);
+    CHECK(err_mid < err_euler);
+    CHECK(err_rk4 < 1e-3);
+}
+
 int main(void)
 {
     test_lif_silent_without_current();
@@ -309,6 +340,7 @@ int main(void)
     test_sim_csv_lif();
     test_sim_csv_izh();
     test_adex_adaptation();
+    test_lif_solvers_accuracy();
     test_hh_rest_and_spikes();
     test_multi2_soma_vs_dendrite();
 

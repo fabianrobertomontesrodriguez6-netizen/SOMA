@@ -21,6 +21,18 @@ int sim_run_izh(FILE *out, Izhikevich *n, double duration_ms, double dt_ms);
  *   spikes_only == 0 -> CSV completo, igual que las funciones sin _ex. */
 int sim_run_lif_ex(FILE *out, LIF *n, double duration_ms, double dt_ms,
                    int spikes_only);
+
+/* Solver de integracion para neurona unica (launch.solver). */
+enum {
+    SOMA_SOLVER_EULER = 0,
+    SOMA_SOLVER_MIDPOINT = 1,
+    SOMA_SOLVER_RK4 = 2
+};
+
+/* Como sim_run_lif_ex pero con solver explicito (solo LIF; el resto de
+ * modelos usa siempre su integrador interno). -1 si solver invalido. */
+int sim_run_lif_ex2(FILE *out, LIF *n, double duration_ms, double dt_ms,
+                    int spikes_only, int solver);
 int sim_run_izh_ex(FILE *out, Izhikevich *n, double duration_ms, double dt_ms,
                    int spikes_only);
 

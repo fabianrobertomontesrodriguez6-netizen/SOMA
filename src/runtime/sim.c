@@ -11,10 +11,11 @@ static long sim_steps(double duration_ms, double dt_ms)
     return (long)(duration_ms / dt_ms + 0.5);
 }
 
-int sim_run_lif_ex(FILE *out, LIF *n, double duration_ms, double dt_ms,
-                   int spikes_only)
+int sim_run_lif_ex2(FILE *out, LIF *n, double duration_ms, double dt_ms,
+                    int spikes_only, int solver)
 {
-    if (out == 0 || n == 0 || duration_ms <= 0.0 || dt_ms <= 0.0) {
+    if (out == 0 || n == 0 || duration_ms <= 0.0 || dt_ms <= 0.0 ||
+        solver < SOMA_SOLVER_EULER || solver > SOMA_SOLVER_RK4) {
         return -1;
     }
 
@@ -30,7 +31,17 @@ int sim_run_lif_ex(FILE *out, LIF *n, double duration_ms, double dt_ms,
 
     for (long k = 1; k <= steps; ++k) {
         double t = (double)k * dt_ms;
-        lif_integrate(n, dt_ms);
+        switch (solver) {
+        case SOMA_SOLVER_MIDPOINT:
+            lif_integrate_midpoint_i(n, dt_ms, n->i_ext);
+            break;
+        case SOMA_SOLVER_RK4:
+            lif_integrate_rk4_i(n, dt_ms, n->i_ext);
+            break;
+        default:
+            lif_integrate(n, dt_ms);
+            break;
+        }
         int spike = lif_check_spike(n, t);
         if (spike) {
             ++spikes;
@@ -45,6 +56,13 @@ int sim_run_lif_ex(FILE *out, LIF *n, double duration_ms, double dt_ms,
     }
 
     return spikes;
+}
+
+int sim_run_lif_ex(FILE *out, LIF *n, double duration_ms, double dt_ms,
+                   int spikes_only)
+{
+    return sim_run_lif_ex2(out, n, duration_ms, dt_ms, spikes_only,
+                           SOMA_SOLVER_EULER);
 }
 
 int sim_run_lif(FILE *out, LIF *n, double duration_ms, double dt_ms)

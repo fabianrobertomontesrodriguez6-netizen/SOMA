@@ -100,8 +100,9 @@ diff antes de commitearlo; `make test` no lo necesita.
   `bytecode`/`aprobado`/`recalls.session_id` según arriba.
 - Modelo semántico propio empaquetado (hoy el embedder externo hay que
   aportarlo por `SOMA_EMBED_CMD`).
-- Solver: `midpoint` se acepta en codegen C pero la integración es
-  Euler en la práctica; RK4 no implementado.
+- Solver: `midpoint`/`rk4` verdaderos solo en neurona única LIF vía C
+  (`sim_run_lif_ex2`); en par/red/VM se rechazan explícitos (Euler).
+  RK4 con corrientes variables por etapa (par/red) sigue pendiente.
 - Sin hardware/librerías en esta máquina: GPU/Loihi/SpiNNaker, HDF5.
 - Envío del paper al workshop (PDF y vídeo ya existen) y rellenar
   autor/director/institución en la TESIS.
