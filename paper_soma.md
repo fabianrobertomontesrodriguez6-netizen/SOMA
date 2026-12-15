@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Logo de Soma" width="180">
+</p>
+
 # Soma: Una Lenguaje para Simulación Neuronal
 
 ## Resumen

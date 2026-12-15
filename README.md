@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Logo de Soma" width="220">
+</p>
+
 # Soma
 
 **Lenguaje para simulación neuronal biofísica que compila a C.**
@@ -15,10 +19,10 @@ El plan completo y las notas de diseño están en
 |---|---|---|
 | **Fase 0** | Estructura del proyecto + "Soma alive" | ✅ |
 | **Fase 1** | Neurona LIF e Izhikevich en C, tests y `run.csv` | ✅ |
-| **Fase 2** | Sinapsis con retardo + AMPA (doble exponencial) | ⏳ |
-| **Fase 3** | Lexer + parser + AST + codegen C (`.soma` end-to-end) | ⏳ |
-| **Fase 4** | Redes, STDP, `launch`, benchmarks | ⏳ |
-| **Fase 5** | v0.1 pública: docs, ejemplos, paper, demo | ⏳ |
+| **Fase 2** | Sinapsis con retardo + AMPA (doble exponencial) | ✅ |
+| **Fase 3** | Lexer + parser + AST + codegen C (`.soma` end-to-end, `soma run`) | ✅ |
+| **Fase 4** | Redes, STDP, `launch`, benchmarks (`make bench`) | ✅ |
+| **Fase 5** | v0.1 pública: docs, ejemplos, paper, demo | 🟡 borrador de paper y ejemplos listos; falta formato/entrega y video |
 
 ## Requisitos
 
@@ -88,10 +92,13 @@ En la fila del spike `spike=1` y `v_mv` muestra el potencial ya reseteado.
 src/
   runtime/
     neuron.h/c     LIF e Izhikevich (API y ecuaciones)
-    sim.h/c        Bucle de simulación y escritura del CSV
-    main.c         CLI soma_sim
-  soma/            Frontend del lenguaje en Python (Fase 3)
-examples/          Programas .soma (Fase 3)
+    sim.h/c        Simulación (neurona, par, red E/I) y salida CSV/eventos
+    vm.h/c         VM de pila mínima + memoria SQLite de engramas
+    main.c         CLI soma_sim (lif/izh/two/network/vm)
+  soma/            Frontend del lenguaje en Python (lexer, parser, codegen C y VM)
+assets/            Logo de Soma (logo.webp original, logo.png 512px)
+benchmarks/        Benchmarks de red y comparativa NumPy/PyTorch
+examples/          Programas .soma y demos VM
 tests/
   test_neuron.c    Tests unitarios en C
   test_cli.sh      Tests de integración del CLI
