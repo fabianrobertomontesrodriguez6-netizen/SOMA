@@ -125,9 +125,10 @@ vm_out=$("$BIN" vm examples/vm_demo.txt "$OUT_DIR/vm.db")
 [ "$(echo "$vm_out" | sed -n 1p)" = "4" ]
 [ "$(echo "$vm_out" | sed -n 2p)" = "0.9" ]
 
-# Memoria hibrida: el score de "gato" supera al de "perro" y el conteo es 2
+# Memoria hibrida indexada (FTS primero): unico candidato "gato negro",
+# score alto por coseno+hit y conteo 1
 hyb_out=$("$BIN" vm examples/vm_hybrid_demo.txt "$OUT_DIR/vm_hybrid.db")
-echo "$hyb_out" | awk 'NR==1{first=$1} NR==2{second=$1} NR==3{count=$1} END { exit !(first > second && count == 2) }'
+echo "$hyb_out" | awk 'NR==1{first=$1} NR==2{count=$1} END { exit !(first > 0.7 && count == 1) }'
 
 # Scripts recuperados de la BD en sandbox (hijo con BD solo lectura)
 "$BIN" script-save "$OUT_DIR/soma.db" demo2 examples/vm_synapse_demo.txt >/dev/null

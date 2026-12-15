@@ -181,6 +181,24 @@ int vm_run_script_sandboxed(const char *db_path, const char *name,
                             double timeout_sec,
                             char *out_buf, size_t out_cap);
 
+/* Conteos del registro declarativo del Apéndice B asociado a un cuerpo
+ * (bodies/layers/neurons/synapses/plasticity_rules pobladas por
+ * SNAPSHOT_SAVE) mas los totales de metrics/audit_log. Las sinapsis con
+ * JOIN a neurons(pre/post) deben igualar a synapses (invariante I1). */
+typedef struct {
+    long bodies;
+    long layers;
+    long neurons;
+    long synapses;
+    long joined_synapses;
+    long plasticity_rules;
+    long metrics;
+    long audit_log;
+} VmRegistryInfo;
+
+/* 0 ok, -1 si el cuerpo no tiene registro o falla la consulta. */
+int vm_registry_info(Vm *vm, const char *brain, VmRegistryInfo *out);
+
 /* Ejecuta hasta HALT o fin del programa. 0 ok, -1 error (vm_error). */
 int vm_run(Vm *vm, const VmInstr *code, size_t len);
 /* Último valor de la pila sin consumirlo. 0 ok, -1 si está vacía. */

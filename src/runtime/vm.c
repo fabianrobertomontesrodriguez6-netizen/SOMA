@@ -48,6 +48,7 @@ int sqlite3_bind_blob(sqlite3_stmt *stmt, int idx, const void *data, int n,
 const void *sqlite3_column_blob(sqlite3_stmt *stmt, int col);
 int sqlite3_column_bytes(sqlite3_stmt *stmt, int col);
 int sqlite3_step(sqlite3_stmt *stmt);
+int sqlite3_get_autocommit(sqlite3 *db);
 int sqlite3_finalize(sqlite3_stmt *stmt);
 int sqlite3_reset(sqlite3_stmt *stmt);
 double sqlite3_column_double(sqlite3_stmt *stmt, int col);
@@ -167,27 +168,62 @@ static void vm_reset_neuron_slot(Vm *vm, int idx, int kind,
     vm->last_post[idx] = -1.0;
 }
 
-/* Embedding determinista por hashing: cada token suma +/-1 en un bucket
- * de 64 dims segun FNV-1a (sin dependencias externas; no es semantica de
- * lenguaje natural, es el vectorizador del prototipo). */
+/* Embedding determinista por hashing (v2): cada token suma +/-1 en un
+ * bucket de 64 dims segun FNV-1a, y cada trigrama de caracteres del
+ * token suma +/-0.5 (robustez morfologica: gato~gatos). Sin dependencias
+ * externas; sigue sin ser semantica de lenguaje natural — es el
+ * vectorizador local del prototipo, detras de la misma interfaz que un
+ * Embedder externo futuro (§5.3). Las dimensiones no nulas se persisten
+ * en engram_dims como indice invertido para la recuperacion en dos
+ * etapas (§5.5): candidatos por indice, reordenamiento por score. */
 #define VM_EMB_DIM 64
+#define VM_EMB_ALGO_VERSION "2"
+
+static unsigned long long vm_fnv1a_str(const char *text)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        h ^= (unsigned long long)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 static void vm_embed_text(const char *text, float out[VM_EMB_DIM])
 {
     memset(out, 0, sizeof(float) * VM_EMB_DIM);
     unsigned long long h = 1469598103934665603ULL;
     int in_token = 0;
+    int tok_len = 0;
+    unsigned char prev1 = 0;
+    unsigned char prev2 = 0;
     for (const unsigned char *p = (const unsigned char *)text; ; ++p) {
         int alnum = isalnum(*p) != 0;
         if (alnum) {
+            if (in_token && tok_len >= 2) {
+                char tri[4];
+                tri[0] = (char)prev2;
+                tri[1] = (char)prev1;
+                tri[2] = (char)*p;
+                tri[3] = '\0';
+                unsigned long long th = vm_fnv1a_str(tri);
+                size_t tidx = (size_t)(th % VM_EMB_DIM);
+                out[tidx] += (((th >> 32) & 1ULL) ? -0.5f : 0.5f);
+            }
             h ^= (unsigned long long)*p;
             h *= 1099511628211ULL;
+            prev2 = prev1;
+            prev1 = *p;
+            tok_len++;
             in_token = 1;
         } else if (in_token) {
             size_t idx = (size_t)(h % VM_EMB_DIM);
             out[idx] += ((h >> 32) & 1ULL) ? -1.0f : 1.0f;
             h = 1469598103934665603ULL;
             in_token = 0;
+            tok_len = 0;
+            prev1 = 0;
+            prev2 = 0;
         }
         if (*p == '\0') break;
     }
@@ -199,22 +235,78 @@ static void vm_embed_text(const char *text, float out[VM_EMB_DIM])
     }
 }
 
+static int vm_store_dims(sqlite3 *db, long long engram_id,
+                         const float vec[VM_EMB_DIM])
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "DELETE FROM engram_dims WHERE engram_id=?1;", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return -1;
+    sqlite3_bind_double(stmt, 1, (double)engram_id);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != VM_SQLITE_DONE) return -1;
+
+    rc = sqlite3_prepare_v2(db,
+        "INSERT INTO engram_dims(engram_id, dim, weight) "
+        "VALUES(?1, ?2, ?3);", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return -1;
+    for (int i = 0; i < VM_EMB_DIM; ++i) {
+        if (vec[i] == 0.0f) continue;
+        sqlite3_bind_double(stmt, 1, (double)engram_id);
+        sqlite3_bind_double(stmt, 2, (double)i);
+        sqlite3_bind_double(stmt, 3, (double)vec[i]);
+        rc = sqlite3_step(stmt);
+        sqlite3_reset(stmt);
+        if (rc != VM_SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            return -1;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return 0;
+}
+
+static void vm_exec_quiet(sqlite3 *db, const char *sql)
+{
+    char *err = NULL;
+    sqlite3_exec(db, sql, NULL, NULL, &err);
+    if (err != NULL) sqlite3_free(err);
+}
+
 static int vm_store_vector(sqlite3 *db, long long engram_id, const char *text)
 {
     float vec[VM_EMB_DIM];
     vm_embed_text(text, vec);
+    /* Vector + dimensiones en una sola transaccion si el llamante no
+     * trae una abierta (backfills): sin esto son ~17 autocommits con
+     * fsync por engrama. */
+    int own_tx = sqlite3_get_autocommit(db) != 0;
+    if (own_tx) vm_exec_quiet(db, "BEGIN;");
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db,
         "INSERT OR REPLACE INTO engram_vectors(engram_id, dim, vec) "
         "VALUES(?1, ?2, ?3);",
         -1, &stmt, NULL);
-    if (rc != VM_SQLITE_OK || stmt == NULL) return -1;
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        if (own_tx) vm_exec_quiet(db, "ROLLBACK;");
+        return -1;
+    }
     sqlite3_bind_double(stmt, 1, (double)engram_id);
     sqlite3_bind_double(stmt, 2, (double)VM_EMB_DIM);
     sqlite3_bind_blob(stmt, 3, vec, (int)sizeof(vec), VM_SQLITE_TRANSIENT);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-    return (rc == VM_SQLITE_DONE) ? 0 : -1;
+    if (rc != VM_SQLITE_DONE) {
+        if (own_tx) vm_exec_quiet(db, "ROLLBACK;");
+        return -1;
+    }
+    if (vm_store_dims(db, engram_id, vec) != 0) {
+        if (own_tx) vm_exec_quiet(db, "ROLLBACK;");
+        return -1;
+    }
+    if (own_tx) vm_exec_quiet(db, "COMMIT;");
+    return 0;
 }
 
 /* Rellena vectores de engramas antiguos sin vector (DBs previas al corte). */
@@ -222,8 +314,9 @@ static void vm_backfill_vectors(sqlite3 *db)
 {
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db,
-            "SELECT id, text FROM engrams WHERE id NOT IN "
-            "(SELECT engram_id FROM engram_vectors);",
+            "SELECT e.id, e.text FROM engrams e "
+            "LEFT JOIN engram_vectors v ON v.engram_id=e.id "
+            "WHERE v.engram_id IS NULL;",
             -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
         return;
     }
@@ -247,14 +340,129 @@ static void vm_backfill_vectors(sqlite3 *db)
         rc = sqlite3_step(stmt);
     }
     sqlite3_finalize(stmt);
+    vm_exec_quiet(db, "BEGIN;");
     for (size_t i = 0; i < n; ++i) {
         if (texts[i] != NULL) {
             vm_store_vector(db, ids[i], texts[i]);
             free(texts[i]);
         }
     }
+    vm_exec_quiet(db, "COMMIT;");
     free(ids);
     free(texts);
+
+    /* Dimensiones de vectores ya almacenados (DBs de la v1). */
+    stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT v.engram_id, v.vec FROM engram_vectors v "
+            "LEFT JOIN engram_dims d ON d.engram_id=v.engram_id "
+            "WHERE d.engram_id IS NULL;",
+            -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+        return;
+    }
+    long long *dids = NULL;
+    float *dvecs = NULL;
+    size_t dn = 0;
+    size_t dcap = 0;
+    rc = sqlite3_step(stmt);
+    while (rc == VM_SQLITE_ROW) {
+        const void *blob = sqlite3_column_blob(stmt, 1);
+        int nbytes = sqlite3_column_bytes(stmt, 1);
+        if (blob == NULL || nbytes != (int)sizeof(float) * VM_EMB_DIM) {
+            rc = sqlite3_step(stmt);
+            continue;
+        }
+        if (dn == dcap) {
+            dcap = (dcap == 0) ? 16 : dcap * 2;
+            dids = (long long *)realloc(dids, dcap * sizeof(long long));
+            dvecs = (float *)realloc(dvecs, dcap * sizeof(float) * VM_EMB_DIM);
+            if (dids == NULL || dvecs == NULL) break;
+        }
+        dids[dn] = sqlite3_column_int64(stmt, 0);
+        memcpy(dvecs + dn * VM_EMB_DIM, blob, sizeof(float) * VM_EMB_DIM);
+        dn++;
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    vm_exec_quiet(db, "BEGIN;");
+    for (size_t i = 0; i < dn; ++i) {
+        vm_store_dims(db, dids[i], dvecs + i * VM_EMB_DIM);
+    }
+    vm_exec_quiet(db, "COMMIT;");
+    free(dids);
+    free(dvecs);
+}
+
+/* Si el algoritmo de embedding cambio (embed_meta), recomputa todos los
+ * vectores e indices de dimensiones con el vigente. Idempotente. */
+static void vm_embed_ensure_current(sqlite3 *db)
+{
+    sqlite3_stmt *stmt = NULL;
+    int current = 0;
+    if (sqlite3_prepare_v2(db,
+            "SELECT value FROM embed_meta WHERE key='algo_version';",
+            -1, &stmt, NULL) == VM_SQLITE_OK && stmt != NULL) {
+        if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
+            const char *v = sqlite3_column_text(stmt, 0);
+            current = (v != NULL && strcmp(v, VM_EMB_ALGO_VERSION) == 0);
+        }
+        sqlite3_finalize(stmt);
+    }
+    if (current) return;
+
+    stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT id, text FROM engrams;",
+                           -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+        return;
+    }
+    long long *ids = NULL;
+    char **texts = NULL;
+    size_t n = 0;
+    size_t cap = 0;
+    int rc = sqlite3_step(stmt);
+    while (rc == VM_SQLITE_ROW) {
+        if (n == cap) {
+            cap = (cap == 0) ? 16 : cap * 2;
+            ids = (long long *)realloc(ids, cap * sizeof(long long));
+            texts = (char **)realloc(texts, cap * sizeof(char *));
+            if (ids == NULL || texts == NULL) break;
+        }
+        const char *t = sqlite3_column_text(stmt, 1);
+        ids[n] = sqlite3_column_int64(stmt, 0);
+        texts[n] = (char *)malloc(strlen(t != NULL ? t : "") + 1);
+        if (texts[n] != NULL) strcpy(texts[n], t != NULL ? t : "");
+        n++;
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+
+    char *err = NULL;
+    sqlite3_exec(db, "DELETE FROM engram_vectors;", NULL, NULL, &err);
+    if (err != NULL) sqlite3_free(err);
+    err = NULL;
+    sqlite3_exec(db, "DELETE FROM engram_dims;", NULL, NULL, &err);
+    if (err != NULL) sqlite3_free(err);
+    vm_exec_quiet(db, "BEGIN;");
+    for (size_t i = 0; i < n; ++i) {
+        if (texts[i] != NULL) {
+            vm_store_vector(db, ids[i], texts[i]);
+            free(texts[i]);
+        }
+    }
+    vm_exec_quiet(db, "COMMIT;");
+    free(ids);
+    free(texts);
+
+    stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO embed_meta(key, value) "
+            "VALUES('algo_version', ?1);", -1, &stmt, NULL) == VM_SQLITE_OK &&
+        stmt != NULL) {
+        sqlite3_bind_text(stmt, 1, VM_EMB_ALGO_VERSION, -1,
+                          VM_SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
 }
 
 static Vm *vm_create_internal(const char *db_path, int readonly)
@@ -327,6 +535,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " w REAL NOT NULL, g REAL NOT NULL, g_rise REAL NOT NULL,"
             " is_basic INTEGER DEFAULT 0,"
             " active INTEGER DEFAULT 1,"
+            " nmda INTEGER DEFAULT 0,"
             " PRIMARY KEY(brain, pre_idx, post_idx));"
             "CREATE TABLE IF NOT EXISTS sessions ("
             " id INTEGER PRIMARY KEY, brain TEXT NOT NULL,"
@@ -348,7 +557,99 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " name TEXT PRIMARY KEY, created_ms REAL NOT NULL);"
             "CREATE TABLE IF NOT EXISTS engram_vectors ("
             " engram_id INTEGER PRIMARY KEY,"
-            " dim INTEGER NOT NULL, vec BLOB NOT NULL);",
+            " dim INTEGER NOT NULL, vec BLOB NOT NULL);"
+            /* --- Tablas del Apéndice B con semántica propia (corte
+             * actual): registro declarativo del snapshot (bodies/
+             * layers/neurons/synapses/plasticity_rules), observabilidad
+             * (metrics/audit_log) e índices de recuperación. Las claves
+             * brains(name) del prototipo sustituyen a brains(id) del
+             * diseño; los ts son REAL ms como en el resto del esquema. */
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            " version INTEGER PRIMARY KEY, aplicada_en REAL NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS bodies ("
+            " id TEXT PRIMARY KEY,"
+            " brain_id TEXT NOT NULL REFERENCES brains(name),"
+            " nombre TEXT NOT NULL, programa TEXT NOT NULL,"
+            " hash_programa TEXT NOT NULL,"
+            " activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0,1)),"
+            " UNIQUE (brain_id, nombre));"
+            "CREATE TABLE IF NOT EXISTS layers ("
+            " id INTEGER PRIMARY KEY,"
+            " brain_id TEXT NOT NULL REFERENCES brains(name)"
+            "   ON DELETE CASCADE,"
+            " nombre TEXT NOT NULL,"
+            " n_neuronas INTEGER NOT NULL CHECK (n_neuronas > 0),"
+            " modelo TEXT NOT NULL DEFAULT 'LIF',"
+            " params_json TEXT NOT NULL DEFAULT '{}',"
+            " UNIQUE (brain_id, nombre));"
+            "CREATE TABLE IF NOT EXISTS neurons ("
+            " id INTEGER PRIMARY KEY,"
+            " layer_id INTEGER NOT NULL REFERENCES layers(id)"
+            "   ON DELETE CASCADE,"
+            " indice INTEGER NOT NULL,"
+            " params_json TEXT NOT NULL DEFAULT '{}',"
+            " UNIQUE (layer_id, indice));"
+            "CREATE TABLE IF NOT EXISTS synapses ("
+            " id INTEGER PRIMARY KEY,"
+            " brain_id TEXT NOT NULL REFERENCES brains(name)"
+            "   ON DELETE CASCADE,"
+            " pre INTEGER NOT NULL REFERENCES neurons(id)"
+            "   ON DELETE CASCADE,"
+            " post INTEGER NOT NULL REFERENCES neurons(id)"
+            "   ON DELETE CASCADE,"
+            " peso REAL NOT NULL DEFAULT 0.0,"
+            " retardo_ms REAL NOT NULL DEFAULT 1.0 CHECK (retardo_ms >= 0),"
+            " regla TEXT NOT NULL DEFAULT 'STDP',"
+            " params_json TEXT NOT NULL DEFAULT '{}',"
+            " UNIQUE (pre, post));"
+            "CREATE INDEX IF NOT EXISTS idx_synapses_post"
+            " ON synapses(post);"
+            "CREATE INDEX IF NOT EXISTS idx_synapses_brain"
+            " ON synapses(brain_id);"
+            "CREATE TABLE IF NOT EXISTS plasticity_rules ("
+            " id INTEGER PRIMARY KEY,"
+            " brain_id TEXT NOT NULL REFERENCES brains(name)"
+            "   ON DELETE CASCADE,"
+            " nombre TEXT NOT NULL,"
+            " params_json TEXT NOT NULL DEFAULT '{}',"
+            " UNIQUE (brain_id, nombre));"
+            "CREATE TABLE IF NOT EXISTS metrics ("
+            " id INTEGER PRIMARY KEY,"
+            " session_id INTEGER REFERENCES sessions(id),"
+            " nombre TEXT NOT NULL, valor REAL NOT NULL,"
+            " unidad TEXT, ts REAL NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS audit_log ("
+            " id INTEGER PRIMARY KEY, ts REAL NOT NULL,"
+            " session_id INTEGER,"
+            " actor TEXT NOT NULL, accion TEXT NOT NULL,"
+            " objeto TEXT, detalle_json TEXT NOT NULL DEFAULT '{}');"
+            "CREATE TABLE IF NOT EXISTS engram_dims ("
+            " engram_id INTEGER NOT NULL, dim INTEGER NOT NULL,"
+            " weight REAL NOT NULL,"
+            " PRIMARY KEY (engram_id, dim));"
+            "CREATE INDEX IF NOT EXISTS idx_engram_dims_dim"
+            " ON engram_dims(dim);"
+            "CREATE TABLE IF NOT EXISTS embed_meta ("
+            " key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "CREATE VIRTUAL TABLE IF NOT EXISTS engrams_fts"
+            " USING fts5(contenido);"
+            /* DROP+CREATE en cada apertura: repara triggers de DBs
+             * creadas por un corte anterior con otra sintaxis. */
+            "DROP TRIGGER IF EXISTS trg_engrams_fts_ai;"
+            "DROP TRIGGER IF EXISTS trg_engrams_fts_ad;"
+            "DROP TRIGGER IF EXISTS trg_engrams_fts_au;"
+            "CREATE TRIGGER trg_engrams_fts_ai"
+            " AFTER INSERT ON engrams BEGIN"
+            " INSERT INTO engrams_fts(rowid, contenido)"
+            " VALUES(new.id, new.text); END;"
+            "CREATE TRIGGER trg_engrams_fts_ad"
+            " AFTER DELETE ON engrams BEGIN"
+            " DELETE FROM engrams_fts WHERE rowid=old.id; END;"
+            "CREATE TRIGGER trg_engrams_fts_au"
+            " AFTER UPDATE OF text ON engrams BEGIN"
+            " DELETE FROM engrams_fts WHERE rowid=old.id;"
+            " INSERT INTO engrams_fts(rowid, contenido)"
+            " VALUES(new.id, new.text); END;",
             NULL, NULL, &err);
         if (rc != VM_SQLITE_OK) {
             if (err != NULL) sqlite3_free(err);
@@ -393,6 +694,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 "ALTER TABLE snapshot_neurons ADD COLUMN multi_vd REAL DEFAULT -70.0;",
                 "ALTER TABLE snapshot_neurons ADD COLUMN multi_idend REAL DEFAULT 0.0;",
                 "ALTER TABLE snapshot_synapses ADD COLUMN active INTEGER DEFAULT 1;",
+                "ALTER TABLE snapshot_synapses ADD COLUMN nmda INTEGER DEFAULT 0;",
             };
             for (size_t i = 0; i < sizeof(migrations) / sizeof(migrations[0]); ++i) {
                 char *merr = NULL;
@@ -400,7 +702,36 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 if (merr != NULL) sqlite3_free(merr); /* duplicada: ok */
             }
         }
+        /* Ensure primero: si el algoritmo cambio recomputa todo de una
+         * vez; backfill despues solo rellena huecos puntuales. */
+        vm_embed_ensure_current(vm->db);
         vm_backfill_vectors(vm->db);
+        /* Backfill del indice FTS5 para DBs anteriores a su creacion. */
+        {
+            char *ferr = NULL;
+            sqlite3_exec(vm->db,
+                "INSERT INTO engrams_fts(rowid, contenido) "
+                "SELECT id, text FROM engrams "
+                "WHERE id NOT IN (SELECT rowid FROM engrams_fts);",
+                NULL, NULL, &ferr);
+            if (ferr != NULL) sqlite3_free(ferr);
+        }
+        /* Registro de migraciones aplicadas (INV6). */
+        {
+            char *merr2 = NULL;
+            double now = vm->time_ms;
+            char sqlbuf[256];
+            snprintf(sqlbuf, sizeof(sqlbuf),
+                     "INSERT OR IGNORE INTO schema_migrations(version,"
+                     " aplicada_en) VALUES(1, %f), (2, %f);", now, now);
+            sqlite3_exec(vm->db, sqlbuf, NULL, NULL, &merr2);
+            if (merr2 != NULL) sqlite3_free(merr2);
+        }
+    }
+    {
+        char *perr = NULL;
+        sqlite3_exec(vm->db, "PRAGMA foreign_keys=ON;", NULL, NULL, &perr);
+        if (perr != NULL) sqlite3_free(perr);
     }
     vm->db_path = (char *)malloc(strlen(path) + 1);
     if (vm->db_path == NULL) {
@@ -537,6 +868,66 @@ static int vm_mem_recall(Vm *vm, const char *query, double *out)
     return 0;
 }
 
+/* Log append-only de auditoria (INV6): best-effort, nunca derriba la
+ * operacion auditada (p. ej. en BDs readonly antiguas sin la tabla). */
+static void vm_audit_event(Vm *vm, const char *actor, const char *accion,
+                           const char *objeto, const char *detalle_json)
+{
+    if (vm == NULL || vm->db == NULL || actor == NULL || accion == NULL) {
+        return;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO audit_log(ts, session_id, actor, accion, objeto,"
+        " detalle_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6);",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return;
+    sqlite3_bind_double(stmt, 1, vm->time_ms);
+    if (vm->session_id != 0) {
+        sqlite3_bind_double(stmt, 2, (double)vm->session_id);
+    } else {
+        sqlite3_bind_null(stmt, 2);
+    }
+    sqlite3_bind_text(stmt, 3, actor, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, accion, -1, VM_SQLITE_TRANSIENT);
+    if (objeto != NULL) {
+        sqlite3_bind_text(stmt, 5, objeto, -1, VM_SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 5);
+    }
+    sqlite3_bind_text(stmt, 6,
+                      detalle_json != NULL ? detalle_json : "{}",
+                      -1, VM_SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+}
+
+static void vm_record_metric(Vm *vm, const char *nombre, double valor,
+                             const char *unidad)
+{
+    if (vm == NULL || vm->db == NULL || nombre == NULL) return;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO metrics(session_id, nombre, valor, unidad, ts) "
+        "VALUES(?1, ?2, ?3, ?4, ?5);", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return;
+    if (vm->session_id != 0) {
+        sqlite3_bind_double(stmt, 1, (double)vm->session_id);
+    } else {
+        sqlite3_bind_null(stmt, 1);
+    }
+    sqlite3_bind_text(stmt, 2, nombre, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 3, valor);
+    if (unidad != NULL) {
+        sqlite3_bind_text(stmt, 4, unidad, -1, VM_SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 4);
+    }
+    sqlite3_bind_double(stmt, 5, vm->time_ms);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+}
+
 static int vm_audit2(Vm *vm, long merged, long forgotten, long replayed)
 {
     sqlite3_stmt *stmt = NULL;
@@ -555,6 +946,13 @@ static int vm_audit2(Vm *vm, long merged, long forgotten, long replayed)
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
         return vm_fail(vm, "sqlite: auditoria");
+    }
+    {
+        char detalle[160];
+        snprintf(detalle, sizeof(detalle),
+                 "{\"merged\":%ld,\"forgotten\":%ld,\"replayed\":%ld}",
+                 merged, forgotten, replayed);
+        vm_audit_event(vm, "vm", "consolidate", NULL, detalle);
     }
     return 0;
 }
@@ -578,52 +976,228 @@ static int vm_hybrid_cmp(const void *pa, const void *pb)
     return 0;
 }
 
+static int vm_cmp_ll(const void *pa, const void *pb)
+{
+    long long a = *(const long long *)pa;
+    long long b = *(const long long *)pb;
+    return (a > b) - (a < b);
+}
+
+static int vm_cand_push(long long **arr, size_t *n, size_t *cap, long long id)
+{
+    if (*n == *cap) {
+        size_t new_cap = (*cap == 0) ? 32 : (*cap) * 2;
+        long long *new_arr = (long long *)realloc(*arr,
+                                                  new_cap * sizeof(long long));
+        if (new_arr == NULL) return -1;
+        *arr = new_arr;
+        *cap = new_cap;
+    }
+    (*arr)[(*n)++] = id;
+    return 0;
+}
+
+/* Recuperacion hibrida en dos etapas (§5.5): candidatos por indice —
+ * FTS5 (terminos con prefijo) si hay coincidencias textuales; si no,
+ * el indice invertido de dimensiones del embedding (engram_dims) —
+ * y reordenamiento con el score completo 0.7*((cos+1)/2)+0.3*hit.
+ * Si los indices no existen (BD readonly antigua) o no hay candidatos,
+ * se cae al barrido completo. (FTS primero: es el indice selectivo;
+ * las dimensiones por hashing son un respaldo ruidoso, no un filtro.) */
 static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
                                 long *out_found)
 {
     float qv[VM_EMB_DIM];
     vm_embed_text(query, qv);
 
+    long long *cand = NULL;
+    size_t n_cand = 0;
+    size_t cap_cand = 0;
+    int indexed_ok = 1;
+
+    /* --- Etapa 1a: candidatos textuales (FTS5, MATCH con prefijos) --- */
+    {
+        char match[512];
+        size_t mlen = 0;
+        match[0] = '\0';
+        char tok[64];
+        size_t tlen = 0;
+        size_t tok_full = 0;
+        for (const unsigned char *p = (const unsigned char *)query; ; ++p) {
+            int alnum = isalnum(*p) != 0;
+            if (alnum) {
+                if (tlen < sizeof(tok) - 1) tok[tlen++] = (char)*p;
+                tok_full++;
+            } else if (tlen > 0) {
+                tok[tlen] = '\0';
+                const char *sep = (mlen > 0) ? " OR " : "";
+                size_t need = strlen(sep) + tlen + 2;
+                if (mlen + need < sizeof(match)) {
+                    strcpy(match + mlen, sep);
+                    mlen += strlen(sep);
+                    strcpy(match + mlen, tok);
+                    mlen += tlen;
+                    if (tok_full >= 3) match[mlen++] = '*';
+                    match[mlen] = '\0';
+                }
+                tlen = 0;
+                tok_full = 0;
+            }
+            if (*p == '\0') break;
+        }
+        if (mlen > 0) {
+            sqlite3_stmt *stmt = NULL;
+            int rc = sqlite3_prepare_v2(vm->db,
+                "SELECT rowid FROM engrams_fts "
+                "WHERE engrams_fts MATCH ?1 ORDER BY rank LIMIT 1000;",
+                -1, &stmt, NULL);
+            if (rc != VM_SQLITE_OK || stmt == NULL) {
+                indexed_ok = 0;
+                if (stmt != NULL) sqlite3_finalize(stmt);
+            } else {
+                sqlite3_bind_text(stmt, 1, match, -1, VM_SQLITE_TRANSIENT);
+                rc = sqlite3_step(stmt);
+                while (rc == VM_SQLITE_ROW) {
+                    if (vm_cand_push(&cand, &n_cand, &cap_cand,
+                                     sqlite3_column_int64(stmt, 0)) != 0) {
+                        sqlite3_finalize(stmt);
+                        free(cand);
+                        return vm_fail(vm, "sin memoria en hibrida");
+                    }
+                    rc = sqlite3_step(stmt);
+                }
+                sqlite3_finalize(stmt);
+            }
+        }
+    }
+
+    /* --- Etapa 1b: candidatos por dimensiones del embedding --------- */
+    if (n_cand == 0) {
+        int qdims[VM_EMB_DIM];
+        int n_qd = 0;
+        for (int i = 0; i < VM_EMB_DIM; ++i) {
+            if (qv[i] != 0.0f) qdims[n_qd++] = i;
+        }
+        if (n_qd > 0) {
+            char ph[256];
+            size_t plen = 0;
+            ph[0] = '\0';
+            for (int i = 0; i < n_qd; ++i) {
+                int w = snprintf(ph + plen, sizeof(ph) - plen, "%s?%d",
+                                 (i > 0) ? "," : "", i + 1);
+                if (w < 0 || (size_t)w >= sizeof(ph) - plen) break;
+                plen += (size_t)w;
+            }
+            char sql[1024];
+            snprintf(sql, sizeof(sql),
+                     "SELECT engram_id FROM engram_dims "
+                     "WHERE dim IN (%s) GROUP BY engram_id;", ph);
+            sqlite3_stmt *stmt = NULL;
+            int rc = sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL);
+            if (rc != VM_SQLITE_OK || stmt == NULL) {
+                indexed_ok = 0;
+                if (stmt != NULL) sqlite3_finalize(stmt);
+            } else {
+                for (int i = 0; i < n_qd; ++i) {
+                    sqlite3_bind_double(stmt, i + 1, (double)qdims[i]);
+                }
+                rc = sqlite3_step(stmt);
+                while (rc == VM_SQLITE_ROW) {
+                    if (vm_cand_push(&cand, &n_cand, &cap_cand,
+                                     sqlite3_column_int64(stmt, 0)) != 0) {
+                        sqlite3_finalize(stmt);
+                        free(cand);
+                        return vm_fail(vm, "sin memoria en hibrida");
+                    }
+                    rc = sqlite3_step(stmt);
+                }
+                sqlite3_finalize(stmt);
+            }
+        }
+    }
+
+    if (n_cand > 1) {
+        qsort(cand, n_cand, sizeof(long long), vm_cmp_ll);
+        size_t uniq = 1;
+        for (size_t i = 1; i < n_cand; ++i) {
+            if (cand[i] != cand[uniq - 1]) cand[uniq++] = cand[i];
+        }
+        n_cand = uniq;
+    }
+    if (!indexed_ok || n_cand == 0) {
+        free(cand);
+        cand = NULL;
+        n_cand = 0;
+        cap_cand = 0;
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(vm->db,
+            "SELECT id FROM engrams ORDER BY id;", -1, &stmt, NULL);
+        if (rc != VM_SQLITE_OK || stmt == NULL) {
+            return vm_fail(vm, "sqlite: prepare hibrida");
+        }
+        rc = sqlite3_step(stmt);
+        while (rc == VM_SQLITE_ROW) {
+            if (vm_cand_push(&cand, &n_cand, &cap_cand,
+                             sqlite3_column_int64(stmt, 0)) != 0) {
+                sqlite3_finalize(stmt);
+                free(cand);
+                return vm_fail(vm, "sin memoria en hibrida");
+            }
+            rc = sqlite3_step(stmt);
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    /* --- Etapa 2: reordenamiento de candidatos con el score completo  */
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "SELECT e.id, e.text, v.vec FROM engrams e "
-        "LEFT JOIN engram_vectors v ON v.engram_id=e.id;",
+        "SELECT e.text, v.vec FROM engrams e "
+        "LEFT JOIN engram_vectors v ON v.engram_id=e.id WHERE e.id=?1;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
+        free(cand);
         return vm_fail(vm, "sqlite: prepare hibrida");
     }
     HybridHit *hits = NULL;
     size_t n_hits = 0;
     size_t cap = 0;
-    rc = sqlite3_step(stmt);
-    while (rc == VM_SQLITE_ROW) {
-        const char *text = (const char *)sqlite3_column_text(stmt, 1);
-        double cosine = 0.0;
-        const void *blob = sqlite3_column_blob(stmt, 2);
-        int nbytes = sqlite3_column_bytes(stmt, 2);
-        if (blob != NULL && nbytes == (int)sizeof(float) * VM_EMB_DIM) {
-            const float *vec = (const float *)blob;
-            double dot = 0.0;
-            for (int i = 0; i < VM_EMB_DIM; ++i) dot += (double)qv[i] * vec[i];
-            cosine = dot; /* ambos normalizados en origen */
-        }
-        double hit_text = (text != NULL && strstr(text, query) != NULL)
-                              ? 1.0 : 0.0;
-        double hybrid = 0.7 * ((cosine + 1.0) / 2.0) + 0.3 * hit_text;
-        if (n_hits == cap) {
-            cap = (cap == 0) ? 16 : cap * 2;
-            hits = (HybridHit *)realloc(hits, cap * sizeof(HybridHit));
-            if (hits == NULL) {
-                sqlite3_finalize(stmt);
-                return vm_fail(vm, "sin memoria en hibrida");
-            }
-        }
-        hits[n_hits].id = sqlite3_column_int64(stmt, 0);
-        hits[n_hits].hybrid = hybrid;
-        n_hits++;
+    for (size_t ci = 0; ci < n_cand; ++ci) {
+        sqlite3_bind_double(stmt, 1, (double)cand[ci]);
         rc = sqlite3_step(stmt);
+        if (rc == VM_SQLITE_ROW) {
+            const char *text = (const char *)sqlite3_column_text(stmt, 0);
+            double cosine = 0.0;
+            const void *blob = sqlite3_column_blob(stmt, 1);
+            int nbytes = sqlite3_column_bytes(stmt, 1);
+            if (blob != NULL && nbytes == (int)sizeof(float) * VM_EMB_DIM) {
+                const float *vec = (const float *)blob;
+                double dot = 0.0;
+                for (int i = 0; i < VM_EMB_DIM; ++i) dot += (double)qv[i] * vec[i];
+                cosine = dot; /* ambos normalizados en origen */
+            }
+            double hit_text = (text != NULL && strstr(text, query) != NULL)
+                                  ? 1.0 : 0.0;
+            double hybrid = 0.7 * ((cosine + 1.0) / 2.0) + 0.3 * hit_text;
+            if (n_hits == cap) {
+                cap = (cap == 0) ? 16 : cap * 2;
+                HybridHit *new_hits = (HybridHit *)realloc(
+                    hits, cap * sizeof(HybridHit));
+                if (new_hits == NULL) {
+                    sqlite3_finalize(stmt);
+                    free(hits);
+                    free(cand);
+                    return vm_fail(vm, "sin memoria en hibrida");
+                }
+                hits = new_hits;
+            }
+            hits[n_hits].id = cand[ci];
+            hits[n_hits].hybrid = hybrid;
+            n_hits++;
+        }
+        sqlite3_reset(stmt);
     }
     sqlite3_finalize(stmt);
+    free(cand);
 
     if (n_hits > 1) {
         qsort(hits, n_hits, sizeof(HybridHit), vm_hybrid_cmp);
@@ -781,6 +1355,14 @@ int vm_script_save_ex(Vm *vm, const char *name, const char *body,
     sqlite3_finalize(stmt);
     if (rc != VM_SQLITE_DONE) {
         return vm_fail(vm, "sqlite: guardar version");
+    }
+    {
+        char detalle[256];
+        snprintf(detalle, sizeof(detalle),
+                 "{\"version\":%d,\"hash\":\"%s\",\"parent_hash\":\"%s\"}",
+                 version, hash,
+                 parent_eff != NULL ? parent_eff : "");
+        vm_audit_event(vm, author_eff, "script_save", name, detalle);
     }
     return 0;
 }
@@ -1039,6 +1621,304 @@ static int vm_exec_sql(Vm *vm, const char *sql)
     return 0;
 }
 
+static int vm_exec_brain_param(Vm *vm, const char *sql, const char *brain)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return -1;
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return (rc == VM_SQLITE_DONE) ? 0 : -1;
+}
+
+/* Pobla el registro declarativo del Apendice B (bodies, layers, neurons,
+ * synapses, plasticity_rules) desde el estado vivo de la VM, dentro de
+ * la misma transaccion que el snapshot. Las snapshot_* son el almacen
+ * operativo de carga; estas tablas son su registro consultable con
+ * claves foraneas (I1: toda sinapsis referencia neuronas existentes). */
+static int vm_snapshot_register(Vm *vm, const char *brain)
+{
+    static const char *kind_names[5] = {
+        "LIF", "Izhikevich", "AdEx", "Hodgkin-Huxley", "Multi2"
+    };
+    static const char *mode_names[3] = {"pairwise", "triplet", "bcm"};
+    sqlite3_stmt *stmt = NULL;
+    int rc;
+
+    rc = sqlite3_prepare_v2(vm->db,
+        "INSERT OR IGNORE INTO brains(name, created_ms, version) "
+        "VALUES(?1, ?2, 0);", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: registrar cerebro");
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 2, vm->time_ms);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != VM_SQLITE_DONE) {
+        return vm_fail(vm, "sqlite: registrar cerebro");
+    }
+
+    if (vm_exec_brain_param(vm,
+            "DELETE FROM synapses WHERE brain_id=?1;", brain) != 0 ||
+        vm_exec_brain_param(vm,
+            "DELETE FROM neurons WHERE layer_id IN "
+            "(SELECT id FROM layers WHERE brain_id=?1);", brain) != 0 ||
+        vm_exec_brain_param(vm,
+            "DELETE FROM layers WHERE brain_id=?1;", brain) != 0 ||
+        vm_exec_brain_param(vm,
+            "DELETE FROM plasticity_rules WHERE brain_id=?1;", brain) != 0) {
+        return vm_fail(vm, "sqlite: limpiar registro anterior");
+    }
+
+    /* bodies: una fila por cuerpo guardado (id = nombre del cuerpo). */
+    {
+        char programa[256];
+        char hash[17];
+        snprintf(programa, sizeof(programa),
+                 "snapshot neurons=%d synapses=%d dt=%g plasticity_mode=%d",
+                 vm->n_neurons, vm->n_synapses, vm->dt_ms,
+                 vm->plasticity_mode);
+        vm_fnv1a_hex(programa, hash);
+        rc = sqlite3_prepare_v2(vm->db,
+            "INSERT INTO bodies(id, brain_id, nombre, programa,"
+            " hash_programa, activo) VALUES(?1, ?2, ?3, ?4, ?5, 1) "
+            "ON CONFLICT(brain_id, nombre) DO UPDATE SET "
+            "programa=excluded.programa,"
+            "hash_programa=excluded.hash_programa, activo=1;",
+            -1, &stmt, NULL);
+        if (rc != VM_SQLITE_OK || stmt == NULL) {
+            return vm_fail(vm, "sqlite: registrar cuerpo");
+        }
+        sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, brain, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, brain, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, programa, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 5, hash, -1, VM_SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != VM_SQLITE_DONE) {
+            return vm_fail(vm, "sqlite: registrar cuerpo");
+        }
+    }
+
+    /* layers: una por modelo presente en la red. */
+    long long layer_id_by_kind[5];
+    for (int k = 0; k < 5; ++k) layer_id_by_kind[k] = -1;
+    for (int kind = 0; kind < 5; ++kind) {
+        long count = 0;
+        for (int i = 0; i < vm->n_neurons; ++i) {
+            if (vm->neuron_kind[i] == kind) count++;
+        }
+        if (count == 0) continue;
+        char params[160];
+        snprintf(params, sizeof(params),
+                 "{\"dt_ms\":%g,\"plasticity_mode\":%d}",
+                 vm->dt_ms, vm->plasticity_mode);
+        rc = sqlite3_prepare_v2(vm->db,
+            "INSERT INTO layers(brain_id, nombre, n_neuronas, modelo,"
+            " params_json) VALUES(?1, ?2, ?3, ?4, ?5);",
+            -1, &stmt, NULL);
+        if (rc != VM_SQLITE_OK || stmt == NULL) {
+            return vm_fail(vm, "sqlite: registrar capa");
+        }
+        sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, kind_names[kind], -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_double(stmt, 3, (double)count);
+        sqlite3_bind_text(stmt, 4, kind_names[kind], -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 5, params, -1, VM_SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != VM_SQLITE_DONE) {
+            return vm_fail(vm, "sqlite: registrar capa");
+        }
+        layer_id_by_kind[kind] = sqlite3_last_insert_rowid(vm->db);
+    }
+
+    /* neurons: indice -> fila (para las FK de synapses). */
+    long long *neuron_ids = (long long *)malloc(
+        (size_t)(vm->n_neurons > 0 ? vm->n_neurons : 1) * sizeof(long long));
+    if (neuron_ids == NULL) return vm_fail(vm, "sin memoria en registro");
+    rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO neurons(layer_id, indice, params_json) "
+        "VALUES(?1, ?2, ?3);", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        free(neuron_ids);
+        return vm_fail(vm, "sqlite: registrar neuronas");
+    }
+    for (int i = 0; i < vm->n_neurons; ++i) {
+        char json[1024];
+        int kind = vm->neuron_kind[i];
+        switch (kind) {
+        case 1:
+            snprintf(json, sizeof(json),
+                     "{\"kind\":\"Izhikevich\",\"a\":%g,\"b\":%g,\"c\":%g,"
+                     "\"d\":%g,\"v\":%g,\"u\":%g,\"i_ext\":%g,\"spikes\":%ld}",
+                     vm->izh_neurons[i].a, vm->izh_neurons[i].b,
+                     vm->izh_neurons[i].c, vm->izh_neurons[i].d,
+                     vm->izh_neurons[i].v, vm->izh_neurons[i].u,
+                     vm->base_ext[i], vm->spike_counts[i]);
+            break;
+        case 2:
+            snprintf(json, sizeof(json),
+                     "{\"kind\":\"AdEx\",\"tau_m\":%g,\"v_rest\":%g,"
+                     "\"v_thresh\":%g,\"v_reset\":%g,\"r_m\":%g,"
+                     "\"delta_t\":%g,\"tau_w\":%g,\"a\":%g,\"b\":%g,"
+                     "\"v\":%g,\"w\":%g,\"i_ext\":%g,\"spikes\":%ld}",
+                     vm->adex_neurons[i].tau_m, vm->adex_neurons[i].v_rest,
+                     vm->base_thresh[i], vm->adex_neurons[i].v_reset,
+                     vm->adex_neurons[i].r_m, vm->adex_neurons[i].delta_t,
+                     vm->adex_neurons[i].tau_w, vm->adex_neurons[i].a,
+                     vm->adex_neurons[i].b, vm->adex_neurons[i].v,
+                     vm->adex_neurons[i].w, vm->base_ext[i],
+                     vm->spike_counts[i]);
+            break;
+        case 3:
+            snprintf(json, sizeof(json),
+                     "{\"kind\":\"Hodgkin-Huxley\",\"v\":%g,\"m\":%g,"
+                     "\"h\":%g,\"n\":%g,\"i_ext\":%g,\"spikes\":%ld}",
+                     vm->hh_neurons[i].v, vm->hh_neurons[i].m,
+                     vm->hh_neurons[i].h, vm->hh_neurons[i].n,
+                     vm->base_ext[i], vm->spike_counts[i]);
+            break;
+        case 4:
+            snprintf(json, sizeof(json),
+                     "{\"kind\":\"Multi2\",\"tau_m\":%g,\"v_rest\":%g,"
+                     "\"v_thresh\":%g,\"v_reset\":%g,\"r_m\":%g,"
+                     "\"tau_d\":%g,\"v_rest_d\":%g,\"r_d\":%g,\"g_c\":%g,"
+                     "\"v_s\":%g,\"v_d\":%g,\"i_soma\":%g,\"i_dend\":%g,"
+                     "\"spikes\":%ld}",
+                     vm->multi_neurons[i].tau_m,
+                     vm->multi_neurons[i].v_rest_s, vm->base_thresh[i],
+                     vm->multi_neurons[i].v_reset,
+                     vm->multi_neurons[i].r_m, vm->multi_neurons[i].tau_d,
+                     vm->multi_neurons[i].v_rest_d,
+                     vm->multi_neurons[i].r_d, vm->multi_neurons[i].g_c,
+                     vm->multi_neurons[i].v_s, vm->multi_neurons[i].v_d,
+                     vm->base_ext[i], vm->base_dend_ext[i],
+                     vm->spike_counts[i]);
+            break;
+        default:
+            snprintf(json, sizeof(json),
+                     "{\"kind\":\"LIF\",\"tau_m\":%g,\"v_rest\":%g,"
+                     "\"v_thresh\":%g,\"v_reset\":%g,\"r_m\":%g,"
+                     "\"v\":%g,\"i_ext\":%g,\"spikes\":%ld}",
+                     vm->neurons[i].tau_m, vm->neurons[i].v_rest,
+                     vm->base_thresh[i], vm->neurons[i].v_reset,
+                     vm->neurons[i].r_m, vm->neurons[i].v,
+                     vm->base_ext[i], vm->spike_counts[i]);
+            break;
+        }
+        sqlite3_bind_double(stmt, 1, (double)layer_id_by_kind[kind]);
+        sqlite3_bind_double(stmt, 2, (double)i);
+        sqlite3_bind_text(stmt, 3, json, -1, VM_SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        if (rc != VM_SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            free(neuron_ids);
+            return vm_fail(vm, "sqlite: registrar neurona");
+        }
+        neuron_ids[i] = sqlite3_last_insert_rowid(vm->db);
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+
+    /* synapses: pre/post como filas de neurons (FK, invariante I1). */
+    rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO synapses(brain_id, pre, post, peso, retardo_ms,"
+        " regla, params_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        free(neuron_ids);
+        return vm_fail(vm, "sqlite: registrar sinapsis");
+    }
+    for (int e = 0; e < vm->n_synapses; ++e) {
+        int is_basic = vm->syn_is_basic[e];
+        const char *regla = (is_basic == 2) ? "electrical"
+                          : (is_basic == 1) ? "basic"
+                          : vm->synapses[e].nmda ? "NMDA" : "chemical";
+        double peso = is_basic ? vm->basics[e].conductance
+                               : vm->synapses[e].w;
+        double retardo = is_basic ? vm->basics[e].delay
+                                  : vm->synapses[e].delay;
+        char json[512];
+        snprintf(json, sizeof(json),
+                 "{\"conductance\":%g,\"tau_rise\":%g,\"tau_decay\":%g,"
+                 "\"reversal\":%g,\"g\":%g,\"active\":%d,\"nmda\":%d}",
+                 is_basic ? vm->basics[e].conductance
+                          : vm->synapses[e].conductance,
+                 is_basic ? 0.5 : vm->synapses[e].tau_rise,
+                 is_basic ? 5.0 : vm->synapses[e].tau_decay,
+                 is_basic ? vm->basics[e].reversal
+                          : vm->synapses[e].reversal,
+                 is_basic ? 0.0 : vm->synapses[e].g,
+                 vm->syn_active[e] ? 1 : 0,
+                 (is_basic == 0 && vm->synapses[e].nmda) ? 1 : 0);
+        sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_double(stmt, 2, (double)neuron_ids[vm->syn_pre[e]]);
+        sqlite3_bind_double(stmt, 3, (double)neuron_ids[vm->syn_post[e]]);
+        sqlite3_bind_double(stmt, 4, peso);
+        sqlite3_bind_double(stmt, 5, retardo);
+        sqlite3_bind_text(stmt, 6, regla, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 7, json, -1, VM_SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        if (rc != VM_SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            free(neuron_ids);
+            return vm_fail(vm, "sqlite: registrar sinapsis");
+        }
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+    free(neuron_ids);
+
+    /* plasticity_rules: modo vigente + parametros de modulacion. */
+    {
+        char params[384];
+        snprintf(params, sizeof(params),
+                 "{\"dopamine\":%g,\"homeo_target_hz\":%g,"
+                 "\"homeo_eta\":%g,\"homeo_tau_ms\":%g,"
+                 "\"prune_period_steps\":%ld,\"prune_w_threshold\":%g}",
+                 vm->dopamine, vm->homeo_target_hz, vm->homeo_eta,
+                 vm->homeo_tau_ms, vm->prune_period_steps,
+                 vm->prune_w_threshold);
+        rc = sqlite3_prepare_v2(vm->db,
+            "INSERT INTO plasticity_rules(brain_id, nombre, params_json) "
+            "VALUES(?1, ?2, ?3) "
+            "ON CONFLICT(brain_id, nombre) DO UPDATE SET "
+            "params_json=excluded.params_json;",
+            -1, &stmt, NULL);
+        if (rc != VM_SQLITE_OK || stmt == NULL) {
+            return vm_fail(vm, "sqlite: registrar regla de plasticidad");
+        }
+        sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, mode_names[vm->plasticity_mode],
+                          -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, params, -1, VM_SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != VM_SQLITE_DONE) {
+            return vm_fail(vm, "sqlite: registrar regla de plasticidad");
+        }
+    }
+
+    /* metrics del snapshot (observabilidad). */
+    {
+        long total_spikes = 0;
+        for (int i = 0; i < vm->n_neurons; ++i) {
+            total_spikes += vm->spike_counts[i];
+        }
+        vm_record_metric(vm, "snapshot.neurons", (double)vm->n_neurons,
+                         "neuronas");
+        vm_record_metric(vm, "snapshot.synapses", (double)vm->n_synapses,
+                         "sinapsis");
+        vm_record_metric(vm, "snapshot.spikes", (double)total_spikes,
+                         "spikes");
+    }
+    return 0;
+}
+
 static int vm_snapshot_save(Vm *vm, const char *brain)
 {
     int own_tx = !vm->in_tx;
@@ -1121,7 +2001,7 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
 
     rc = sqlite3_prepare_v2(vm->db,
         "INSERT INTO snapshot_synapses VALUES"
-        "(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13);",
+        "(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
@@ -1143,6 +2023,8 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
         sqlite3_bind_double(stmt, 11, is_basic ? 0.0 : s->g_rise);
         sqlite3_bind_double(stmt, 12, (double)is_basic);
         sqlite3_bind_double(stmt, 13, vm->syn_active[e] ? 1.0 : 0.0);
+        sqlite3_bind_double(stmt, 14,
+                            (is_basic == 0 && s->nmda) ? 1.0 : 0.0);
         if (sqlite3_step(stmt) != VM_SQLITE_DONE) {
             sqlite3_finalize(stmt);
             if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
@@ -1152,7 +2034,18 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
     }
     sqlite3_finalize(stmt);
 
+    if (vm_snapshot_register(vm, brain) != 0) {
+        if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+        return -1;
+    }
     if (own_tx && vm_exec_sql(vm, "COMMIT;") != 0) return -1;
+    {
+        char detalle[160];
+        snprintf(detalle, sizeof(detalle),
+                 "{\"neurons\":%d,\"synapses\":%d}",
+                 vm->n_neurons, vm->n_synapses);
+        vm_audit_event(vm, "vm", "snapshot_save", brain, detalle);
+    }
     return 0;
 }
 
@@ -1283,7 +2176,7 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
 
     rc = sqlite3_prepare_v2(vm->db,
         "SELECT pre_idx,post_idx,delay,conductance,tau_rise,tau_decay,"
-        "reversal,w,g,g_rise,is_basic,active "
+        "reversal,w,g,g_rise,is_basic,active,nmda "
         "FROM snapshot_synapses WHERE brain=?1 "
         "ORDER BY pre_idx,post_idx;",
         -1, &stmt, NULL);
@@ -1316,6 +2209,7 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
             vm->synapses[e].w = sqlite3_column_double(stmt, 7);
             vm->synapses[e].g = sqlite3_column_double(stmt, 8);
             vm->synapses[e].g_rise = sqlite3_column_double(stmt, 9);
+            vm->synapses[e].nmda = sqlite3_column_int64(stmt, 12) ? 1 : 0;
             vm->syn_decay_g[e] = exp(-vm->dt_ms / decay);
             vm->syn_decay_rise[e] = exp(-vm->dt_ms / rise);
             vm->syn_peak[e] = chemical_normalization_peak(&vm->synapses[e]);
@@ -1326,6 +2220,60 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
         rc = sqlite3_step(stmt);
     }
     sqlite3_finalize(stmt);
+    {
+        char detalle[160];
+        snprintf(detalle, sizeof(detalle),
+                 "{\"neurons\":%d,\"synapses\":%d}",
+                 vm->n_neurons, vm->n_synapses);
+        vm_audit_event(vm, "vm", "snapshot_load", brain, detalle);
+    }
+    return 0;
+}
+
+static int vm_registry_count(Vm *vm, const char *sql, const char *brain,
+                             long *out)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) return -1;
+    if (brain != NULL) {
+        sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    }
+    int ok = (sqlite3_step(stmt) == VM_SQLITE_ROW);
+    if (ok) *out = (long)sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    return ok ? 0 : -1;
+}
+
+int vm_registry_info(Vm *vm, const char *brain, VmRegistryInfo *out)
+{
+    if (vm == NULL || brain == NULL || out == NULL) return -1;
+    memset(out, 0, sizeof(*out));
+    if (vm_registry_count(vm,
+            "SELECT COUNT(*) FROM bodies WHERE brain_id=?1;",
+            brain, &out->bodies) != 0) return -1;
+    if (vm_registry_count(vm,
+            "SELECT COUNT(*) FROM layers WHERE brain_id=?1;",
+            brain, &out->layers) != 0) return -1;
+    if (vm_registry_count(vm,
+            "SELECT COUNT(*) FROM neurons n JOIN layers l"
+            " ON l.id=n.layer_id WHERE l.brain_id=?1;",
+            brain, &out->neurons) != 0) return -1;
+    if (vm_registry_count(vm,
+            "SELECT COUNT(*) FROM synapses WHERE brain_id=?1;",
+            brain, &out->synapses) != 0) return -1;
+    if (vm_registry_count(vm,
+            "SELECT COUNT(*) FROM synapses s"
+            " JOIN neurons pn ON pn.id=s.pre"
+            " JOIN neurons dn ON dn.id=s.post WHERE s.brain_id=?1;",
+            brain, &out->joined_synapses) != 0) return -1;
+    if (vm_registry_count(vm,
+            "SELECT COUNT(*) FROM plasticity_rules WHERE brain_id=?1;",
+            brain, &out->plasticity_rules) != 0) return -1;
+    if (vm_registry_count(vm, "SELECT COUNT(*) FROM metrics;",
+                          NULL, &out->metrics) != 0) return -1;
+    if (vm_registry_count(vm, "SELECT COUNT(*) FROM audit_log;",
+                          NULL, &out->audit_log) != 0) return -1;
     return 0;
 }
 
@@ -1406,6 +2354,11 @@ static int vm_session_open(Vm *vm, const char *brain)
     vm->session_brain = (char *)malloc(strlen(brain) + 1);
     if (vm->session_brain == NULL) return vm_fail(vm, "sin memoria");
     strcpy(vm->session_brain, brain);
+    {
+        char detalle[128];
+        snprintf(detalle, sizeof(detalle), "{\"version\":%d}", version);
+        vm_audit_event(vm, "vm", "session_open", brain, detalle);
+    }
     return 0;
 }
 
@@ -1430,6 +2383,8 @@ static int vm_session_close(Vm *vm)
     if (rc != VM_SQLITE_DONE) {
         return vm_fail(vm, "sqlite: cerrar sesion");
     }
+    vm_audit_event(vm, "vm", "session_close",
+                   vm->session_brain != NULL ? vm->session_brain : "", "{}");
     free(vm->session_brain);
     vm->session_brain = NULL;
     vm->session_id = 0;

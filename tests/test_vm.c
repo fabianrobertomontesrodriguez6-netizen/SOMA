@@ -29,6 +29,38 @@ static int failures = 0;
         }                                                                       \
     } while (0)
 
+/* Declaraciones minimas de SQLite para consultas directas de esquema
+ * en los tests de registro (mismo soname runtime que vm.c). */
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+int sqlite3_open(const char *filename, sqlite3 **db);
+int sqlite3_close(sqlite3 *db);
+int sqlite3_prepare_v2(sqlite3 *db, const char *sql, int nbyte,
+                       sqlite3_stmt **stmt, const char **tail);
+long long sqlite3_column_int64(sqlite3_stmt *stmt, int col);
+int sqlite3_step(sqlite3_stmt *stmt);
+int sqlite3_finalize(sqlite3_stmt *stmt);
+
+static long query_count(const char *db_path, const char *sql)
+{
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(db_path, &db) == 0);
+    if (db == NULL) return -1;
+    sqlite3_stmt *stmt = NULL;
+    CHECK(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == 0);
+    if (stmt == NULL) {
+        sqlite3_close(db);
+        return -1;
+    }
+    long out = -1;
+    if (sqlite3_step(stmt) == 100) {
+        out = (long)sqlite3_column_int64(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return out;
+}
+
 static int run_text(Vm *vm, const char *text)
 {
     VmInstr *code = NULL;
@@ -475,10 +507,11 @@ static void test_hybrid_replay_optimistic(void)
     CHECK(run_text(vm, "PUSH_CONST 0.8\nMEM_STORE \"gato negro\"\nHALT\n") == 0);
     CHECK(run_text(vm, "PUSH_CONST 0.8\nMEM_STORE \"perro blanco\"\nHALT\n") == 0);
 
-    /* Hibrida: encuentra ambos y empuja el conteo. */
+    /* Hibrida indexada (FTS primero): solo el candidato textual
+     * ("gato negro") entra a reordenamiento; empuja el conteo 1. */
     CHECK(run_text(vm, "MEM_RECALL_HYBRID \"gato\" 2\nHALT\n") == 0);
     CHECK(vm_stack_top(vm, &top) == 0);
-    CHECK_NEAR(top, 2.0, 1e-12);
+    CHECK_NEAR(top, 1.0, 1e-12);
     CHECK(run_text(vm, "POP\nHALT\n") == 0);
 
     /* Replay: una recuperacion logueada (arriba) refuerza +0.05. */
@@ -751,6 +784,99 @@ static void test_vm_sampled_replay_provenance_snapshot(void)
     unlink(tmpl);
 }
 
+static void test_vm_registry_and_indexed_hybrid(void)
+{
+    char tmpl[] = "/tmp/soma_vm_registry_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+
+    /* Indice FTS5 poblado por triggers al almacenar. */
+    CHECK(run_text(vm, "PUSH_CONST 0.9\nMEM_STORE \"gato negro\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.8\nMEM_STORE \"gatos negros\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.7\nMEM_STORE \"perro blanco\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.6\nMEM_STORE \"pez rojo\"\nHALT\n") == 0);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM engrams_fts;") == 4);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM engram_dims;") > 0);
+
+    /* Hibrida indexada: "gato" con prefijo encuentra gato y gatos. */
+    CHECK(run_text(vm, "MEM_RECALL_HYBRID \"gato\" 2\nHALT\n") == 0);
+    double top = 0.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK(top >= 2.0);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+
+    /* El trigger de borrado mantiene el indice (pez rojo = id 4). */
+    CHECK(run_text(vm, "PUSH_CONST 4\nMEM_FORGET_ID\nHALT\n") == 0);
+    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM engrams_fts;") == 3);
+
+    /* Snapshot NMDA: registro del Apendice B poblado en la misma tx. */
+    CHECK(run_text(vm,
+        "PUSH_CONST 250\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 0\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 0\nPUSH_CONST 1\nPUSH_CONST 50\nPUSH_CONST 5\n"
+        "PUSH_CONST 50\nPUSH_CONST 100\nPUSH_CONST 0\n"
+        "NEW_SYNAPSE_NMDA_REV\n"
+        "PUSH_CONST 1000\nTICK\n"
+        "PUSH_CONST 1\nSPIKES\nHALT\n") == 0);
+    double persisted_post = 0.0;
+    CHECK(vm_stack_top(vm, &persisted_post) == 0);
+    CHECK(persisted_post > 0.0);
+    CHECK(run_text(vm, "POP\nSNAPSHOT_SAVE \"pair1\"\nHALT\n") == 0);
+
+    VmRegistryInfo info;
+    CHECK(vm_registry_info(vm, "pair1", &info) == 0);
+    CHECK(info.bodies == 1);
+    CHECK(info.layers == 1);
+    CHECK(info.neurons == 2);
+    CHECK(info.synapses == 1);
+    CHECK(info.joined_synapses == 1);
+    CHECK(info.plasticity_rules == 1);
+    CHECK(info.metrics >= 3);
+    long audit_before = info.audit_log;
+    CHECK(audit_before >= 1);
+
+    /* El flag NMDA persiste en el snapshot (consulta directa). */
+    CHECK(query_count(tmpl,
+        "SELECT nmda FROM snapshot_synapses WHERE brain='pair1';") == 1);
+
+    /* Guardar un script audita (append-only). */
+    CHECK(vm_script_save_ex(vm, "aud1", "PUSH_CONST 1\nHALT\n",
+                            "alice", NULL) == 0);
+    CHECK(vm_registry_info(vm, "pair1", &info) == 0);
+    CHECK(info.audit_log == audit_before + 1);
+
+    vm_destroy(vm);
+
+    /* El registro persiste al reabrir; cargar y seguir piensa. */
+    Vm *vm2 = vm_create(tmpl);
+    CHECK(vm2 != NULL);
+    if (vm2 == NULL) {
+        unlink(tmpl);
+        return;
+    }
+    CHECK(vm_registry_info(vm2, "pair1", &info) == 0);
+    CHECK(info.neurons == 2);
+    CHECK(info.joined_synapses == 1);
+    CHECK(run_text(vm2,
+        "SNAPSHOT_LOAD \"pair1\"\nPUSH_CONST 1\nSPIKES\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm2, &top) == 0);
+    CHECK_NEAR(top, persisted_post, 1e-12);
+    CHECK(run_text(vm2,
+        "POP\nPUSH_CONST 1000\nTICK\nPUSH_CONST 1\nSPIKES\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm2, &top) == 0);
+    CHECK(top > persisted_post);
+    vm_destroy(vm2);
+    unlink(tmpl);
+}
+
 int main(void)
 {
     test_arithmetic();
@@ -765,6 +891,7 @@ int main(void)
     test_vm_new_models_and_dt();
     test_vm_plasticity_homeo_pruning();
     test_vm_sampled_replay_provenance_snapshot();
+    test_vm_registry_and_indexed_hybrid();
     test_bad_program();
 
     if (failures != 0) {
