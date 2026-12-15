@@ -107,6 +107,14 @@ diff antes de commitearlo; `make test` no lo necesita.
   `bytecode`/`aprobado`/`recalls.session_id` según arriba.
 - Modelo semántico propio empaquetado (hoy el embedder externo hay que
   aportarlo por `SOMA_EMBED_CMD`).
+- **LLM nativo en Soma (futuro, no para ahora)**: un modelo de lenguaje
+  escrito *en el propio lenguaje* (programas `.soma` con cuerpos
+  neuronales que aprenden en línea), no un driver de Python que maneje
+  la VM desde fuera. Requiere antes que el lenguaje tenga casi todo el
+  stack: bucles y variables en el frontend de cuerpo, E/S de texto
+  tokenizado en el lenguaje, tareas de aprendizaje con recompensa
+  expresables en `.soma`, y sinaptogénesis (altas estructurales).
+  Un prototipo reservoir+Python se descartó por no cumplir esto.
 - Solver: `midpoint`/`rk4` verdaderos en neurona única LIF vía C
   (`sim_run_lif_ex2`) y en par/red con la corriente sináptica
   congelada por paso (`sim_lif_step`); la VM sigue exigiendo Euler.
