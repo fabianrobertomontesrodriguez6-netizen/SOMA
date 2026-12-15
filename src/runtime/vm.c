@@ -1095,6 +1095,26 @@ static int vm_migrate_prototype_tables(sqlite3 *db)
     return 0;
 }
 
+/* schema_migrations.aplicada_en REAL -> TEXT (ultimo ts REAL). */
+static int vm_migrate_aplicada_en(sqlite3 *db)
+{
+    char typebuf[64];
+    vm_column_type(db, "schema_migrations", "aplicada_en", typebuf,
+                   sizeof(typebuf));
+    if (typebuf[0] == '\0' || strcmp(typebuf, "TEXT") == 0) return 0;
+    static const char script[] =
+        "BEGIN;"
+        "CREATE TABLE schema_migrations_new("
+        " version INTEGER PRIMARY KEY, aplicada_en TEXT NOT NULL);"
+        "INSERT INTO schema_migrations_new(version, aplicada_en)"
+        " SELECT version, CAST(aplicada_en AS TEXT)"
+        " FROM schema_migrations;"
+        "DROP TABLE schema_migrations;"
+        "ALTER TABLE schema_migrations_new RENAME TO schema_migrations;"
+        "COMMIT;";
+    return vm_exec_script(db, script);
+}
+
 /* Carga la extension vec0 (sqlite-vec) si esta disponible: ruta de
  * SOMA_VEC0_PATH, o extensions/vec0.so junto al ejecutable (build/..)
  * o en el cwd. Sin extension, la recuperacion sigue con FTS+dims. */
@@ -1272,7 +1292,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
              * las tablas del prototipo siguen REAL ms (desviacion
              * declarada frente al TEXT del diseño en esas tablas). */
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
-            " version INTEGER PRIMARY KEY, aplicada_en REAL NOT NULL);"
+            " version INTEGER PRIMARY KEY, aplicada_en TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS bodies ("
             " id TEXT PRIMARY KEY,"
             " brain_id TEXT NOT NULL REFERENCES brains(id),"
@@ -1419,7 +1439,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 if (merr != NULL) sqlite3_free(merr); /* duplicada: ok */
             }
         }
-        if (vm_migrate_prototype_tables(vm->db) != 0) {
+        if (vm_migrate_prototype_tables(vm->db) != 0 ||
+            vm_migrate_aplicada_en(vm->db) != 0) {
             sqlite3_close(vm->db);
             free(vm);
             return NULL;

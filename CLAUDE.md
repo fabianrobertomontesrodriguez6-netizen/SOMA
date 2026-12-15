@@ -96,8 +96,7 @@ diff antes de commitearlo; `make test` no lo necesita.
   0.16 ms sin sinapsis ✅, 1.5 ms con 10⁵ ❌, 17.5 ms/paso a 10⁶).
   Es una reescritura del kernel de red, no un parche.
 - Desviaciones menores del Apéndice B: `engram_vectors` sigue siendo
-  BLOB (+ `engram_vec` vec0 en paralelo); timestamps REAL en tablas
-  `snapshot_*` (sin ts) y en `schema_migrations.aplicada_en`;
+  BLOB (+ `engram_vec` vec0 en paralelo);
   `bytecode`/`aprobado`/`recalls.session_id` según arriba.
 - Modelo semántico propio empaquetado (hoy el embedder externo hay que
   aportarlo por `SOMA_EMBED_CMD`).
