@@ -137,6 +137,66 @@ static void test_memory_persists(void)
     unlink(tmpl);
 }
 
+static void test_forget_consolidate_and_scripts(void)
+{
+    char tmpl[] = "/tmp/soma_vm_m3_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+
+    double top = 0.0;
+    CHECK(run_text(vm, "PUSH_CONST 0.9\nMEM_STORE \"gato negro\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.2\nMEM_STORE \"pez rojo\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 0.5\nMEM_STORE \"gato negro\"\nHALT\n") == 0);
+
+    /* Olvido: umbral 0.5 borra solo el de 0.2. */
+    CHECK(run_text(vm, "PUSH_CONST 0.5\nMEM_FORGET\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 1.0, 1e-12);
+    CHECK(run_text(vm, "MEM_RECALL \"pez\"\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, -1.0, 1e-12);
+
+    /* Consolidacion: tres filas "gato negro" se fusionan en la mas
+     * reciente (0.7): se eliminan 2 duplicados. */
+    CHECK(run_text(vm, "PUSH_CONST 0.7\nMEM_STORE \"gato negro\"\nHALT\n") == 0);
+    CHECK(run_text(vm, "MEM_CONSOLIDATE\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 2.0, 1e-12);
+    CHECK(run_text(vm, "MEM_RECALL \"gato\"\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 0.7, 1e-12);
+
+    /* Scripts en BD + sandbox por proceso. */
+    CHECK(vm_script_save(vm, "saludo",
+        "PUSH_CONST 40\nPUSH_CONST 2\nADD\nPRINT\nHALT\n") == 0);
+    CHECK(vm_script_save(vm, "escribe",
+        "PUSH_CONST 0.5\nMEM_STORE \"x\"\nHALT\n") == 0);
+    CHECK(vm_script_save(vm, "bucle", "JUMP 0\n") == 0);
+    vm_destroy(vm);
+
+    char buf[4096];
+    CHECK(vm_run_script_sandboxed(tmpl, "saludo", 5.0,
+                                  buf, sizeof(buf)) == 0);
+    CHECK(strstr(buf, "42") != NULL);
+    /* El hijo abre la BD en solo lectura: MEM_STORE debe fallar. */
+    CHECK(vm_run_script_sandboxed(tmpl, "escribe", 5.0,
+                                  buf, sizeof(buf)) != 0);
+    /* Bucle infinito: el timeout lo mata (rc=1) sin colgar el test. */
+    CHECK(vm_run_script_sandboxed(tmpl, "bucle", 1.0,
+                                  buf, sizeof(buf)) == 1);
+    /* Nombre inexistente. */
+    CHECK(vm_run_script_sandboxed(tmpl, "no-existe", 5.0,
+                                  buf, sizeof(buf)) == -1);
+    unlink(tmpl);
+}
+
 static void test_bad_program(void)
 {
     VmInstr *code = NULL;
@@ -198,6 +258,7 @@ int main(void)
     test_vm_synapse();
     test_neuron_tick();
     test_memory_persists();
+    test_forget_consolidate_and_scripts();
     test_bad_program();
 
     if (failures != 0) {

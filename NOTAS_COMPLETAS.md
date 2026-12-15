@@ -28,7 +28,7 @@ Regla clave: empezar con un lenguaje pequeño que funcione, no uno ambicioso a m
 |---|---|
 | **M1** — un cuerpo guarda y recupera episodios entre dos sesiones distintas | ✅hecho |
 | **M2** — red LIF con sinapsis (retardo + AMPA) validada contra el runtime C | ✅hecho: basic y chemical con retardo real, par estable en tests |
-| **M3** — consolidación, olvido y script recuperado ejecutado desde la BD | 🟡parcial: consolidación/olvido/scripts hechos; falta el sandbox por proceso |
+| **M3** — consolidación, olvido y script recuperado ejecutado desde la BD | ✅hecho (corte): `MEM_FORGET`/`MEM_CONSOLIDATE` con auditoría en SQLite y scripts recuperados ejecutados en sandbox por proceso (fork/exec, RLIMIT_CPU/AS, timeout, BD solo lectura); falta la recuperación híbrida/embeddings de §5.5 completa |
 | **M4** — frontend Soma: lexer, parser, codegen C, `soma run` end-to-end | ✅hecho: 23 tests de frontend en `make test`; STDP pairwise cableado en el par chemical |
 | **M5** — network + benchmark 1000 neuronas con STDP | ✅hecho: `sim_run_network` + CLI `network` + codegen de red; `make bench`: 1000 neuronas, 1 s biológico en 0.65 s de CPU (actividad esparsa); balance E/I con heterogeneidad e inhibición rápida (preset CV-ISI 0.90, sync 3.5) |
 

@@ -98,5 +98,12 @@ vm_out=$("$BIN" vm examples/vm_demo.txt "$OUT_DIR/vm.db")
 [ "$(echo "$vm_out" | sed -n 1p)" = "4" ]
 [ "$(echo "$vm_out" | sed -n 2p)" = "0.9" ]
 
+# Scripts recuperados de la BD en sandbox (hijo con BD solo lectura)
+"$BIN" script-save "$OUT_DIR/soma.db" demo2 examples/vm_synapse_demo.txt >/dev/null
+[ "$("$BIN" script-run "$OUT_DIR/soma.db" demo2)" = "20" ]
+printf 'JUMP 0\n' > "$OUT_DIR/loop.txt"
+"$BIN" script-save "$OUT_DIR/soma.db" bucle "$OUT_DIR/loop.txt" >/dev/null
+if "$BIN" script-run "$OUT_DIR/soma.db" bucle 1 2>/dev/null; then exit 1; fi
+
 echo "CLI OK: LIF 250pA=$spikes spikes, LIF 0pA=0, Izh I=10 $izh_spikes spikes, Izh I=0 0"
 echo "CLI OK: two chemical pre=$chem_pre post=$chem_post; basic pre=$basic_pre post=$basic_post"

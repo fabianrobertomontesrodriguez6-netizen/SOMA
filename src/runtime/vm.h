@@ -32,6 +32,10 @@ extern "C" {
  *   MEM_STORE "txt"  -> pop score, INSERT INTO engrams(text, score)
  *   MEM_RECALL "txt" -> push(score del engrama mas reciente cuyo texto
  *                       contiene txt, o -1 si no hay ninguno)
+ *   MEM_FORGET       -> pop umbral, DELETE engrams score<umbral,
+ *                       push(conteo borrado) y audita en consolidations
+ *   MEM_CONSOLIDATE  -> fusiona textos duplicados (conserva el mas
+ *                       reciente), push(duplicados eliminados), audita
  *   PRINT            -> pop y printf("%g\n")
  *   HALT             -> fin del programa (rc=0)
  *
@@ -61,7 +65,9 @@ typedef enum {
     VM_NEW_SYNAPSE,
     VM_JUMP,
     VM_JUMP_IF_FALSE,
-    VM_NEW_SYNAPSE_TAUS
+    VM_NEW_SYNAPSE_TAUS,
+    VM_MEM_FORGET,
+    VM_MEM_CONSOLIDATE
 } VmOpcode;
 
 typedef struct {
@@ -73,7 +79,22 @@ typedef struct {
 typedef struct Vm Vm;
 
 Vm *vm_create(const char *db_path); /* ":memory:" si db_path es NULL */
+/* Como vm_create pero abriendo la BD en solo lectura (capacidad db:read
+ * de los scripts recuperados en sandbox, §4.9). */
+Vm *vm_create_readonly(const char *db_path);
 void vm_destroy(Vm *vm);
+
+/* Guarda (upsert por nombre) un script de la VM en la tabla scripts.
+ * 0 ok, -1 error. */
+int vm_script_save(Vm *vm, const char *name, const char *body);
+
+/* Ejecuta el script guardado con `name` en un proceso hijo sandboxeado:
+ * fork+exec del propio binario con RLIMIT_CPU/AS, timeout con SIGKILL y
+ * la BD abierta en solo lectura. Captura su stdout en out_buf.
+ * Devuelve 0 ok, 1 timeout, -1 error (script inexistente o hijo fallo). */
+int vm_run_script_sandboxed(const char *db_path, const char *name,
+                            double timeout_sec,
+                            char *out_buf, size_t out_cap);
 
 /* Ejecuta hasta HALT o fin del programa. 0 ok, -1 error (vm_error). */
 int vm_run(Vm *vm, const VmInstr *code, size_t len);

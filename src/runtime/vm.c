@@ -6,10 +6,16 @@
 #include "synapse.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 /*
  * SQLite sin paquete -dev en esta máquina: se declaran solo las funciones
@@ -19,6 +25,12 @@
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
 int sqlite3_open(const char *filename, sqlite3 **db);
+int sqlite3_open_v2(const char *filename, sqlite3 **db, int flags,
+                    const char *zVfs);
+void sqlite3_free(void *p);
+int sqlite3_changes(sqlite3 *db);
+const char *sqlite3_column_text(sqlite3_stmt *stmt, int col);
+#define VM_SQLITE_OPEN_READONLY 0x00000001
 int sqlite3_close(sqlite3 *db);
 int sqlite3_exec(sqlite3 *db, const char *sql,
                  int (*callback)(void *, int, char **, char **),
@@ -69,30 +81,56 @@ static int vm_fail(Vm *vm, const char *message)
     return -1;
 }
 
-Vm *vm_create(const char *db_path)
+static Vm *vm_create_internal(const char *db_path, int readonly)
 {
     Vm *vm = (Vm *)calloc(1, sizeof(Vm));
     if (vm == NULL) {
         return NULL;
     }
     const char *path = (db_path != NULL) ? db_path : ":memory:";
-    if (sqlite3_open(path, &vm->db) != VM_SQLITE_OK) {
+    int orc = readonly
+        ? sqlite3_open_v2(path, &vm->db, VM_SQLITE_OPEN_READONLY, NULL)
+        : sqlite3_open(path, &vm->db);
+    if (orc != VM_SQLITE_OK) {
         free(vm);
         return NULL;
     }
-    char *err = NULL;
-    int rc = sqlite3_exec(vm->db,
-        "CREATE TABLE IF NOT EXISTS engrams ("
-        " id INTEGER PRIMARY KEY,"
-        " text TEXT NOT NULL,"
-        " score REAL NOT NULL);",
-        NULL, NULL, &err);
-    if (rc != VM_SQLITE_OK) {
-        sqlite3_close(vm->db);
-        free(vm);
-        return NULL;
+    if (!readonly) {
+        char *err = NULL;
+        int rc = sqlite3_exec(vm->db,
+            "CREATE TABLE IF NOT EXISTS engrams ("
+            " id INTEGER PRIMARY KEY,"
+            " text TEXT NOT NULL,"
+            " score REAL NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS scripts ("
+            " id INTEGER PRIMARY KEY,"
+            " name TEXT NOT NULL UNIQUE,"
+            " body TEXT NOT NULL,"
+            " created_ms REAL NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS consolidations ("
+            " id INTEGER PRIMARY KEY,"
+            " ran_at_ms REAL NOT NULL,"
+            " merged INTEGER NOT NULL,"
+            " forgotten INTEGER NOT NULL);",
+            NULL, NULL, &err);
+        if (rc != VM_SQLITE_OK) {
+            if (err != NULL) sqlite3_free(err);
+            sqlite3_close(vm->db);
+            free(vm);
+            return NULL;
+        }
     }
     return vm;
+}
+
+Vm *vm_create(const char *db_path)
+{
+    return vm_create_internal(db_path, 0);
+}
+
+Vm *vm_create_readonly(const char *db_path)
+{
+    return vm_create_internal(db_path, 1);
 }
 
 void vm_destroy(Vm *vm)
@@ -178,6 +216,250 @@ static int vm_mem_recall(Vm *vm, const char *query, double *out)
     }
     sqlite3_finalize(stmt);
     return 0;
+}
+
+static int vm_audit(Vm *vm, long merged, long forgotten)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO consolidations(ran_at_ms, merged, forgotten) "
+        "VALUES(?1, ?2, ?3);",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare auditoria");
+    }
+    sqlite3_bind_double(stmt, 1, vm->time_ms);
+    sqlite3_bind_double(stmt, 2, (double)merged);
+    sqlite3_bind_double(stmt, 3, (double)forgotten);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != VM_SQLITE_DONE) {
+        return vm_fail(vm, "sqlite: auditoria");
+    }
+    return 0;
+}
+
+static int vm_exec_count(Vm *vm, const char *sql, long *count)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare sentencia");
+    }
+    rc = sqlite3_step(stmt);
+    *count = (long)sqlite3_changes(vm->db);
+    sqlite3_finalize(stmt);
+    if (rc != VM_SQLITE_DONE) {
+        return vm_fail(vm, "sqlite: sentencia");
+    }
+    return 0;
+}
+
+int vm_script_save(Vm *vm, const char *name, const char *body)
+{
+    if (vm == NULL || name == NULL || body == NULL) {
+        return -1;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(vm->db,
+        "INSERT INTO scripts(name, body, created_ms) VALUES(?1, ?2, ?3) "
+        "ON CONFLICT(name) DO UPDATE SET body=excluded.body, "
+        "created_ms=excluded.created_ms;",
+        -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare script");
+    }
+    sqlite3_bind_text(stmt, 1, name, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, body, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 3, vm->time_ms);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != VM_SQLITE_DONE) {
+        return vm_fail(vm, "sqlite: guardar script");
+    }
+    return 0;
+}
+
+/* Lee el cuerpo de un script; *out_body es malloc (NULL si no existe). */
+static int vm_script_load(const char *db_path, const char *name,
+                          char **out_body)
+{
+    *out_body = NULL;
+    sqlite3 *db = NULL;
+    if (sqlite3_open(db_path, &db) != VM_SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "SELECT body FROM scripts WHERE name=?1;", -1, &stmt, NULL);
+    if (rc != VM_SQLITE_OK || stmt == NULL) {
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, name, -1, VM_SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    if (rc == VM_SQLITE_ROW) {
+        const char *text = sqlite3_column_text(stmt, 0);
+        if (text != NULL) {
+            *out_body = (char *)malloc(strlen(text) + 1);
+            if (*out_body != NULL) strcpy(*out_body, text);
+        }
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return (*out_body != NULL) ? 0 : -1;
+}
+
+/* El hijo sandbox ejecuta soma_sim (no "uno mismo"): si este binario no
+ * es soma_sim, se busca un hermano soma_sim junto al ejecutable actual
+ * o en $SOMA_SIM_BIN. Sin eso, llamar desde un test re-ejecutaria el test
+ * en bucle. Devuelve 0 y rellena out si lo encuentra. */
+static int vm_resolve_sandbox_binary(char *out, size_t cap)
+{
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n < 0) return -1;
+    out[n] = '\0';
+    const char *base = strrchr(out, '/');
+    base = (base != NULL) ? base + 1 : out;
+    if (strncmp(base, "soma_sim", 8) == 0) {
+        return 0;
+    }
+    const char *env_bin = getenv("SOMA_SIM_BIN");
+    if (env_bin != NULL && access(env_bin, X_OK) == 0) {
+        snprintf(out, cap, "%s", env_bin);
+        return 0;
+    }
+    char *slash = strrchr(out, '/');
+    if (slash == NULL) return -1;
+    strcpy(slash + 1, "soma_sim");
+    if (access(out, X_OK) == 0) {
+        return 0;
+    }
+    return -1;
+}
+
+int vm_run_script_sandboxed(const char *db_path, const char *name,
+                            double timeout_sec,
+                            char *out_buf, size_t out_cap)
+{
+    if (db_path == NULL || name == NULL || out_buf == NULL || out_cap == 0) {
+        return -1;
+    }
+    out_buf[0] = '\0';
+
+    char self_path[4096];
+    if (vm_resolve_sandbox_binary(self_path, sizeof(self_path)) != 0) {
+        snprintf(out_buf, out_cap,
+                 "sandbox: no se encuentra el binario soma_sim\n");
+        return -1;
+    }
+
+    char *body = NULL;
+    if (vm_script_load(db_path, name, &body) != 0) {
+        snprintf(out_buf, out_cap, "script no encontrado: %s\n", name);
+        return -1;
+    }
+    char prog_tmpl[] = "/tmp/soma_script_XXXXXX";
+    int fd = mkstemp(prog_tmpl);
+    if (fd < 0) {
+        free(body);
+        return -1;
+    }
+    size_t body_len = strlen(body);
+    if (write(fd, body, body_len) != (ssize_t)body_len) {
+        close(fd);
+        unlink(prog_tmpl);
+        free(body);
+        return -1;
+    }
+    close(fd);
+    free(body);
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        unlink(prog_tmpl);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* Hijo: limites, stdout al pipe y exec del propio binario. */
+        struct rlimit cpu_limit;
+        cpu_limit.rlim_cur = (rlim_t)(timeout_sec + 1.0);
+        cpu_limit.rlim_max = cpu_limit.rlim_cur;
+        setrlimit(RLIMIT_CPU, &cpu_limit);
+#ifndef __SANITIZE_ADDRESS__
+        /* ASan necesita reservar su shadow (~14 TB virtuales): un limite
+         * de direccion destruiria al hijo instrumentado. En builds ASan
+         * el sandbox conserva RLIMIT_CPU + timeout + BD solo lectura. */
+        struct rlimit as_limit;
+        as_limit.rlim_cur = (rlim_t)1 << 30;
+        as_limit.rlim_max = as_limit.rlim_cur;
+        setrlimit(RLIMIT_AS, &as_limit);
+#endif
+        struct rlimit core_limit;
+        core_limit.rlim_cur = 0;
+        core_limit.rlim_max = 0;
+        setrlimit(RLIMIT_CORE, &core_limit);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        execl(self_path, self_path, "vm-sandbox-child", prog_tmpl, db_path,
+              (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        unlink(prog_tmpl);
+        return -1;
+    }
+    close(pipefd[1]);
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    size_t total = 0;
+    int status = 0;
+    int timed_out = 0;
+    for (;;) {
+        if (total + 1 < out_cap) {
+            ssize_t r = read(pipefd[0], out_buf + total, out_cap - 1 - total);
+            if (r > 0) {
+                total += (size_t)r;
+                out_buf[total] = '\0';
+            }
+        }
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) break;
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        double elapsed = (double)(now_ts.tv_sec - start_ts.tv_sec) +
+                         (double)(now_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
+        if (elapsed > timeout_sec) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            timed_out = 1;
+            break;
+        }
+        struct timespec pause_ts;
+        pause_ts.tv_sec = 0;
+        pause_ts.tv_nsec = 10000000L; /* 10 ms */
+        nanosleep(&pause_ts, NULL);
+    }
+    /* Drenar lo que quede en el pipe. */
+    for (;;) {
+        if (total + 1 >= out_cap) break;
+        ssize_t r = read(pipefd[0], out_buf + total, out_cap - 1 - total);
+        if (r <= 0) break;
+        total += (size_t)r;
+        out_buf[total] = '\0';
+    }
+    close(pipefd[0]);
+    unlink(prog_tmpl);
+    if (timed_out) return 1;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+    return -1;
 }
 
 /* Avanza la red de la VM `steps` ticks: decaimiento, entrega con retardo,
@@ -326,6 +608,37 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_pop(vm, &a) != 0) return -1;
             printf("%g\n", a);
             break;
+        case VM_MEM_FORGET: {
+            if (vm_pop(vm, &a) != 0) return -1;
+            sqlite3_stmt *stmt = NULL;
+            int rc = sqlite3_prepare_v2(vm->db,
+                "DELETE FROM engrams WHERE score < ?1;", -1, &stmt, NULL);
+            if (rc != VM_SQLITE_OK || stmt == NULL) {
+                return vm_fail(vm, "sqlite: prepare FORGET");
+            }
+            sqlite3_bind_double(stmt, 1, a);
+            rc = sqlite3_step(stmt);
+            long deleted = (long)sqlite3_changes(vm->db);
+            sqlite3_finalize(stmt);
+            if (rc != VM_SQLITE_DONE) {
+                return vm_fail(vm, "sqlite: FORGET");
+            }
+            if (vm_audit(vm, 0, deleted) != 0) return -1;
+            if (vm_push(vm, (double)deleted) != 0) return -1;
+            break;
+        }
+        case VM_MEM_CONSOLIDATE: {
+            long merged = 0;
+            if (vm_exec_count(vm,
+                    "DELETE FROM engrams WHERE id NOT IN "
+                    "(SELECT MAX(id) FROM engrams GROUP BY text);",
+                    &merged) != 0) {
+                return -1;
+            }
+            if (vm_audit(vm, merged, 0) != 0) return -1;
+            if (vm_push(vm, (double)merged) != 0) return -1;
+            break;
+        }
         case VM_DUP:
             if (vm_stack_top(vm, &a) != 0) {
                 return vm_fail(vm, "stack underflow");
@@ -457,6 +770,8 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"JUMP", VM_JUMP},
     {"JUMP_IF_FALSE", VM_JUMP_IF_FALSE},
     {"NEW_SYNAPSE_TAUS", VM_NEW_SYNAPSE_TAUS},
+    {"MEM_FORGET", VM_MEM_FORGET},
+    {"MEM_CONSOLIDATE", VM_MEM_CONSOLIDATE},
 };
 
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)

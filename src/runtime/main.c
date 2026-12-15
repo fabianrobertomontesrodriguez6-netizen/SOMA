@@ -19,6 +19,8 @@ static void usage(FILE *out)
         "  soma_sim two [opciones]\n"
         "  soma_sim network [opciones]\n"
         "  soma_sim vm PROGRAMA.txt [DB]   VM de pila + memoria SQLite\n"
+        "  soma_sim script-save DB NOMBRE PROGRAMA.txt  guardar script en BD\n"
+        "  soma_sim script-run DB NOMBRE [TIMEOUT_S]    ejecutar script recuperado en sandbox (proceso hijo, BD solo lectura)\n"
         "\n"
         "Opciones comunes:\n"
         "  --duration MS   duracion de la simulacion en ms\n"
@@ -533,15 +535,8 @@ static int cmd_network(int argc, char **argv)
     return 0;
 }
 
-static int cmd_vm(int argc, char **argv)
+static int cmd_vm_impl(const char *prog_path, const char *db_path, int readonly)
 {
-    if (argc < 3) {
-        fprintf(stderr, "Uso: soma_sim vm PROGRAMA.txt [DB]\n");
-        return 2;
-    }
-    const char *prog_path = argv[2];
-    const char *db_path = (argc >= 4) ? argv[3] : NULL;
-
     FILE *f = fopen(prog_path, "rb");
     if (f == NULL) {
         fprintf(stderr, "error: no se pudo abrir '%s'\n", prog_path);
@@ -575,7 +570,7 @@ static int cmd_vm(int argc, char **argv)
     }
     free(text);
 
-    Vm *vm = vm_create(db_path);
+    Vm *vm = readonly ? vm_create_readonly(db_path) : vm_create(db_path);
     if (vm == NULL) {
         fprintf(stderr, "error: no se pudo abrir la base de datos VM\n");
         vm_free_program(code, len);
@@ -588,6 +583,99 @@ static int cmd_vm(int argc, char **argv)
     vm_destroy(vm);
     vm_free_program(code, len);
     return (rc == 0) ? 0 : 1;
+}
+
+static int cmd_vm(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "Uso: soma_sim vm PROGRAMA.txt [DB]\n");
+        return 2;
+    }
+    return cmd_vm_impl(argv[2], (argc >= 4) ? argv[3] : NULL, 0);
+}
+
+/* Hijo interno del sandbox: el padre (vm_run_script_sandboxed) ya puso
+ * los rlimits; aqui solo se abre la BD en solo lectura y se ejecuta. */
+static int cmd_vm_sandbox_child(int argc, char **argv)
+{
+    if (argc < 3) {
+        return 2;
+    }
+    return cmd_vm_impl(argv[2], (argc >= 4) ? argv[3] : NULL, 1);
+}
+
+static char *read_entire_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long size = ftell(f);
+    if (size < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)size + 1);
+    if (buf == NULL) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, (size_t)size, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static int cmd_script_save(int argc, char **argv)
+{
+    if (argc < 5) {
+        fprintf(stderr, "Uso: soma_sim script-save DB NOMBRE PROGRAMA.txt\n");
+        return 2;
+    }
+    char *body = read_entire_file(argv[4]);
+    if (body == NULL) {
+        fprintf(stderr, "error: no se pudo leer '%s'\n", argv[4]);
+        return 1;
+    }
+    Vm *vm = vm_create(argv[2]);
+    if (vm == NULL) {
+        fprintf(stderr, "error: no se pudo abrir la base de datos\n");
+        free(body);
+        return 1;
+    }
+    int rc = vm_script_save(vm, argv[3], body);
+    vm_destroy(vm);
+    free(body);
+    if (rc != 0) {
+        fprintf(stderr, "error: no se pudo guardar el script\n");
+        return 1;
+    }
+    printf("script guardado: %s\n", argv[3]);
+    return 0;
+}
+
+static int cmd_script_run(int argc, char **argv)
+{
+    if (argc < 4) {
+        fprintf(stderr, "Uso: soma_sim script-run DB NOMBRE [TIMEOUT_S]\n");
+        return 2;
+    }
+    double timeout = 5.0;
+    if (argc >= 5) {
+        char *end = NULL;
+        timeout = strtod(argv[4], &end);
+        if (end == argv[4] || *end != '\0' || timeout <= 0.0) {
+            fprintf(stderr, "error: timeout invalido '%s'\n", argv[4]);
+            return 2;
+        }
+    }
+    static char out_buf[65536];
+    int rc = vm_run_script_sandboxed(argv[2], argv[3], timeout,
+                                     out_buf, sizeof(out_buf));
+    fputs(out_buf, stdout);
+    if (rc == 1) {
+        fprintf(stderr, "sandbox: timeout tras %.3f s\n", timeout);
+        return 1;
+    }
+    if (rc != 0) {
+        fprintf(stderr, "sandbox: el script fallo (rc=%d)\n", rc);
+        return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -614,6 +702,15 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "vm") == 0) {
         return cmd_vm(argc, argv);
+    }
+    if (strcmp(argv[1], "vm-sandbox-child") == 0) {
+        return cmd_vm_sandbox_child(argc, argv);
+    }
+    if (strcmp(argv[1], "script-save") == 0) {
+        return cmd_script_save(argc, argv);
+    }
+    if (strcmp(argv[1], "script-run") == 0) {
+        return cmd_script_run(argc, argv);
     }
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         usage(stdout);
