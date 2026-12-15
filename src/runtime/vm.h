@@ -21,6 +21,14 @@ extern "C" {
  *   EXCITE           -> pop cantidad, pop indice, neuronas[idx].i_ext += cantidad
  *   TICK             -> pop n pasos (dt=0.1 ms), integra todas las neuronas
  *   SPIKES           -> pop indice, push(conteo de spikes de esa neurona)
+ *   NEW_SYNAPSE      -> pop retardo, pop conductancia, pop post, pop pre;
+ *                       crea sinapsis chemical (tau 0.5/5) pre->post con
+ *                       retardo, STDP pairwise y entrega programada
+ *   NEW_SYNAPSE_TAUS -> como NEW_SYNAPSE pero pop decay, pop rise antes
+ *                       del retardo (taus AMPA explicitos)
+ *   DUP / SWAP       -> duplica / intercambia el tope de la pila
+ *   JUMP k           -> pc = k (indice de instruccion)
+ *   JUMP_IF_FALSE k  -> pop; si es 0, pc = k
  *   MEM_STORE "txt"  -> pop score, INSERT INTO engrams(text, score)
  *   MEM_RECALL "txt" -> push(score del engrama mas reciente cuyo texto
  *                       contiene txt, o -1 si no hay ninguno)
@@ -47,7 +55,13 @@ typedef enum {
     VM_SPIKES,
     VM_MEM_STORE,
     VM_MEM_RECALL,
-    VM_PRINT
+    VM_PRINT,
+    VM_DUP,
+    VM_SWAP,
+    VM_NEW_SYNAPSE,
+    VM_JUMP,
+    VM_JUMP_IF_FALSE,
+    VM_NEW_SYNAPSE_TAUS
 } VmOpcode;
 
 typedef struct {

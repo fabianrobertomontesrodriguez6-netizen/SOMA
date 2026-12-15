@@ -206,5 +206,41 @@ class TestSomaRun(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
 
 
+class TestVmCodegen(unittest.TestCase):
+    def test_single_lif_compiles(self):
+        from src.soma.vm_codegen import soma_vm_text
+
+        text = soma_vm_text(read_example("example1_neuron.soma"))
+        self.assertIn("NEW_NEURON", text)
+        self.assertIn("TICK", text)
+        self.assertTrue(text.rstrip().endswith("HALT"))
+
+    def test_nondefault_params_rejected(self):
+        from src.soma.vm_codegen import soma_vm_text
+
+        # neuron_example tiene r_m=10 (no por defecto): la VM aun no lo expresa.
+        with self.assertRaises(ValueError):
+            soma_vm_text(read_example("neuron_example.soma"))
+
+    def test_basic_synapse_rejected(self):
+        from src.soma.vm_codegen import soma_vm_text
+
+        with self.assertRaises(ValueError):
+            soma_vm_text(read_example("example3_two_basic.soma"))
+
+    def test_vmrun_example1(self):
+        result, _ = run_soma_cli("vmrun", str(EXAMPLES / "example1_neuron.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines(), ["4"])
+
+    def test_vmrun_example4_chemical_pair(self):
+        result, _ = run_soma_cli(
+            "vmrun", str(EXAMPLES / "example4_two_chemical.soma"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        post_spikes, pre_spikes = result.stdout.strip().splitlines()
+        self.assertEqual(pre_spikes, "4")
+        self.assertGreater(int(post_spikes), 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

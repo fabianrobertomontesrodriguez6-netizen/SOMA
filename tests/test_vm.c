@@ -145,9 +145,57 @@ static void test_bad_program(void)
     CHECK(code == NULL);
 }
 
+static void test_flow_control(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    /* Cuenta atras con DUP/JUMP_IF_FALSE/JUMP hasta imprimir 0. */
+    CHECK(run_text(vm,
+        "PUSH_CONST 3\n"      /* 0 */
+        "DUP\n"               /* 1 */
+        "JUMP_IF_FALSE 6\n"   /* 2 */
+        "PUSH_CONST 1\n"      /* 3 */
+        "SUB\n"               /* 4 */
+        "JUMP 1\n"            /* 5 */
+        "PRINT\n"             /* 6 */
+        "HALT\n") == 0);
+    double top = 0.0;
+    CHECK(vm_stack_top(vm, &top) == -1); /* PRINT consumio el 0 */
+    vm_destroy(vm);
+}
+
+static void test_vm_synapse(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    /* Pre con 250 pA -> sinapsis chemical (50 nS, retardo 5) -> post en 0:
+     * en 100 ms el post dispara (como el par chemical de sim.c). */
+    CHECK(run_text(vm,
+        "PUSH_CONST 250\n"
+        "NEW_NEURON\n"
+        "PUSH_CONST 0\n"
+        "NEW_NEURON\n"
+        "PUSH_CONST 50\n"
+        "PUSH_CONST 5\n"
+        "NEW_SYNAPSE\n"
+        "PUSH_CONST 1000\n"
+        "TICK\n"
+        "PUSH_CONST 1\n"
+        "SPIKES\n"
+        "HALT\n") == 0);
+    double top = 0.0;
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK(top > 0.0);
+    vm_destroy(vm);
+}
+
 int main(void)
 {
     test_arithmetic();
+    test_flow_control();
+    test_vm_synapse();
     test_neuron_tick();
     test_memory_persists();
     test_bad_program();

@@ -1,0 +1,15 @@
+# Demo VM con sinapsis: pre (250 pA) -> post (0 pA), chemical 50 nS retardo 5.
+# Ejecutar: soma_sim vm examples/vm_synapse_demo.txt [db]
+PUSH_CONST 250
+NEW_NEURON
+PUSH_CONST 0
+NEW_NEURON
+PUSH_CONST 50
+PUSH_CONST 5
+NEW_SYNAPSE
+PUSH_CONST 1000
+TICK
+PUSH_CONST 1
+SPIKES
+PRINT
+HALT

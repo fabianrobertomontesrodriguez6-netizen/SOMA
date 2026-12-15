@@ -47,6 +47,28 @@ def _cmd_run(archivo: str) -> int:
         return result.returncode
 
 
+def _cmd_vmrun(archivo: str, db: str | None = None) -> int:
+    from src.soma.vm_codegen import soma_vm_text
+
+    with open(archivo, "r", encoding="utf-8") as f:
+        texto = f.read()
+
+    vm_text = soma_vm_text(texto)
+    binary = ROOT / "build" / "soma_sim"
+    if not binary.exists():
+        print(f"Error: no existe {binary}; ejecuta `make` primero")
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="soma_vmrun_") as tmp:
+        prog = Path(tmp) / "programa.vmass"
+        prog.write_text(vm_text, encoding="utf-8")
+        args = [str(binary), "vm", str(prog)]
+        if db is not None:
+            args.append(db)
+        result = subprocess.run(args)
+        return result.returncode
+
+
 def _cmd_check(archivo: str) -> int:
     from src.soma.parser import parse_soma
 
@@ -72,14 +94,17 @@ def main() -> int:
 
     comando = args[0]
 
-    if comando in ("run", "check"):
-        usage = f"Uso: soma {comando} <archivo.soma>"
+    if comando in ("run", "check", "vmrun"):
+        usage = f"Uso: soma {comando} <archivo.soma> [db]"
         if len(args) < 2:
             print(usage)
             return 1
-        handler = _cmd_run if comando == "run" else _cmd_check
         try:
-            return handler(args[1])
+            if comando == "run":
+                return _cmd_run(args[1])
+            if comando == "check":
+                return _cmd_check(args[1])
+            return _cmd_vmrun(args[1], args[2] if len(args) > 2 else None)
         except (OSError, ValueError, SyntaxError) as exc:
             # SyntaxError aquí es la del parser de Soma (src.soma.parser),
             # que lleva su propio formato con línea:columna.
