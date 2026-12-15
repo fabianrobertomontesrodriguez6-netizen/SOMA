@@ -93,6 +93,29 @@ awk -F, 'NR>1 { if ($2 < 0 || $2 >= 100) exit 1; if ($1 < prev) exit 1; prev=$1;
 inh_post=$(awk -F, 'NR>1 && $6==1 {n++} END {print n+0}' "$OUT_DIR/two_inh.csv")
 [ "$inh_post" -eq 0 ]
 
+# Par NMDA: el pico post llega mucho despues del pre (taus lentos)
+"$BIN" two --kind nmda --duration 100 --dt 0.1 --out "$OUT_DIR/two_nmda.csv" >/dev/null
+nmda_pre=$(awk -F, 'NR>1 && $5==1 {print $1; exit}' "$OUT_DIR/two_nmda.csv")
+nmda_post=$(awk -F, 'NR>1 && $6==1 {print $1; exit}' "$OUT_DIR/two_nmda.csv")
+[ -n "$nmda_post" ]
+awk -v pre="$nmda_pre" -v post="$nmda_post" 'BEGIN { exit !(post - pre > 20) }'
+# Par GABA-A: el preset inhibidor deja al post en 0 spikes
+"$BIN" two --kind gabaa --duration 100 --dt 0.1 --out "$OUT_DIR/two_gabaa.csv" >/dev/null
+gabaa_post=$(awk -F, 'NR>1 && $6==1 {n++} END {print n+0}' "$OUT_DIR/two_gabaa.csv")
+[ "$gabaa_post" -eq 0 ]
+# Par electrica (gap, g=5): carga al pre (3 spikes, no 4) y post no alcanza
+"$BIN" two --kind electrical --conductance 5 --duration 100 --dt 0.1 --out "$OUT_DIR/two_gap.csv" >/dev/null
+gap_pre=$(awk -F, 'NR>1 && $5==1 {n++} END {print n+0}' "$OUT_DIR/two_gap.csv")
+gap_post=$(awk -F, 'NR>1 && $6==1 {n++} END {print n+0}' "$OUT_DIR/two_gap.csv")
+[ "$gap_pre" -eq 3 ] && [ "$gap_post" -eq 0 ]
+
+# Topologias: spatial y scalefree corren y escriben eventos
+"$BIN" network --n 50 --duration 50 --topology spatial --out "$OUT_DIR/net_spatial.csv" >/dev/null
+[ "$(head -1 "$OUT_DIR/net_spatial.csv")" = "time_ms,neuron" ]
+awk -F, 'NR>1 {n++} END {exit !(n>0)}' "$OUT_DIR/net_spatial.csv"
+"$BIN" network --n 50 --duration 50 --topology scalefree --out "$OUT_DIR/net_sf.csv" >/dev/null
+awk -F, 'NR>1 {n++} END {exit !(n>0)}' "$OUT_DIR/net_sf.csv"
+
 # Opciones invalidas de red -> error
 if "$BIN" network --n 10 --p 1.5 --out "$OUT_DIR/bad.csv" 2>/dev/null; then exit 1; fi
 if "$BIN" network --bogus 2>/dev/null; then exit 1; fi

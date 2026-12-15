@@ -355,9 +355,21 @@ int sim_run_pair_ex(FILE *out, const PairConfig *cfg, PairResult *result,
         }
     } else {
         ChemicalSynapse chem;
-        chemical_init(&chem, cfg->delay_ms, cfg->conductance_ns,
-                      cfg->tau_rise_ms, cfg->tau_decay_ms,
-                      cfg->reversal_mv, 1);
+        {
+            /* Presets de subclase GABA en el nucleo: fijan reversal/taus. */
+            double rev_eff = cfg->reversal_mv;
+            double rise_eff = cfg->tau_rise_ms;
+            double decay_eff = cfg->tau_decay_ms;
+            if (cfg->synapse_kind == SOMA_SYNAPSE_GABAA) {
+                rev_eff = -80.0;
+            } else if (cfg->synapse_kind == SOMA_SYNAPSE_GABAB) {
+                rev_eff = -90.0;
+                rise_eff = 50.0;
+                decay_eff = 100.0;
+            }
+            chemical_init(&chem, cfg->delay_ms, cfg->conductance_ns,
+                          rise_eff, decay_eff, rev_eff, 1);
+        }
         if (cfg->synapse_kind == SOMA_SYNAPSE_NMDA) {
             chem.nmda = 1;
         }
@@ -859,7 +871,14 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
                 double rise_e = inhib ? cfg->inhibitory_tau_rise_ms
                                       : cfg->tau_rise_ms;
                 double decay_e = inhib ? cfg->inhibitory_tau_decay_ms
-                                        : cfg->tau_decay_ms;
+                                       : cfg->tau_decay_ms;
+                if (!inhib && cfg->synapse_kind == SOMA_SYNAPSE_GABAA) {
+                    rev_e = -80.0;
+                } else if (!inhib && cfg->synapse_kind == SOMA_SYNAPSE_GABAB) {
+                    rev_e = -90.0;
+                    rise_e = 50.0;
+                    decay_e = 100.0;
+                }
                 chemical_init(&chems[e], delay_e, cond_e, rise_e, decay_e,
                               rev_e, j);
                 if (cfg->synapse_kind == SOMA_SYNAPSE_NMDA && !inhib) {

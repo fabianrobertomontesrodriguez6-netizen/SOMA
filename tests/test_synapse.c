@@ -773,6 +773,262 @@ static void test_network_balanced_preset(void)
     fclose(fe);
 }
 
+static void test_nmda_block_and_pair(void)
+{
+    /* Bloqueo Mg2+: a igual estado, la corriente NMDA a -20 mV es la
+     * fraccion B(-20) de la AMPA equivalente. */
+    ChemicalSynapse ctrl;
+    ChemicalSynapse nmda;
+    chemical_init(&ctrl, 0.0, 1000.0, 0.5, 5.0, 0.0, 1);
+    chemical_init(&nmda, 0.0, 1000.0, 0.5, 5.0, 0.0, 1);
+    nmda.nmda = 1;
+    chemical_activate(&ctrl);
+    chemical_activate(&nmda);
+    chemical_decay(&ctrl, 1.577);
+    chemical_decay(&nmda, 1.577);
+    double i_ctrl = chemical_current_pa(&ctrl, -20.0);
+    double i_nmda = chemical_current_pa(&nmda, -20.0);
+    double block = 1.0 / (1.0 + exp(1.24) / 3.57);
+    CHECK(i_ctrl > 0.0);
+    CHECK_NEAR(i_nmda / i_ctrl, block, 1e-9);
+
+    /* Par NMDA (taus lentos 50/100): el pico llega mucho despues. */
+    PairConfig cfg;
+    pair_config_default(&cfg);
+    cfg.synapse_kind = SOMA_SYNAPSE_NMDA;
+    cfg.tau_rise_ms = 50.0;
+    cfg.tau_decay_ms = 100.0;
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    PairResult res;
+    CHECK(sim_run_pair(f, &cfg, &res) == 0);
+    fclose(f);
+    CHECK(res.pre_spikes == 4);
+    CHECK(res.post_spikes > 0);
+    CHECK(res.post_first_spike > res.pre_first_spike + 20.0);
+}
+
+static void test_gaba_electrical_dopamine_pair(void)
+{
+    PairResult res;
+    FILE *f;
+
+    /* GABA-A: preset del nucleo (reversal -80) -> el post nunca dispara. */
+    {
+        PairConfig cfg;
+        pair_config_default(&cfg);
+        cfg.synapse_kind = SOMA_SYNAPSE_GABAA;
+        f = tmpfile();
+        CHECK(f != NULL);
+        if (f == NULL) return;
+        CHECK(sim_run_pair(f, &cfg, &res) == 0);
+        fclose(f);
+        CHECK(res.pre_spikes == 4);
+        CHECK(res.post_spikes == 0);
+    }
+
+    /* GABA-B: preset lento (-90, 50/100) -> tampoco. */
+    {
+        PairConfig cfg;
+        pair_config_default(&cfg);
+        cfg.synapse_kind = SOMA_SYNAPSE_GABAB;
+        f = tmpfile();
+        CHECK(f != NULL);
+        if (f == NULL) return;
+        CHECK(sim_run_pair(f, &cfg, &res) == 0);
+        fclose(f);
+        CHECK(res.post_spikes == 0);
+    }
+
+    /* Electrica bidireccional (g=5): acoplar carga al presinaptico
+     * (4->3 spikes) y al postsinaptico en sentido inverso (4->3). */
+    {
+        PairConfig cfg;
+        pair_config_default(&cfg);
+        cfg.synapse_kind = SOMA_SYNAPSE_ELECTRICAL;
+        cfg.conductance_ns = 5.0;
+        f = tmpfile();
+        CHECK(f != NULL);
+        if (f == NULL) return;
+        CHECK(sim_run_pair(f, &cfg, &res) == 0);
+        fclose(f);
+        CHECK(res.pre_spikes == 3);
+        CHECK(res.post_spikes == 0);
+
+        PairConfig rev = cfg;
+        rev.pre_i_ext = 0.0;
+        rev.post_i_ext = 250.0;
+        f = tmpfile();
+        CHECK(f != NULL);
+        if (f == NULL) return;
+        CHECK(sim_run_pair(f, &rev, &res) == 0);
+        fclose(f);
+        CHECK(res.post_spikes == 3);
+        CHECK(res.pre_spikes == 0);
+    }
+
+    /* Dopamina: factor 0 congela el peso; mayor factor, mas peso final. */
+    {
+        double w[3];
+        double factors[3] = {0.0, 1.0, 3.0};
+        int k;
+        for (k = 0; k < 3; ++k) {
+            PairConfig cfg;
+            pair_config_default(&cfg);
+            cfg.dopamine = factors[k];
+            f = tmpfile();
+            CHECK(f != NULL);
+            if (f == NULL) return;
+            PairResult r;
+            CHECK(sim_run_pair(f, &cfg, &r) == 0);
+            fclose(f);
+            w[k] = r.chem_weight;
+        }
+        CHECK_NEAR(w[0], 0.5, 1e-12);
+        CHECK(w[1] > 0.5);
+        CHECK(w[2] > w[1]);
+    }
+}
+
+static void test_triplet_bcm_unit(void)
+{
+    ChemicalSynapse s;
+    chemical_init(&s, 0.0, 1000.0, 0.5, 5.0, 0.0, 1);
+
+    /* Triplet: con r_post2=1 (rafaga reciente) la potenciacion post
+     * es el doble que sin ella, a igual r_pre. */
+    s.r_pre = 1.0;
+    s.r_post2 = 1.0;
+    chemical_triplet_post(&s);
+    double w_burst = s.w;
+    chemical_init(&s, 0.0, 1000.0, 0.5, 5.0, 0.0, 1);
+    s.r_pre = 1.0;
+    chemical_triplet_post(&s);
+    CHECK_NEAR(w_burst - 0.5, 2.0 * (s.w - 0.5), 1e-12);
+
+    /* Triplet pre deprime en funcion de r_post. */
+    chemical_init(&s, 0.0, 1000.0, 0.5, 5.0, 0.0, 1);
+    s.r_post = 1.0;
+    chemical_triplet_pre(&s);
+    CHECK(s.w < 0.5);
+    CHECK_NEAR(s.r_pre, 1.0, 1e-12);
+
+    /* BCM: actividad sobre el umbral potencia; bajo el umbral deprime. */
+    chemical_init(&s, 0.0, 1000.0, 0.5, 5.0, 0.0, 1);
+    chemical_bcm_post(&s, 1.0, 2.0, 1.0); /* 0.001*1*2*(2-1) = +0.002 */
+    CHECK_NEAR(s.w, 0.502, 1e-12);
+    chemical_bcm_post(&s, 1.0, 0.5, 1.0); /* 0.001*1*0.5*(-0.5) */
+    CHECK_NEAR(s.w, 0.502 - 0.00025, 1e-12);
+}
+
+static void test_topologies_counts(void)
+{
+    struct { int topology; double param; } cases[5] = {
+        {SOMA_TOPOLOGY_RANDOM, 0.0},
+        {SOMA_TOPOLOGY_SPATIAL, 0.1},
+        {SOMA_TOPOLOGY_SMALLWORLD, 0.1},
+        {SOMA_TOPOLOGY_SCALE_FREE, 0.0},
+        {SOMA_TOPOLOGY_LAYERED, 4.0},
+    };
+    long counts[5];
+    int c;
+    for (c = 0; c < 5; ++c) {
+        NetworkConfig cfg;
+        network_config_default(&cfg);
+        cfg.n_neurons = 200;
+        cfg.duration_ms = 10.0;
+        cfg.dt_ms = 0.1;
+        cfg.i_ext_pa = 0.0;
+        cfg.connect_prob = 0.02;
+        cfg.seed = 3;
+        cfg.topology = cases[c].topology;
+        cfg.topo_param = cases[c].param;
+        FILE *f = tmpfile();
+        CHECK(f != NULL);
+        if (f == NULL) return;
+        NetworkResult r;
+        CHECK(sim_run_network(f, &cfg, &r) == 0);
+        fclose(f);
+        counts[c] = r.n_synapses;
+        CHECK(r.n_synapses > 0);
+    }
+    /* smallworld: 200 nodos x 2 vecinos (k=round(.02*200)=4, half=2) = 400.
+     * scalefree (m=2): clique inicial 3 nodos (6) + 197x2 = 400. */
+    CHECK(counts[2] == 400);
+    CHECK(counts[3] == 400);
+    /* spatial y layered recortan pares frente a la aleatoria (p=.02). */
+    CHECK(counts[1] < counts[0]);
+    CHECK(counts[4] < counts[0]);
+}
+
+static void test_homeostasis_and_pruning(void)
+{
+    NetworkConfig cfg;
+    network_config_default(&cfg);
+    cfg.n_neurons = 50;
+    /* Ventana larga: el estimador (tau=1000 ms) necesita tiempo para
+     * superar el objetivo antes de que el offset crezca. */
+    cfg.duration_ms = 2000.0;
+    cfg.dt_ms = 0.1;
+    cfg.i_ext_pa = 250.0;
+    cfg.driven_fraction = 1.0;
+    cfg.connect_prob = 0.0;
+    cfg.inhibitory_fraction = 0.0;
+    cfg.i_ext_spread = 0.0;
+    cfg.tau_spread = 0.0;
+    cfg.conductance_spread = 0.0;
+
+    NetworkResult plain;
+    NetworkResult homeo;
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &cfg, &plain) == 0);
+    fclose(f);
+
+    NetworkConfig hc = cfg;
+    hc.homeo_target_hz = 10.0;
+    hc.homeo_eta = 0.5;
+    hc.homeo_tau_ms = 1000.0;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &hc, &homeo) == 0);
+    fclose(f);
+    CHECK(plain.total_spikes > 0);
+    CHECK(homeo.total_spikes < plain.total_spikes);
+
+    /* Poda: umbral por encima del peso inicial (0.5) -> en el primer
+     * periodo se podan todas las sinapsis recurrentes. */
+    NetworkConfig pc;
+    network_config_default(&pc);
+    pc.n_neurons = 100;
+    pc.duration_ms = 100.0;
+    pc.dt_ms = 0.1;
+    pc.i_ext_pa = 250.0;
+    pc.driven_fraction = 1.0;
+    pc.connect_prob = 0.1;
+    pc.seed = 1;
+    NetworkResult unpruned;
+    NetworkResult pruned;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &pc, &unpruned) == 0);
+    fclose(f);
+    NetworkConfig with_prune = pc;
+    with_prune.prune_period_steps = 100;
+    with_prune.prune_w_threshold = 0.6;
+    f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK(sim_run_network(f, &with_prune, &pruned) == 0);
+    fclose(f);
+    CHECK(pruned.n_synapses == unpruned.n_synapses);
+    CHECK(pruned.total_spikes < unpruned.total_spikes);
+}
+
 int main(void)
 {
     test_lif_integrate_i();
@@ -785,6 +1041,11 @@ int main(void)
     test_network_modes();
     test_noise_and_adaptation();
     test_network_balanced_preset();
+    test_nmda_block_and_pair();
+    test_gaba_electrical_dopamine_pair();
+    test_triplet_bcm_unit();
+    test_topologies_counts();
+    test_homeostasis_and_pruning();
     test_pair_basic_delayed();
     test_pair_chemical_delayed();
 
