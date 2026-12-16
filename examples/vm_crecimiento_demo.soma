@@ -1,0 +1,105 @@
+# Una red que crece cuando no puede resolver algo. La señal 0 pide la
+# respuesta 2, la señal 1 tambien, pero las dos JUNTAS piden la 3. Con
+# conexiones directas es imposible: si cada señal empuja hacia la 2, juntas
+# empujan mas. Cuando sabe las partes pero falla el conjunto, crea una neurona
+# que solo responde a esa combinacion, la conecta y aprende a usarla.
+# Ejecutar: soma vmrun examples/vm_crecimiento_demo.soma [memoria.db]
+neuron LIF { i_ext: 0pA }   # 0 y 1: entradas
+neuron LIF { i_ext: 0pA }
+neuron LIF { i_ext: 0pA }   # 2 y 3: respuestas
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+crece = verdadero
+salidas = [2, 3]
+detectores = {}             # combinacion -> neurona creada para ella
+fallos = {}                 # combinacion -> fallos seguidos
+esperado = {}               # combinacion -> recompensa media
+
+para entrada en [0, 1] {
+    para salida en salidas { conectar(entrada, salida, 20) }
+}
+conectar(2, 3, -60)
+conectar(3, 2, -60)
+aprender_con_recompensa(200)
+
+# Cuanto mas falla con una combinacion, mas ruido: asi prueba otras respuestas.
+fn responder(entradas) {
+    a = spikes(2) b = spikes(3)
+    nivel = min(600, 200 + 100 * obtener(fallos, texto(entradas), 0))
+    ruido = [azar() * nivel, azar() * nivel]
+    para i en entradas { excitar i con 300 }
+    excitar 2 con ruido[0]
+    excitar 3 con ruido[1]
+    pensar 1000
+    para i en entradas { excitar i con -300 }
+    excitar 2 con -ruido[0]
+    excitar 3 con -ruido[1]
+    a = spikes(2) - a b = spikes(3) - b
+    si a == b { retorna -1 }
+    si a > b { retorna 2 }
+    retorna 3
+}
+
+# Neurona que necesita todas las señales a la vez para disparar.
+fn crear_detector(entradas) {
+    nueva = crear_neurona(0)
+    para i en entradas {    # con el peso al maximo: aprender no lo hara
+        fijar_peso(conectar(i, nueva, 6 / longitud(entradas)), 1)   # mas sensible
+    }
+    responder(entradas)      # la activa, y brotan conexiones hacia las salidas
+    brotar([nueva], salidas, 2, 60)
+    retorna nueva
+}
+
+# Cierto si ya acierta con cada señal de la combinacion por separado.
+fn conoce_las_partes(entradas) {
+    si longitud(entradas) < 2 { retorna falso }
+    para i en entradas {
+        si obtener(esperado, texto([i]), 0) < 0.5 { retorna falso }
+    }
+    retorna verdadero
+}
+
+# Premia la sorpresa: la recompensa menos la que ya esperaba.
+fn ensayo(entradas, correcta) {
+    clave = texto(entradas)
+    acierto = responder(entradas) == correcta
+    recompensa = 2 * acierto - 1
+    previsto = obtener(esperado, clave, 0)
+    recompensar(recompensa - previsto)
+    esperado[clave] = previsto + 0.2 * (recompensa - previsto)
+    pensar 1000
+    si acierto {
+        fallos[clave] = 0
+        retorna 1
+    }
+    fallos[clave] = obtener(fallos, clave, 0) + 1
+    si crece y fallos[clave] > 0 y conoce_las_partes(entradas)
+       y no contiene(detectores, clave) {
+        detectores[clave] = crear_detector(entradas)
+        imprimir("  crece: neurona " + texto(detectores[clave]) + " para " + clave)
+        pensar 1000
+    }
+    retorna 0
+}
+
+fn practicar(casos, bloques) {
+    n = longitud(casos)
+    para bloque en rango(bloques) {
+        aciertos = 0
+        para i en rango(10 * n) {
+            caso = casos[i % n]
+            aciertos = aciertos + ensayo(caso[0], caso[1])
+        }
+        imprimir("aciertos: " + texto(aciertos) + " de " + texto(10 * n)
+                 + ", neuronas: " + texto(neuronas()))
+    }
+}
+
+imprimir("Las señales por separado")
+practicar([[[0], 2], [[1], 2]], 3)
+imprimir("Tambien las dos juntas")
+practicar([[[0], 2], [[1], 2], [[0, 1], 3]], 8)
+imprimir("podadas: " + texto(podar(0.05)), conexiones())
+guardar "crecimiento"

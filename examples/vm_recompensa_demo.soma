@@ -1,0 +1,56 @@
+# Aprende por recompensa que respuesta dar a cada señal, y la cambia cuando
+# cambian las reglas. Nadie le dice la respuesta correcta: solo si acerto.
+# Ejecutar: soma vmrun examples/vm_recompensa_demo.soma
+neuron LIF { i_ext: 0pA }   # 0 y 1: señales
+neuron LIF { i_ext: 0pA }
+neuron LIF { i_ext: 0pA }   # 2 y 3: respuestas
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+para entrada en [0, 1] {
+    para salida en [2, 3] { conectar(entrada, salida, 40) }
+}
+conectar(2, 3, -60)         # la respuesta que se adelanta frena a la otra
+conectar(3, 2, -60)
+aprender_con_recompensa(200)
+
+# Presenta una señal y devuelve la neurona que mas responde. El ruido basta
+# por si solo para disparar: sin probar otras respuestas no podria cambiar.
+fn responder(entrada) {
+    a = spikes(2) b = spikes(3)
+    ruido = [azar() * 250, azar() * 250]
+    excitar entrada con 300
+    excitar 2 con ruido[0]
+    excitar 3 con ruido[1]
+    pensar 1000
+    excitar entrada con -300
+    excitar 2 con -ruido[0]
+    excitar 3 con -ruido[1]
+    a = spikes(2) - a b = spikes(3) - b
+    si a == b { retorna -1 }
+    si a > b { retorna 2 }
+    retorna 3
+}
+
+fn practicar(correcta, ensayos) {
+    aciertos = 0
+    para i en rango(ensayos) {
+        entrada = i % 2
+        si responder(entrada) == correcta[entrada] {
+            aciertos = aciertos + 1
+            recompensar(1)
+        } sino { recompensar(-1) }
+        pensar 1000
+    }
+    retorna aciertos
+}
+
+fn fase(nombre, correcta) {
+    imprimir(nombre)
+    para bloque en rango(5) {
+        imprimir("  aciertos: " + texto(practicar(correcta, 20)) + " de 20")
+    }
+}
+
+fase("Regla 1: señal 0 -> 2, señal 1 -> 3", [2, 3])
+fase("Regla 2, al reves", [3, 2])

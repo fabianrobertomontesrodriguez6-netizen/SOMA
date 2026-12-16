@@ -93,6 +93,7 @@ La forma del programa decide qué se ejecuta:
 |---|---|---|
 | 1 neurona, sin sinapsis | neurona única | neurona única |
 | 2 neuronas + 1 sinapsis | par pre→post | par pre→post |
+| varias neuronas sin sinapsis | no | sueltas; las conecta el cuerpo con `conectar` |
 | bloque `network` | red completa | red completa (≤64 neuronas) |
 
 ---
@@ -106,7 +107,7 @@ La forma del programa decide qué se ejecuta:
 - **Textos**: entre comillas dobles y en una sola línea (`"gato negro"`). Escapes: `\n`,
   `\t`, `\"` y `\\`; cualquier otro es un error, así que una ruta de Windows se escribe
   `"c:\\datos"`.
-- **Llaves y separadores**: `{ } ( ) : , = ->`.
+- **Llaves y separadores**: `{ } ( ) [ ] : , = ->`.
 - **Mayúsculas y minúsculas importan**: `LIF` es tipo de neurona; `lif` no.
 - Los parámetros de un bloque se separan por comas o saltos de línea indistintamente.
 - Los errores de sintaxis llevan **línea:columna**: p. ej.
@@ -331,11 +332,13 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | `retorna [expr]` | termina la función con ese valor (0 si se omite) | `RETURN` |
 | `nombre(args)` | llama a una función y descarta su valor | `CALL`, `POP` |
 | `en_transaccion { ... }` | transacción SQLite con commit al final | `TX_BEGIN` … `TX_COMMIT` |
-| `[var] x = expr` | asigna una variable global (número o texto) | `STORE_GLOBAL` |
+| `[var] x = expr` | asigna una variable (número, texto, lista o diccionario) | `STORE_GLOBAL` |
 | `imprimir(expr, ...)` | imprime cada valor en su línea | `PRINT` |
 | `si cond { ... } [sino { ... }]` | condicional; admite `sino si` | `JUMP_IF_FALSE`, `JUMP` |
 | `mientras cond { ... }` | repite mientras la condición no sea 0 | `JUMP_IF_FALSE`, `JUMP` |
 | `para i en rango(...) { ... }` | repite con `i` de inicio a fin (sin incluir el fin) | `LOAD`/`STORE`, `JUMP` |
+| `para x en colección { ... }` | recorre una lista, las claves de un diccionario o las letras de un texto | `COLLECTION_LEN`, `INDEX` |
+| `x[i] = expr` | cambia un elemento de una lista o de un diccionario | `SET_INDEX`, `POP` |
 
 Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asociativa` (3),
 `identidad` (4), `emocional` (5).
@@ -345,7 +348,8 @@ Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asocia
 `pensar`, `excitar`, `spikes`, `olvidar`, `saliencia` y el texto de `recordar`,
 `recuperar` y `recuperar_hibrido` aceptan cualquier expresión. `limite` y los nombres de
 `guardar`, `cargar`, `abrir_sesion` y `ejecutar` siguen siendo literales. Un valor es un
-número o un texto: 0 y `""` son falsos y lo demás, verdadero.
+número, un texto, una lista o un diccionario: 0 y lo que está vacío son falsos y lo demás,
+verdadero.
 
 | Precedencia (menor a mayor) | Operadores |
 |---|---|
@@ -373,6 +377,12 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `hay_entrada()` | 1 si queda entrada, 0 si se acabó; espera hasta saberlo |
 | `texto(x)` `numero(t)` `es_numero(x)` | conversiones (ver «Textos») |
 | `longitud(t)` `contiene(donde, que)` `minusculas(t)` | funciones de texto |
+| `trozo(x, inicio, fin)` `dividir(t, sep)` `unir(lista, sep)` | partes de un texto o una lista (ver «Listas y diccionarios») |
+| `agregar` `quitar` `ordenar` `copiar` `claves` `obtener` | funciones de listas y diccionarios |
+| `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
+| `conectar` `conexion` `peso` `fijar_peso` | conexiones entre neuronas (ver «Conexiones y recompensa») |
+| `aprender_con_recompensa(ms)` `recompensar(r)` | aprendizaje por recompensa |
+| `crear_neurona` `brotar` `podar` `desconectar` `neuronas` `conexiones` | crecimiento de la red (ver «Crecimiento») |
 | `sin` `cos` `sqrt` `exp` `log` `abs` `min` `max` | funciones matemáticas |
 
 - `rango(fin)`, `rango(inicio, fin)` o `rango(inicio, fin, paso)`. El paso es una constante
@@ -446,6 +456,133 @@ recuerdo más relacionado. Con una base de datos recuerda entre ejecuciones:
 python3 -m src.soma vmrun examples/vm_dialogo_demo.soma memoria.db
 ```
 
+### Listas y diccionarios
+
+```soma
+notas = [7, 9, 5]
+agregar(notas, 10)
+imprimir(notas[0], notas[-1], ordenar(notas))      # 7, 10 y [5, 7, 9, 10]
+
+veces = {}
+para palabra en dividir("el gato y el perro") {
+    veces[palabra] = obtener(veces, palabra, 0) + 1
+}
+imprimir(veces)                # {"el": 2, "gato": 1, "y": 1, "perro": 1}
+```
+
+| Operación | Resultado |
+|---|---|
+| `[a, b, ...]`, `{clave: valor, ...}` | crean una lista o un diccionario; pueden ocupar varias líneas |
+| `x[i]` | elemento, valor de una clave o letra de un texto |
+| `x[i] = v` | cambia el elemento, o añade la clave; en una lista, `i` igual a la longitud añade al final |
+| `lista + lista` | lista nueva con las dos |
+| `longitud(x)`, `contiene(x, v)` | número de elementos; si `v` está en la lista o es una clave |
+| `agregar(lista, v)` | añade al final y devuelve la misma lista |
+| `quitar(x, i)` | saca el elemento o la clave y devuelve su valor |
+| `trozo(x, inicio)`, `trozo(x, inicio, fin)` | parte de una lista o un texto, sin incluir `fin` |
+| `ordenar(lista)` | lista nueva ordenada; todo números o todo textos |
+| `claves(dic)` | lista de claves, en orden de inserción |
+| `obtener(dic, clave, si_falta)` | valor de la clave, o `si_falta` si no está |
+| `copiar(x)` | copia independiente (los elementos que sean colecciones se comparten) |
+| `dividir(t)`, `dividir(t, sep)` | lista de partes de un texto: por espacios o por `sep` |
+| `unir(lista, sep)` | texto con los elementos, que deben ser textos |
+
+- **Índices**: empiezan en 0 y los negativos cuentan desde el final (`x[-1]` es el último).
+  Uno fuera de rango es un error, igual que leer una clave que no está. El corchete va en la
+  misma línea que lo que indexa.
+- **Se comparten, no se copian**: tras `b = a`, cambiar `b` cambia `a`. Por eso una función
+  puede modificar la lista que recibe, y también los elementos de una lista global, aunque
+  no pueda reasignar la variable. Usa `copiar` para evitarlo.
+- **Claves**: números o textos; `1` y `"1"` son distintas.
+- **Recorrer**: `para` pasa también por los elementos añadidos a la lista durante el
+  recorrido. En un diccionario recorre las claves que había al empezar.
+- **Comparar**: `==` mira el contenido, y en un diccionario da igual el orden. `<` y `>` no
+  se aplican a colecciones.
+- **Escribir**: `imprimir` y `texto` las muestran como se escriben en el programa.
+- **Reemplazar en un texto**: `unir(dividir(t, "gato"), "perro")`.
+- **Memoria**: `recordar` solo guarda textos; convierte antes con `texto` o `unir`.
+- **Límites de la VM**: 64 MiB entre textos y colecciones. Lo que deja de usarse se libera
+  solo, aunque se contenga a sí mismo.
+
+`examples/vm_listas_demo.soma` mide así la respuesta de una neurona a varias corrientes.
+
+### Conexiones y recompensa
+
+```soma
+conectar(0, 2, 40)                # excitadora, 40 nS
+conectar(2, 3, -60)               # inhibidora
+aprender_con_recompensa(200)      # recuerda 200 ms qué conexiones participaron
+
+si responder(0) == 2 { recompensar(1) } sino { recompensar(-1) }
+```
+
+| Función | Efecto |
+|---|---|
+| `conectar(pre, post, nS)`, `conectar(pre, post, nS, retardo_ms)` | crea una conexión química y devuelve su número; con `nS` negativo, inhibidora. Retardo por defecto, 1 ms |
+| `conexion(pre, post)` | número de la conexión, o -1 si no están conectadas |
+| `peso(c)`, `fijar_peso(c, w)` | peso entre 0 y 1; empieza en 0.5, que equivale a los `nS` indicados, y 1 los dobla |
+| `aprender_con_recompensa(ms)` | los pesos dejan de cambiar solos y esperan a la recompensa |
+| `recompensar(r)` | cambia cada peso según cuánto participó y devuelve el cambio total; con `r` negativo, castiga |
+
+- **Cómo aprende**: cada coincidencia de spikes deja una traza en la conexión, con la regla
+  STDP de siempre, que se borra con la constante de tiempo indicada. `recompensar` suma
+  `r ×` traza al peso y borra las trazas. Las conexiones inhibidoras no cambian.
+- **Duración de la traza**: debe cubrir el tiempo entre la respuesta y el premio. Con un
+  premio un segundo tarde, la demo aprende con 1000 ms y no con 200.
+- **Hay que explorar**: solo se puede premiar lo que se ha probado. Si la neurona nunca da
+  otra respuesta, no puede cambiar; añade corriente con `azar()` para que varíe.
+- **Sin recompensa**: si no llamas a `aprender_con_recompensa`, las conexiones químicas
+  siguen cambiando solas con cada spike.
+- **Guardar lo aprendido**: `guardar` conserva conexiones y pesos, pero no las trazas
+  pendientes ni el modo de aprendizaje, que hay que volver a activar.
+
+`examples/vm_recompensa_demo.soma` aprende qué respuesta dar a cada señal y después la
+regla contraria. Media de 20 semillas, en aciertos de cada 20:
+
+| Bloque de 20 ensayos | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| Regla 1 | 17.4 | 20 | 20 | 20 | 20 |
+| Regla contraria | 0.3 | 6.3 | 16.4 | 19.6 | 20 |
+| Sin recompensa (control) | 9.1 | 8.9 | 9.2 | 9.8 | 9.3 |
+
+### Crecimiento
+
+La red puede cambiar de tamaño mientras funciona.
+
+| Función | Efecto |
+|---|---|
+| `crear_neurona()`, `crear_neurona(modelo)` | neurona nueva en reposo y sin corriente; copia el tipo y los parámetros de la neurona `modelo`. Devuelve su número |
+| `brotar(desde, hacia, n, nS)` | crea hasta `n` conexiones entre neuronas de las dos listas que se han activado juntas. Devuelve la lista de conexiones creadas |
+| `podar(minimo)` | elimina las conexiones químicas con peso menor que `minimo`; devuelve cuántas |
+| `desconectar(c)` | elimina una conexión |
+| `neuronas()` | cuántas hay |
+| `conexiones()` | lista de `[pre, post, peso]` de las conexiones químicas |
+
+- **Cuándo brotan**: empieza por las parejas con más actividad en los últimos 100 ms,
+  aproximadamente, y no une neuronas que llevan medio segundo calladas. Hay que llamarla
+  justo después de estimular.
+- **Cuándo crecer** lo decide el programa: por un fallo, por algo nuevo, por falta de
+  recompensa.
+- **Números de conexión**: el de una conexión eliminada deja de valer y puede pasar a otra
+  nueva. Los de las neuronas no cambian; las neuronas no se eliminan.
+- **Guardar**: `guardar` y `cargar` conservan la red crecida. `conexion(pre, post)` vuelve a
+  dar el número tras cargar.
+- **Límites de la VM**: 100 000 neuronas y un millón de conexiones; cada paso las recorre
+  todas, así que el tiempo crece con ellas.
+
+`examples/vm_crecimiento_demo.soma` aprende que la señal 0 pide la respuesta 2, la 1 también,
+y las dos juntas, la 3. Con conexiones directas no es posible. Cuando la red sabe las partes
+pero falla el conjunto, crea una neurona para esa combinación. Aciertos en el último bloque
+de 30 ensayos, media de 40 semillas no usadas para ajustarla:
+
+| | Aciertos | Neuronas |
+|---|---|---|
+| Crece | 26.0 (entre 15 y 30) | 5 |
+| No crece (control) | 14.0 (entre 6 y 21) | 4 |
+
+El resultado depende de los valores elegidos: con un 17 % más de conductancia hacia la
+neurona nueva, esta responde a una sola señal y la red no aprende.
+
 ### Funciones
 
 ```soma
@@ -462,8 +599,8 @@ imprimir(fact(6), escala(2), escala(2, 3))   # 720, 20 y 6
 - **Orden**: se pueden llamar antes de definirlas y llamarse entre sí. Solo se definen en el
   nivel superior, no dentro de otro bloque.
 - **Parámetros**: se pasan por posición. Los que tienen valor por defecto van al final, y
-  ese valor es una constante. Las anotaciones `entero`, `decimal`, `booleano` y `texto` se
-  admiten como documentación; no se comprueban.
+  ese valor es una constante. Las anotaciones `entero`, `decimal`, `booleano`, `texto`,
+  `lista` y `diccionario` se admiten como documentación; no se comprueban.
 - **Variables**: asignar dentro de una función, con o sin `var`, crea una variable local de
   esa llamada. Las globales se pueden leer pero no modificar: devuelve el valor con
   `retorna` y asígnalo fuera.
@@ -507,8 +644,8 @@ guardar "demo"
 | Redes con topologías y plasticidad | ✅ | ✅ (≤64 neuronas) |
 | `launch record` | ✅ | ✅ (sin cuerpo) |
 | Sentencias del cuerpo (memoria, sesiones, scripts) | ❌ (error explícito) | ✅ |
-| Variables, textos, expresiones, `si`/`mientras`/`para`, `fn`, `leer_entrada()`, `leer_texto()` | ❌ (error explícito) | ✅ |
-| Colecciones, TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
+| Variables, textos, listas, expresiones, `si`/`mientras`/`para`, `fn`, `leer_entrada()`, `leer_texto()` | ❌ (error explícito) | ✅ |
+| TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
 | Persistencia SQLite | ❌ | ✅ |
 
 La vía C es la más rápida para simular; la VM es la que implementa el *cuerpo* persistente
@@ -558,8 +695,8 @@ la entrada estándar, que es del programa que lo llama; con `script-run`, sí.
 
 La VM ejecuta texto, una instrucción por línea: `OP`, `OP numero` u `OP "texto"`;
 `#` inicia comentario (salvo entre comillas). El compilador añade a cada instrucción del
-cuerpo la marca `#@línea:columna`, que sitúa sus errores en el `.soma`. Es la superficie de bajo nivel del lenguaje (y donde viven las
-colecciones y la depuración). Referencia completa de la pila
+cuerpo la marca `#@línea:columna`, que sitúa sus errores en el `.soma`. Es la superficie de bajo nivel del lenguaje (y donde vive la
+depuración). Referencia completa de la pila
 en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
 
 | Grupo | Opcodes |
@@ -575,7 +712,7 @@ en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
 | Locales y nativos | `LOAD`, `STORE`, `NATIVE_CALL` |
 | E/S y depuración | `INPUT`, `INPUT_TEXT`, `INPUT_READY`, `PRINT`, `TRACE` |
 
-Los textos son valores de la pila, como los números. `PUSH_TEXT "..."` es el único opcode
+Los textos, las listas y los diccionarios son valores de la pila, como los números. `PUSH_TEXT "..."` es el único opcode
 con escapes; en los demás la barra es literal. Los `MEM_*` que llevan texto lo toman del
 tope de la pila si no se les da entre comillas.
 
@@ -672,6 +809,11 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 | `no se puede sumar un texto y un numero ...` | convierte con `texto(n)` o `numero(t)` |
 | `se esperaba un numero y se recibio un texto` (o al revés) | la operación no admite ese tipo |
 | `no queda entrada que leer (EOF)` | comprueba `hay_entrada()` antes de `leer_texto()` |
+| `indice fuera de rango` | la lista o el texto es más corto; los índices empiezan en 0 |
+| `clave no encontrada en el diccionario ...` | compruébala con `contiene` o usa `obtener` |
+| `solo se pueden sumar dos listas ...` | para añadir un elemento usa `agregar` |
+| `esas neuronas ya estan conectadas ...` | solo hay una conexión de cada neurona a otra; búscala con `conexion` |
+| `llama antes a aprender_con_recompensa` | `recompensar` necesita que las trazas estén activas |
 | `variable no definida: x` | asígnala antes de usarla |
 | `la variable local x puede no tener valor aqui` | dentro de `fn`, dale un valor inicial antes del `si` o del bucle |
 | `funcion desconocida: f` / `f espera N argumento(s)` | revisa el nombre o los argumentos |
@@ -689,10 +831,10 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 Declaradas y verificadas en el repo:
 
 - El **REPL** no está implementado (`soma repl` lo dice).
-- El frontend `.soma` no emite aún todos los opcodes de la VM (colecciones,
-  `TRACE`...): esos se usan por el ensamblador de la VM.
-- Cuerpo: no hay listas ni diccionarios, ni forma de extraer o reemplazar una parte de un
-  texto. Las funciones no admiten argumentos por nombre ni modifican globales. `para` solo recorre `rango(...)`.
+- El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
+  `READ_LAYER`...): esos se usan por el ensamblador de la VM.
+- Cuerpo: no hay `nulo` ni acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
+  funciones no admiten argumentos por nombre ni reasignan globales.
 - `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
 - Memoria: los embeddings semánticos reales y la búsqueda vectorial indexada están
   pendientes; el vectorizador por defecto es determinista por hashing (o el comando

@@ -71,9 +71,10 @@ class Parser:
     def _expect(self, token_type, message=None):
         tok = self._peek()
         if tok is None or tok.type != token_type:
-            line = self._peek().line if self._peek() else 0
-            col = self._peek().column if self._peek() else 0
-            raise SyntaxError(message or f"Se esperaba {token_type}", line, col)
+            # Al final del fichero, la posicion del ultimo token.
+            at = tok or (self.tokens[-1] if self.tokens else Token("", "", 0, 0))
+            raise SyntaxError(message or f"Se esperaba {token_type}",
+                              at.line, at.column)
         self.pos += 1
         return tok
 
@@ -92,7 +93,8 @@ class Parser:
         "var", "si", "mientras", "para", "imprimir", "retorna",
     }
 
-    # Funciones utilizables en expresiones: nombre -> numero de argumentos.
+    # Funciones utilizables en expresiones: nombre -> numero de argumentos
+    # (o (minimo, maximo)).
     FUNCTIONS = {
         "spikes": 1, "voltaje": 1, "leer_entrada": 0,
         "sin": 1, "cos": 1, "sqrt": 1, "exp": 1, "log": 1, "abs": 1,
@@ -100,6 +102,12 @@ class Parser:
         "leer_texto": 0, "hay_entrada": 0,
         "texto": 1, "numero": 1, "es_numero": 1,
         "longitud": 1, "contiene": 2, "minusculas": 1,
+        "agregar": 2, "quitar": 2, "claves": 1, "ordenar": 1, "copiar": 1,
+        "obtener": 3, "unir": 2, "dividir": (1, 2), "trozo": (2, 3),
+        "azar": 0, "semilla": 1, "conectar": (3, 4), "conexion": 2,
+        "peso": 1, "fijar_peso": 2, "aprender_con_recompensa": 1,
+        "recompensar": 1, "neuronas": 0, "conexiones": 0,
+        "crear_neurona": (0, 1), "desconectar": 1, "podar": 1, "brotar": 4,
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 
@@ -112,7 +120,8 @@ class Parser:
 
     # Anotaciones de parametro admitidas: documentan la intencion y no se
     # comprueban (el tipado es dinamico).
-    PARAM_TYPES = {"entero", "decimal", "booleano", "texto"}
+    PARAM_TYPES = {"entero", "decimal", "booleano", "texto", "lista",
+                   "diccionario"}
 
     MAX_LOCALS = 32  # VM_LOCALS_PER_FRAME
 
@@ -611,6 +620,42 @@ class Parser:
         return base
 
     def _parse_primary(self):
+        expr = self._parse_atom()
+        # El corchete va en la misma linea que lo que indexa: los saltos no
+        # son tokens, y en una lista [a\n [b]] es que falta una coma.
+        while (self._peek() is not None and self._peek().type == "LBRACKET"
+               and self._peek().line == self.tokens[self.pos - 1].line):
+            at = self._position()
+            self._consume("LBRACKET")
+            index = self._parse_expr()
+            self._expect_closing("RBRACKET", "]", at)
+            expr = Expr("indice", [expr, index], pos=at)
+        return expr
+
+    def _expect_closing(self, token_type, char, opened):
+        if self._peek() is None:
+            raise SyntaxError(f"falta '{char}' para cerrar", *opened)
+        self._expect(token_type, f"se esperaba '{char}' o ','")
+
+    def _parse_items(self, closing, char, parse_item):
+        """Elementos entre comas hasta el cierre; se admite una coma final."""
+        opened = self._position()
+        self._consume()
+        items = []
+        while self._peek() is not None and self._peek().type != closing:
+            items.extend(parse_item())
+            if self._peek() is None or self._peek().type != "COMMA":
+                break
+            self._consume("COMMA")
+        self._expect_closing(closing, char, opened)
+        return items
+
+    def _parse_pair(self):
+        key = self._parse_expr()
+        self._expect("COLON", "se esperaba ':' tras la clave del diccionario")
+        return [key, self._parse_expr()]
+
+    def _parse_atom(self):
         tok = self._peek()
         if tok is None:
             last = self.tokens[-1]
@@ -622,6 +667,13 @@ class Parser:
                                     and tok.value == '"'):
             return Expr("texto", text=self._parse_string_value(),
                         pos=(tok.line, tok.column))
+        at = (tok.line, tok.column)
+        if tok.type == "LBRACKET":
+            return Expr("lista", self._parse_items(
+                "RBRACKET", "]", lambda: [self._parse_expr()]), pos=at)
+        if tok.type == "LBRACE":
+            return Expr("diccionario", self._parse_items(
+                "RBRACE", "}", self._parse_pair), pos=at)
         if tok.type == "LPAREN":
             self._consume("LPAREN")
             inner = self._parse_expr()
@@ -633,7 +685,6 @@ class Parser:
                 tok.line, tok.column)
         self._consume("IDENT")
         name = tok.value
-        at = (tok.line, tok.column)
         if name in ("verdadero", "falso"):
             return 1.0 if name == "verdadero" else 0.0
         nxt = self._peek()
@@ -667,9 +718,12 @@ class Parser:
             self._user_calls.append((call, tok))
             return call
         expected = self.FUNCTIONS[name]
-        if len(args) != expected:
+        low, high = (expected if isinstance(expected, tuple)
+                     else (expected, expected))
+        if not low <= len(args) <= high:
+            wanted = low if low == high else f"de {low} a {high}"
             raise SyntaxError(
-                f"{name} espera {expected} argumento(s), recibido {len(args)}",
+                f"{name} espera {wanted} argumento(s), recibido {len(args)}",
                 tok.line, tok.column)
         return Expr("llamada", args, name=name, pos=at)
 
@@ -700,7 +754,8 @@ class Parser:
             return False
         nxt = self._peek_at(1)
         return (tok.value in self.BODY_KEYWORDS
-                or (nxt is not None and nxt.type in ("EQ", "LPAREN")))
+                or (nxt is not None and nxt.type in (
+                    "EQ", "LPAREN", "LBRACKET")))
 
     def _parse_block(self, owner):
         self._expect("LBRACE", f"se esperaba '{{' en {owner}")
@@ -714,6 +769,17 @@ class Parser:
             block.append(self._parse_body_statement())
         self._expect("RBRACE", f"falta '}}' para cerrar {owner}")
         return block
+
+    def _parse_index_assignment(self):
+        """`x[i] = valor`, `x[i][j] = valor`. No crea ni reasigna x."""
+        target = self._parse_primary()
+        if target.op != "indice":
+            tok = self._peek() or self.tokens[-1]
+            raise SyntaxError("se esperaba un elemento, como x[0]",
+                              tok.line, tok.column)
+        self._expect("EQ", "se esperaba '=' tras el elemento")
+        return BodyStatement(kind="asignar_indice", target=target,
+                             value=self._parse_expr())
 
     def _parse_assignment(self):
         name = self._parse_variable_name()
@@ -922,8 +988,7 @@ class Parser:
         self._consume("IDENT")
         tok = self._peek()
         if not self._at_word("rango"):
-            raise SyntaxError("para solo admite rango(...) por ahora",
-                              tok.line if tok else 0, tok.column if tok else 0)
+            return self._parse_for_each(name)
         self._consume("IDENT")
         args = self._parse_args()
         if not 1 <= len(args) <= 3:
@@ -935,6 +1000,17 @@ class Parser:
             raise SyntaxError(
                 "el paso de rango debe ser una constante distinta de 0",
                 tok.line, tok.column)
+        slot, block = self._parse_for_block(name)
+        return BodyStatement(kind="para", text=name, value=start, value2=stop,
+                             step=step, block=block, slot=slot)
+
+    def _parse_for_each(self, name):
+        value = self._parse_expr()
+        slot, block = self._parse_for_block(name)
+        return BodyStatement(kind="para_en", text=name, value=value,
+                             block=block, slot=slot)
+
+    def _parse_for_block(self, name):
         before = set(self._assigned)
         slot = self._define(name)
         self._for_depth += 1
@@ -942,8 +1018,7 @@ class Parser:
         block = self._parse_loop_block("para")
         self._for_depth -= 1
         self._assigned = before
-        return BodyStatement(kind="para", text=name, value=start, value2=stop,
-                             step=step, block=block, slot=slot)
+        return slot, block
 
     def _parse_body_statement(self) -> BodyStatement:
         at = self._position()
@@ -958,6 +1033,8 @@ class Parser:
                 self._consume("IDENT")
                 return BodyStatement(kind="expresion",
                                      value=self._parse_call(tok))
+            if self._peek_at(1).type == "LBRACKET":
+                return self._parse_index_assignment()
             return self._parse_assignment()
         kw = self._consume("IDENT").value
 
@@ -1079,4 +1156,9 @@ def parse_soma(texto: str) -> Program:
     from src.soma.lexer import tokenize
     tokens, _, _ = tokenize(texto)
     parser = Parser(tokens)
-    return parser.parse()
+    try:
+        return parser.parse()
+    except RecursionError:
+        tok = parser._peek() or parser.tokens[-1]
+        raise SyntaxError("programa demasiado anidado",
+                          tok.line, tok.column) from None

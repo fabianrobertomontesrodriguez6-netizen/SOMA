@@ -313,7 +313,17 @@ _BINARY_OPS = {
 # Funciones nativas: indice de NATIVE_CALL (ver vm.h).
 _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
             "min": 6, "max": 7, "texto": 8, "numero": 9, "es_numero": 10,
-            "longitud": 11, "contiene": 12, "minusculas": 13}
+            "longitud": 11, "contiene": 12, "minusculas": 13, "agregar": 14,
+            "quitar": 15, "claves": 16, "ordenar": 17, "unir": 18,
+            "dividir": 19, "trozo": 20, "copiar": 21, "obtener": 22,
+            "azar": 24, "semilla": 25, "conectar": 26, "conexion": 27,
+            "peso": 28, "fijar_peso": 29, "aprender_con_recompensa": 30,
+            "recompensar": 31, "neuronas": 32, "conexiones": 33,
+            "crear_neurona": 34, "desconectar": 35, "podar": 36, "brotar": 37}
+_ITERABLE = 23  # nativa: la lista que recorre `para x en coleccion`
+# Elementos de un literal que pasan por la pila (256 huecos); los demas se
+# anaden uno a uno a la coleccion ya creada.
+_LITERAL_ON_STACK = 16
 _RECALLS = {"recuperar": "MEM_RECALL", "recuperar_texto": "MEM_RECALL_TEXT",
             "recuperar_similar": "MEM_RECALL_SIMILAR"}
 _VM_LOCALS = 32  # VM_LOCALS_PER_FRAME; cada `para` anidado usa dos
@@ -400,6 +410,12 @@ def _emit_expr_code(lines, expr):
     if expr.op == "local":
         lines.append(f"LOAD {expr.slot}")
         return
+    if expr.op == "lista":
+        _emit_list(lines, expr.args)
+        return
+    if expr.op == "diccionario":
+        _emit_dict(lines, expr.args)
+        return
     if expr.op in ("y", "o"):
         # Cortocircuito (AND/OR de la VM evaluan ambos lados):
         # permite `i < n y spikes(i) > 0`.
@@ -421,6 +437,8 @@ def _emit_expr_code(lines, expr):
         _emit_expr(lines, arg)
     if expr.op == "neg":
         lines.append("NEG")
+    elif expr.op == "indice":
+        lines.append("INDEX")
     elif expr.op == "no":
         lines.append("NOT")
     elif expr.op in _BINARY_OPS:
@@ -436,6 +454,29 @@ def _emit_expr_code(lines, expr):
                       "hay_entrada": "INPUT_READY"}[expr.name])
 
 
+def _emit_list(lines, items):
+    for item in items[:_LITERAL_ON_STACK]:
+        _emit_expr(lines, item)
+    lines.append(f"BUILD_VECTOR {len(items[:_LITERAL_ON_STACK])}")
+    for item in items[_LITERAL_ON_STACK:]:
+        _emit_expr(lines, item)
+        lines.append(f"NATIVE_CALL {_NATIVES['agregar']} 2")
+
+
+def _emit_dict(lines, items):
+    """items: clave, valor, clave, valor..."""
+    first = items[:_LITERAL_ON_STACK]
+    for item in first:
+        _emit_expr(lines, item)
+    lines.append(f"BUILD_DICT {len(first) // 2}")
+    for i in range(len(first), len(items), 2):
+        lines.append("DUP")
+        _emit_expr(lines, items[i])
+        _emit_expr(lines, items[i + 1])
+        lines.append("SET_INDEX")
+        lines.append("POP")
+
+
 def _emit_store(lines, stmt):
     """Guarda el tope de la pila en la variable de la sentencia."""
     if stmt.slot is None:
@@ -444,13 +485,45 @@ def _emit_store(lines, stmt):
         lines.append(f"STORE {stmt.slot}")
 
 
+def _for_slots(free):
+    if free + 1 >= _VM_LOCALS:
+        raise ValueError(
+            f"VM: demasiados `para` anidados (maximo {_VM_LOCALS // 2})")
+    return free, free + 1
+
+
+def _emit_for_each(lines, stmt, free):
+    """`para x en coleccion`: la longitud se mira en cada vuelta, asi que se
+    recorren tambien los elementos agregados dentro del bloque."""
+    i, items = _for_slots(free)
+    _emit_expr(lines, stmt.value)
+    lines.append(f"NATIVE_CALL {_ITERABLE} 1")
+    lines.append(f"STORE {items}")
+    lines.append("PUSH_CONST 0.0")
+    lines.append(f"STORE {i}")
+    start = len(lines)
+    lines.append(f"LOAD {i}")
+    lines.append(f"LOAD {items}")
+    lines.append("COLLECTION_LEN")
+    lines.append("LT")
+    end = _jump(lines, "JUMP_IF_FALSE")
+    lines.append(f"LOAD {items}")
+    lines.append(f"LOAD {i}")
+    lines.append("INDEX")
+    _emit_store(lines, stmt)
+    _emit_body(lines, stmt.block, free + 2)
+    lines.append(f"LOAD {i}")
+    lines.append("PUSH_CONST 1.0")
+    lines.append("ADD")
+    lines.append(f"STORE {i}")
+    lines.append(f"JUMP {start}")
+    _land(lines, end)
+
+
 def _emit_for(lines, stmt, free):
     """`para`: contador y fin viven en locales propios, asi que reasignar
     la variable dentro del bloque no altera las vueltas."""
-    i, stop = free, free + 1
-    if stop >= _VM_LOCALS:
-        raise ValueError(
-            f"VM: demasiados `para` anidados (maximo {_VM_LOCALS // 2})")
+    i, stop = _for_slots(free)
     _emit_expr(lines, stmt.value)
     _emit_expr(lines, stmt.value2)
     lines.append(f"STORE {stop}")
@@ -480,7 +553,12 @@ def _emit_body(lines, statements, free=0):
     outer = lines.pos
     for stmt in statements:
         lines.pos = stmt.pos
-        _emit_statement(lines, stmt, free)
+        try:
+            _emit_statement(lines, stmt, free)
+        except RecursionError:
+            line, column = stmt.pos or (0, 0)
+            raise ValueError(f"VM l{line}:c{column}: expresion demasiado "
+                             "larga o anidada: dividela en varias") from None
     lines.pos = outer
 
 
@@ -552,6 +630,13 @@ def _emit_statement(lines, stmt, free):
     elif kind == "asignar":
         _emit_expr(lines, stmt.value)
         _emit_store(lines, stmt)
+    elif kind == "asignar_indice":
+        container, index = stmt.target.args
+        _emit_expr(lines, container)
+        _emit_expr(lines, index)
+        _emit_expr(lines, stmt.value)
+        lines.append("SET_INDEX")
+        lines.append("POP")
     elif kind == "expresion":
         _emit_expr(lines, stmt.value)
         lines.append("POP")
@@ -582,6 +667,8 @@ def _emit_statement(lines, stmt, free):
         _land(lines, end)
     elif kind == "para":
         _emit_for(lines, stmt, free)
+    elif kind == "para_en":
+        _emit_for_each(lines, stmt, free)
     else:  # pragma: no cover - el parser solo produce estos kinds
         raise ValueError(f"VM: sentencia no soportada: {kind}")
 
@@ -727,11 +814,6 @@ def soma_vm_text(soma_text: str) -> str:
         edges = _generate_edges(
             n_neur, prob, sp.get("topology", "random"),
             sp.get("topo_param", 0.0))
-        if len(edges) > 4096:
-            raise ValueError(
-                "network VM: demasiadas sinapsis para la VM "
-                f"({len(edges)} > 4096)"
-            )
         for (i, j) in edges:
             cond_factor = max(
                 0.05, 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.5)
@@ -802,6 +884,14 @@ def soma_vm_text(soma_text: str) -> str:
             _emit_body(lines, program.body)
         return _finish(lines, program)
 
+    if len(neurons) >= 2 and not synapses and has_body:
+        # Neuronas sueltas: las conexiones las pone el cuerpo con conectar.
+        for neuron in neurons:
+            _emit_neuron(lines, neuron, program.launch.inject_pa)
+            lines.append("POP")
+        _emit_body(lines, program.body)
+        return _finish(lines, program)
+
     if len(neurons) == 2 and len(synapses) == 1:
         if program.launch.record not in (None, 0, 1):
             raise ValueError(
@@ -864,5 +954,6 @@ def soma_vm_text(soma_text: str) -> str:
 
     raise ValueError(
         "programa no soportado por el compilador VM: se espera "
-        "1 neurona LIF, un par con sinapsis chemical o una network"
+        "1 neurona LIF, un par con sinapsis chemical, una network o "
+        "varias neuronas con cuerpo"
     )

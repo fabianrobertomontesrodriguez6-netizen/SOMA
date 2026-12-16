@@ -279,7 +279,7 @@ static void test_vm_texts(void)
     /* Una operacion numerica rechaza un texto. */
     CHECK(run_text(vm, "PUSH_TEXT \"1\"\nTICK\nHALT\n") == -1);
     CHECK(strstr(vm_error(vm), "se esperaba un numero") != NULL);
-    CHECK(run_text(vm, "PUSH_TEXT \"1\"\nBUILD_VECTOR 1\nHALT\n") == -1);
+    CHECK(run_text(vm, "PUSH_TEXT \"1\"\nBUILD_VECTOR 1\nHALT\n") == 0);
     CHECK(run_text(vm, "PUSH_TEXT \"1\"\nLOOP 0\nHALT\n") == -1);
 
     /* Un NaN con la etiqueta de los textos no se convierte en uno. */
@@ -316,6 +316,45 @@ static void test_vm_texts(void)
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         CHECK(vm_load_text(bad[i], &code, &len) == -1);
     }
+}
+
+/* Colecciones como valores: referencias, recolector y errores. */
+static void test_vm_collections_values(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    double top = 0.0;
+
+    /* Lista con un texto y otra lista; el tope no es un numero. */
+    CHECK(run_text(vm,
+        "PUSH_TEXT \"a\"\nPUSH_CONST 1\nBUILD_VECTOR 1\nBUILD_VECTOR 2\n"
+        "STORE_GLOBAL \"l\"\nLOAD_GLOBAL \"l\"\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == -1);
+    CHECK(vm_stack_top_text(vm) == NULL);
+    CHECK(run_text(vm, "PUSH_CONST 0\nINDEX\nHALT\n") == 0);
+    const char *text = vm_stack_top_text(vm);
+    CHECK(text != NULL && strcmp(text, "a") == 0);
+
+    /* Muchas mas de 64 (el antiguo limite): 100000 listas temporales. */
+    CHECK(run_text(vm,
+        "POP\nPUSH_CONST 100000\nPUSH_CONST 1\nBUILD_VECTOR 1\nPOP\n"
+        "LOOP 2\nLOAD_GLOBAL \"l\"\nPUSH_CONST -1\nINDEX\n"
+        "PUSH_CONST 0\nINDEX\nHALT\n") == 0);
+    CHECK(vm_stack_top(vm, &top) == 0);
+    CHECK_NEAR(top, 1.0, 1e-12);
+
+    /* Un numero ya no sirve como referencia, ni un NaN con su etiqueta. */
+    CHECK(run_text(vm, "PUSH_CONST 0\nCOLLECTION_LEN\nHALT\n") == -1);
+    CHECK(run_text(vm,
+        "PUSH_CONST nan(0x5000000000000)\nCOLLECTION_LEN\nHALT\n") == -1);
+    CHECK(run_text(vm, "PUSH_CONST 1\nBUILD_VECTOR 1\nTICK\nHALT\n") == -1);
+    CHECK(run_text(vm, "BUILD_VECTOR 9999\nHALT\n") == -1);
+    CHECK(run_text(vm, "BUILD_DICT 9999\nHALT\n") == -1);
+    CHECK(run_text(vm, "BUILD_VECTOR 0\nLOOP 0\nHALT\n") == -1);
+    CHECK(run_text(vm, "BUILD_VECTOR 0\nNATIVE_CALL 14 1\nHALT\n") == -1);
+    CHECK(run_text(vm, "BUILD_VECTOR 0\nNATIVE_CALL 24 1\nHALT\n") == -1);
+    vm_destroy(vm);
 }
 
 static void test_bad_program(void)
@@ -1519,6 +1558,7 @@ int main(void)
     test_vm_literal_migration();
     test_vm_prototype_tables_migration();
     test_vm_texts();
+    test_vm_collections_values();
     test_bad_program();
 
     if (failures != 0) {

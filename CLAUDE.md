@@ -37,6 +37,8 @@ make clean && make test CFLAGS="-std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize
 ```
 
 - No hay linter: el C compila con `-Wall -Wextra -Werror`.
+- GitHub ejecuta `make test` y la pasada ASan/UBSan en cada subida
+  (`.github/workflows/tests.yml`). Ver el resultado: `gh run list`.
 - `soma run` recompila `neuron.c`/`synapse.c`/`sim.c` con `gcc` en cada
   ejecución; `soma vmrun` usa `build/soma_sim`, así que tras tocar el
   runtime hay que hacer `make` o se prueba un binario viejo.
@@ -152,6 +154,66 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Ola: crecimiento de la red (2026-12-16)
+
+`crear_neurona`, `brotar`, `podar`, `desconectar`, `neuronas` y
+`conexiones` (nativas 32–37). Tests en `TestGrowth`; demo en
+`examples/vm_crecimiento_demo.soma`.
+
+- Los arrays por neurona y por sinapsis son dinámicos. Uno nuevo se declara
+  en `struct Vm` **y** en `VM_NEURON_ARRAYS`/`VM_SYNAPSE_ARRAYS`, que son los
+  que reservan y liberan. Reservar puede moverlos: no conservar punteros a
+  sus elementos.
+- `conectar` reutiliza huecos de podadas (`n_dead`), antes el de la misma
+  pareja: `snapshot_synapses` solo admite una fila por pareja.
+- La demo necesitó tres cosas, comprobadas por separado: premiar la sorpresa
+  (recompensa menos la esperada), más ruido cuanto más falla, y crecer en
+  cuanto sabe las partes pero falla el conjunto. Creciendo tras varios fallos
+  se atascaba en «siempre la misma respuesta».
+- Es sensible a los parámetros: medir con semillas nuevas tras cualquier
+  cambio de dinámica (26.0 de 30 frente a 14.0 sin crecer, 40 semillas).
+- Falta: eliminar neuronas, periodos críticos y que crecer no dependa de
+  reglas escritas en el programa.
+
+## Ola: aprendizaje por recompensa (2026-12-16)
+
+`aprender_con_recompensa(ms)` y `recompensar(r)` (R-STDP con traza de
+elegibilidad), más `conectar`, `conexion`, `peso`, `fijar_peso`, `azar` y
+`semilla`. Son nativas 24–31. Tests en `TestReward`; demo en
+`examples/vm_recompensa_demo.soma`.
+
+- Es el modo de plasticidad 3 de la VM; la vía C no lo tiene (no hay cuerpo
+  que recompense). Los modos 0–2 y la equivalencia C↔VM no cambian.
+- La traza usa el STDP completo, con la parte anticausal. Se probó solo con la
+  causal y aprende peor (15–16 de 20 frente a 20 de 20, 20 semillas): premia
+  también a la respuesta que no ganó.
+- Varias neuronas sin sinapsis ya se aceptan si hay cuerpo.
+- Comprobar cambios de aprendizaje con varias semillas y un control sin
+  recompensa, nunca con una sola ejecución.
+
+## Ola: listas y diccionarios (2026-12-16)
+
+`[…]`, `{k: v}`, `x[i]`, `x[i] = v`, `para x en colección` y funciones
+(`agregar`, `quitar`, `ordenar`, `trozo`, `dividir`…). Solo vía VM. Tests en
+`TestCollections` y `test_vm_collections_values`; demo en
+`examples/vm_listas_demo.soma`.
+
+- Semántica de referencias, como Python: una `fn` puede modificar la lista que
+  recibe o los elementos de una global, pero no reasignar la global.
+- Una colección es un NaN con etiqueta `VM_COLL_TAG` y su índice en
+  `vm->colls`; antes era un número suelto, con un máximo de 64 que nunca se
+  liberaban. `BUILD_*` empuja esa referencia: un número ya no vale como id.
+- El recolector (`vm_collect`) es común a textos y colecciones y admite
+  ciclos. Un opcode puede tener valores fuera de la pila mientras se ejecuta,
+  porque solo se recolecta entre instrucciones.
+- Los literales largos no pasan enteros por la pila (`_LITERAL_ON_STACK`).
+- Comprobado además con programas aleatorios contra Python (14 853
+  resultados iguales) con el recolector forzado en cada instrucción.
+- Arreglado: un error de sintaxis al final del fichero decía `l0:c0`, y una
+  expresión con cientos de niveles o sumandos sacaba un volcado de Python.
+- Falta: acceso con punto, colecciones en la memoria y `quitar` de un
+  diccionario grande es O(n).
+
 ## Ola: textos como valores (2026-12-16)
 
 Textos en variables, parámetros, `+`, comparaciones, `imprimir` y memoria;
@@ -163,8 +225,6 @@ demo en `examples/vm_dialogo_demo.soma`.
   (`VM_TEXT_TAG`) y su índice en `vm->texts`. `vm_pop` rechaza textos y
   `vm_push` normaliza los NaN ajenos; un opcode que admita ambos tipos usa
   `vm_pop_value`/`vm_push_value`.
-- El recolector corre solo entre instrucciones y marca pila, locales y
-  globales. Si las colecciones llegan a guardar textos, hay que marcarlas.
 - Cambios de conducta: `\` inicia un escape en los textos de `.soma`; `%` y
   `_` ya no son comodines al recuperar.
 - Arreglado: un script lanzado con `ejecutar` heredaba la entrada estándar y
@@ -189,7 +249,6 @@ demo en `examples/vm_dialogo_demo.soma`.
   el formato del binario exige cambiar generador y cargador a la vez.
 - Sabido y sin tocar: un embedder externo que escriba >64 KB antes de leer se
   bloquea.
-- Falta: subcadenas y reemplazo.
 
 ## Ola: funciones en el cuerpo (2026-12-16)
 
@@ -220,7 +279,6 @@ comentarios `#`, solo por la vía VM y sin opcodes nuevos. Tests en
 - Cambio de conducta: una palabra desconocida en el nivel superior es un
   error (antes se saltaba, y `mientra c { … }` ejecutaba el bloque).
   Dentro de los bloques declarativos aún se ignora.
-- Falta de la gramática de la tesis: listas y diccionarios.
 
 ## Ola cerrada: prototipo literal + vec0
 
@@ -280,20 +338,19 @@ diff antes de commitearlo; `make test` no lo necesita.
   **voz como interfaz** (escuchar por micrófono y hablar, vía STT/TTS
   externos como primitivas del lenguaje) en vez de que generar tokens
   sea el fin. Requiere antes que el lenguaje tenga casi todo el
-  stack: colecciones en el frontend de cuerpo (bucles, variables,
-  funciones, textos y E/S de texto ya están), E/S de voz, tareas de aprendizaje con recompensa
-  expresables en `.soma`, y sinaptogénesis (altas estructurales).
+  stack (bucles, variables, funciones, textos, colecciones, E/S de
+  texto, aprendizaje con recompensa y crecimiento ya están): E/S de
+  voz.
   Un prototipo reservoir+Python se descartó por no cumplir esto.
   Nombre del objetivo: **AGI** (en el sentido funcional de arriba:
   conducta que aprende y recuerda, no experiencia subjetiva).
 - **Crecimiento desarrollista (visión del lenguaje)**: que el cuerpo
   *crezca* mientras aprende, como un cerebro en desarrollo — crear
   neuronas y sinapsis nuevas bajo demanda (disparadas por actividad,
-  error o recompensa), podar lo inútil (ya existe) y consolidar lo
-  útil, con periodos críticos. Hoy la red nace con su tamaño fijo
-  (la generación O(E) abarata remodelarla reconstruyendo la CSR,
-  pero el runtime aún no admite altas en caliente ni arrays
-  dinámicos de neuronas/sinapsis en la VM — topes actuales 1024/4096).
+  error o recompensa), podar lo inútil y consolidar lo útil, con
+  periodos críticos. Las altas en caliente ya existen en la VM (ola de
+  arriba); faltan los periodos críticos y que la propia red decida
+  cuándo crecer. La vía C sigue naciendo con su tamaño fijo.
   La AGI nativa de arriba sería un programa que crece así.
 - Solver: `midpoint`/`rk4` verdaderos en neurona única LIF vía C
   (`sim_run_lif_ex2`) y en par/red con la corriente sináptica

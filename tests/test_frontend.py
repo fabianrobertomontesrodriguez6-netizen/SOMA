@@ -2,6 +2,7 @@
 
 Ejecutar:  python3 tests/test_frontend.py
 """
+import math
 import os
 import shutil
 import sqlite3
@@ -1021,9 +1022,7 @@ imprimir(f(1))""", [82])
         self.assertEqual(r.stdout.split(), ["300.879", "60"])
 
 
-class TestTexts(TestBodyControlBase):
-    """Textos como valores (via VM)."""
-
+class TestTextBase(TestBodyControlBase):
     def assertOutput(self, body, lines, stdin="", db=False):
         r = self.run_body(body, stdin=stdin, db=db)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1034,6 +1033,10 @@ class TestTexts(TestBodyControlBase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertRegex(r.stderr, r"error VM l\d+:c\d+: ")
         self.assertIn(message, r.stderr)
+
+
+class TestTexts(TestTextBase):
+    """Textos como valores (via VM)."""
 
     def test_print_concat_and_variables(self):
         self.assertOutput("""
@@ -1507,6 +1510,543 @@ imprimir(recuperar_texto("abc"), t)""", ["abc", "ab"], db=True)
                  "Recuerdo esto: mi color favorito es el azul",
                  "Hasta luego."])
 
+
+
+class TestCollections(TestTextBase):
+    """Listas y diccionarios (via VM)."""
+
+    def test_literals_and_printing(self):
+        self.assertOutput(r"""
+imprimir([], {}, [1, 2.5, -3], ["a", "b\"\n\\"], [[1], {"k": [2]}])
+imprimir({"a": 1, 2: "dos", "a": 3}, {1 + 1: 2 * 3})
+l = [
+    1,
+    2,   # con comentario
+]
+imprimir(l, texto(l) + "!", [1234567, 0.1])""", [
+            "[]", "{}", "[1, 2.5, -3]", r'["a", "b\"\n\\"]',
+            '[[1], {"k": [2]}]', '{"a": 3, 2: "dos"}', "{2: 6}", "[1, 2]",
+            "[1, 2]!", "[1234567, 0.1]"])
+
+    def test_long_literals_do_not_fill_the_stack(self):
+        numbers = list(range(700))
+        pairs = ", ".join(f'"k{i}": {i}' for i in numbers)
+        self.assertOutput(f"""
+l = {numbers}
+d = {{{pairs}}}
+imprimir(longitud(l), l[699], longitud(d), d["k699"], d["k8"])
+anidada = {"[" * 60}7{"]" * 60}
+x = anidada
+mientras longitud(texto(x)) > 1 {{ x = x[0] }}
+imprimir(x)""", ["700", "699", "700", "699", "8", "7"])
+
+    def test_huge_expressions_are_a_clear_error(self):
+        n = 5000
+        for body in ("[" * n + "]" * n, "(" * n + "1" + ")" * n,
+                     "-" + " -" * n + " 1", "+".join(["1"] * n)):
+            with self.subTest(body=body[:5]):
+                r = self.run_body("a = 1\nx = " + body)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stderr, "")
+                self.assertRegex(r.stdout, r"^Error: .*l4:c\d+: .*anidad")
+        self.assertOutput("x = " + "+".join(["1"] * 200) + "\nimprimir(x)",
+                          ["200"])
+
+    def test_indexing(self):
+        self.assertOutput("""
+l = [10, 20, 30] d = {"a": 1, 5: [7, 8]} i = 1
+imprimir(l[0], l[-1], l[i + 1], l[i -1], d["a"], d[5][1], "ñandú"[0],
+         "ñandú"[-1], [4, 5][1], dividir("x y")[1])
+l[0] = "x" l[-1] = l[1] + 1 l[longitud(l)] = 4
+d["b"] = 2 d[5][0] = {} d[5][0]["z"] = 9
+imprimir(l, d)""", ["10", "30", "30", "10", "1", "8", "ñ", "ú", "5", "y",
+                     '["x", 20, 21, 4]', '{"a": 1, 5: [{"z": 9}, 8], "b": 2}'])
+
+    def test_collections_are_shared_not_copied(self):
+        self.assertOutput("""
+a = [1] b = a c = copiar(a) agregar(b, 2)
+imprimir(a, c, a == b, a == c)
+fn anade(l, x) { agregar(l, x) }
+fn cambia(l) { l = [0] retorna l }
+anade(a, 3) imprimir(a, cambia(a), a)
+registro = {}
+fn anota(k) { registro[k] = obtener(registro, k, 0) + 1 }
+anota("x") anota("x") imprimir(registro)
+d = {"a": [1]} e = copiar(d) e["b"] = 2 agregar(e["a"], 2)
+imprimir(d, e)""", ["[1, 2]", "[1]", "1", "0", "[1, 2, 3]", "[0]",
+                    "[1, 2, 3]", '{"x": 2}', '{"a": [1, 2]}',
+                    '{"a": [1, 2], "b": 2}'])
+
+    def test_functions(self):
+        self.assertOutput("""
+l = [3, 1, 2]
+imprimir(ordenar(l), l, ordenar(["b", "a", "B"]), ordenar([]))
+imprimir(quitar(l, 0), quitar(l, -1), l, agregar(l, "z"))
+d = {"a": 1, "b": 2, "c": 3}
+imprimir(quitar(d, "a"), claves(d), obtener(d, "a", "no"), d["c"])
+imprimir(contiene(l, "z"), contiene(l, 9), contiene(d, "b"),
+         contiene(d, "a"), contiene([[1, 2]], [1, 2]))
+imprimir(unir(["a", "b"], ", "), unir([], "x"), unir(["solo"], "x"))
+imprimir(dividir("  a  b\tc "), dividir("a,,b,", ","), dividir("", ","),
+         dividir(""), dividir("uno--dos", "--"))
+imprimir(unir(dividir("gato y gato", "gato"), "perro"))
+imprimir([1] + [2, 3], [] + [], longitud({"a": 1}), es_numero([1]))""", [
+            "[1, 2, 3]", "[3, 1, 2]", '["B", "a", "b"]', "[]",
+            "3", "2", "[1]", '[1, "z"]',
+            "1", '["b", "c"]', "no", "3", "1", "0", "1", "0", "1",
+            "a, b", "", "solo", '["a", "b", "c"]', '["a", "", "b", ""]',
+            '[""]', "[]", '["uno", "dos"]', "perro y perro",
+            "[1, 2, 3]", "[]", "1", "0"])
+
+    def test_slices(self):
+        self.assertOutput("""
+l = [0, 1, 2, 3]
+imprimir(trozo(l, 1), trozo(l, 1, 3), trozo(l, -2), trozo(l, 0, -1),
+         trozo(l, 3, 1), trozo(l, -99, 99), trozo(l, 9))
+imprimir(trozo("ñandú", 1), trozo("ñandú", 0, 1), trozo("ñandú", -2, -1),
+         "[" + trozo("abc", 5) + "]")
+c = trozo(l, 0) c[0] = 9 imprimir(l[0])""", [
+            "[1, 2, 3]", "[1, 2]", "[2, 3]", "[0, 1, 2]", "[]",
+            "[0, 1, 2, 3]", "[]", "andú", "ñ", "d", "[]", "0"])
+
+    def test_equality_and_truth(self):
+        cases = {
+            "[1, [2]] == [1, [2]]": 1, "[1] == [2]": 0, "[1] != [1, 2]": 1,
+            '{"a": 1, "b": 2} == {"b": 2, "a": 1}': 1, "[] == {}": 0,
+            '{"a": 1} == {"b": 1}': 0, "[1] == 1": 0, '[""] == ""': 0,
+            '["1"] == [1]': 0, "no []": 1, "no [0]": 0, "{} o 0": 0,
+            "[1] y {1: 1}": 1, "[0 * -1] == [0]": 1,
+        }
+        self.assertOutput("\n".join(f"imprimir({e})" for e in cases),
+                          [str(v) for v in cases.values()])
+
+    def test_for_each(self):
+        self.assertOutput("""
+para x en [1, "a", [2]] { imprimir(x) }
+para k en {"u": 1, 2: 3} { imprimir(k) }
+para c en "añ" { imprimir(c) }
+para x en [] { imprimir("nunca") }
+l = [1, 2]
+para x en l { si x < 4 { agregar(l, x + 2) } l2 = x x = 0 }
+imprimir(l, l2)
+d = {"a": 1, "b": 2}
+para k en d { quitar(d, k) } imprimir(d)
+fn suma(l) { t = 0 para x en l { para z en x { t = t + z } } retorna t }
+imprimir(suma([[1, 2], [3]]))
+para i en rango(2) { para x en [i] { imprimir(x) } }""", [
+            "1", "a", "[2]", "u", "2", "a", "ñ", "[1, 2, 3, 4, 5]", "5",
+            "{}", "6", "0", "1"])
+
+    def test_dictionary_keys(self):
+        self.assertOutput("""
+d = {} d[1] = "n" d["1"] = "t" d[0] = "cero" d[-0] = "menos" d[1.5] = 1
+imprimir(d, longitud(d))
+g = {}
+para i en rango(3000) { g["k" + texto(i)] = i g[i] = -i }
+para i en rango(0, 3000, 2) { quitar(g, i) }
+mal = 0
+para i en rango(3000) {
+    si g["k" + texto(i)] != i { mal = mal + 1 }
+    si contiene(g, i) != i % 2 { mal = mal + 1 }
+}
+imprimir(mal, longitud(g), claves(g)[0], claves(g)[-1])""", [
+            '{1: "n", "1": "t", 0: "menos", 1.5: 1}', "4", "0", "4500",
+            "k0", "2999"])
+
+    def test_cycles(self):
+        self.assertOutput("""
+l = [1] agregar(l, l) d = {} d["yo"] = d
+imprimir(longitud(l), l[1][1][0], contiene(texto(l), "..."), l == l)
+imprimir(longitud(d["yo"]["yo"]))
+fn basura() { a = [] b = [a] agregar(a, b) agregar(a, "relleno") }
+para i en rango(20000) { basura() }
+imprimir(l[1][0])""", ["2", "1", "1", "1", "1", "1"])
+        self.assertFails("a = [] agregar(a, a) b = [] agregar(b, b)\n"
+                         "imprimir(a == b)", "demasiado anidadas")
+
+    def test_exponential_structures_are_bounded(self):
+        build = "l = [1, 1] para i en rango(60) { l = [l, l] }\n"
+        self.assertOutput(build + "imprimir(longitud(l))", ["2"])
+        self.assertFails(build + "imprimir(l)", "demasiado larga")
+        self.assertFails(build + "a = l\n" + build + "imprimir(a == l)",
+                         "demasiado grandes")
+
+    def test_garbage_is_collected(self):
+        # Sin recolector pasaria de 64 MiB; lo alcanzable se conserva.
+        self.assertOutput("""
+vivo = {"a": [1, ["hondo"]], "b": "texto" + "!"}
+para i en rango(30000) {
+    t = [] para j en rango(20) { agregar(t, [texto(j)]) }
+}
+d = {} para i en rango(100) { d[texto(i)] = [i] }
+para i en rango(60000) { d[texto(i % 100)] = ["nuevo" + texto(i)] }
+imprimir(vivo, longitud(d), d["99"])""", [
+            '{"a": [1, ["hondo"]], "b": "texto!"}', "100", '["nuevo59999"]'])
+        self.assertFails("l = [1] mientras 1 { l = l + l }", "64 MiB")
+        self.assertFails("l = [] mientras 1 { agregar(l, [1]) }", "64 MiB")
+
+    def test_runtime_errors(self):
+        cases = {
+            "[1][1]": "indice fuera de rango",
+            "[1][-2]": "indice fuera de rango",
+            "[][0]": "indice fuera de rango",
+            "[1][0.5]": "numero entero", '[1]["a"]': "numero entero",
+            '"abc"[3]': "indice fuera de rango",
+            '{"a": 1}["b"]': "clave no encontrada",
+            "{}[[1]]": "una clave debe ser", "{[1]: 2}": "una clave debe ser",
+            "(1 + 1)[0]": "solo se puede indexar",
+            "[1] + 1": "usa agregar", '[1] + "a"': "usa agregar",
+            "{} + {}": "usa agregar", "[1] - [1]": "se esperaba un numero",
+            "[1] < [2]": "no se puede ordenar", "-[1]": "se esperaba un numero",
+            "numero([1])": "no es un numero", "spikes([0])": "un numero",
+            "minusculas([1])": "se esperaba un texto",
+            "longitud(5)": "se esperaba un texto",
+            "agregar({}, 1)": "necesita una lista",
+            "agregar(1, 1)": "necesita una lista",
+            "quitar([], 0)": "indice fuera de rango",
+            'quitar({}, "a")': "clave no encontrada",
+            "quitar(1, 0)": "quitar necesita",
+            "claves([1])": "necesita un diccionario",
+            'ordenar([1, "a"])': "solo de numeros", "ordenar([[1]])": "solo de",
+            'unir([1], ",")': "lista de textos", 'unir("a", ",")': "unir",
+            'dividir("a", "")': "no puede estar vacio",
+            "dividir([1])": "necesita un texto",
+            "trozo({}, 1)": "una lista o un texto",
+            'trozo([1], "a")': "numeros enteros",
+            "copiar(1)": "copiar necesita",
+            "obtener([1], 0, 0)": "necesita un diccionario",
+            "contiene(1, [1])": "contiene necesita",
+            "recuperar([1])": "se esperaba un texto",
+        }
+        for expr, message in cases.items():
+            with self.subTest(expr=expr):
+                self.assertFails(f"imprimir({expr})", message)
+        for stmt, message in {
+            "l = [1] l[2] = 0": "indice fuera de rango",
+            't = "abc" t[0] = "x"': "no se puede modificar",
+            "n = 5 n[0] = 1": "solo se puede asignar",
+            "para x en 5 + 0 { }": "para necesita",
+            "pensar [1]": "se esperaba un numero",
+            "recordar [1]": "se esperaba un texto",
+        }.items():
+            with self.subTest(stmt=stmt):
+                self.assertFails(stmt, message)
+
+    def test_syntax_errors(self):
+        for body, message in {
+            "x = [1, 2": "falta ']'", "x = [1 2]": "se esperaba ']' o ','",
+            "x = [,]": "expresion", "x = {1: 2": "falta '}'",
+            "x = {1}": "':' tras la clave", "x = {1: }": "expresion",
+            "x = [1][": "expresion", "x = [1] x[0": "falta ']'",
+            "x = [1] x[0]": "se esperaba '='",
+            "x = [1] x[0] + 1": "se esperaba '='",
+            "x[0] = 1": "variable no definida",
+            "x = [[1]\n[2]]": "se esperaba ']' o ','",
+            "fn f(l = []) { }": "debe ser una constante",
+            "fn f() { l[0] = 1 }": "variable no definida",
+            "fn unir(a) { }": "nombre de funcion no valido",
+            "x = trozo([1])": "espera de 2 a 3",
+            "para x en { }": "se esperaba '{'",
+        }.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
+
+    def test_names_and_annotations(self):
+        self.assertOutput("""
+fn total(datos: lista, pesos: diccionario) {
+    claves = 0 para x en datos { claves = claves + x * pesos[x] }
+    retorna claves
+}
+trozo = [1, 2] imprimir(total(trozo, {1: 10, 2: 20}), trozo(trozo, 1))""",
+                          ["50", "[2]"])
+
+    def test_c_path_rejects_lists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "l.soma"
+            src.write_text("neuron LIF { }\nx = [1]\n")
+            r, _ = run_soma_cli("run", str(src))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("vmrun", r.stdout + r.stderr)
+
+    def test_demo(self):
+        r, _ = run_soma_cli("vmrun", str(EXAMPLES / "vm_listas_demo.soma"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "100 pA: 0 spikes", "150 pA: 0 spikes", "200 pA: 15 spikes",
+            "250 pA: 22 spikes", "300 pA: 29 spikes",
+            "Responde a partir de 200 pA", "[200, 250, 300]"])
+
+
+class TestReward(TestTextBase):
+    """Conexiones desde el cuerpo y aprendizaje por recompensa (via VM)."""
+
+    HEAD = "neuron LIF { i_ext: 0pA }\n" * 3 + "launch { dt 0.1 }\n"
+    TRIAL = """
+fn ensayo() { excitar 0 con 260 pensar 1000 excitar 0 con -260 }
+"""
+
+    def test_connect_and_weights(self):
+        self.assertOutput("""
+a = conectar(0, 1, 60) b = conectar(1, 2, -30, 2.5)
+imprimir(a, b, conexion(0, 1), conexion(1, 0), peso(a))
+fijar_peso(a, 0.8) imprimir(peso(a)) fijar_peso(a, 0) imprimir(peso(a))""",
+                          ["0", "1", "0", "-1", "0.5", "0.8", "0.001"])
+
+    def test_connection_transmits_and_inhibits(self):
+        self.assertOutput(self.TRIAL + """
+conectar(0, 1, 60) ensayo() imprimir(spikes(0) > 0, spikes(1) > 0, spikes(2))
+conectar(1, 2, -80) excitar 2 con 200 pensar 3000 libre = spikes(2)
+excitar 1 con 400 pensar 3000
+imprimir(spikes(2) - libre < libre)""", ["1", "1", "0", "1"])
+
+    def test_weights_wait_for_the_reward(self):
+        self.assertOutput(self.TRIAL + """
+c = conectar(0, 1, 60) sin_usar = conectar(0, 2, 1)
+aprender_con_recompensa(500)
+ensayo() imprimir(peso(c))
+cambio = recompensar(1)
+imprimir(cambio > 0.01, peso(c) == 0.5 + cambio, recompensar(1))
+ensayo() antes = peso(c) recompensar(-1) imprimir(peso(c) < antes)
+ensayo() antes = peso(c) recompensar(0) recompensar(1)
+imprimir(peso(c) == antes)
+para i en rango(20) { ensayo() recompensar(5) } imprimir(peso(c))
+para i en rango(20) { ensayo() recompensar(-5) }
+# Baja hasta que la conexion ya no provoca spikes, y ahi se detiene.
+imprimir(peso(c) < 0.1)
+imprimir(peso(sin_usar))""", ["0.5", "1", "1", "0", "1", "1", "1", "1", "0.5"])
+
+    def test_trace_fades_with_its_time_constant(self):
+        def change(tau, wait):
+            r = self.run_body(self.TRIAL + f"""
+c = conectar(0, 1, 60) aprender_con_recompensa({tau})
+ensayo() pensar {wait} imprimir(recompensar(1))""")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return float(r.stdout)
+        # 200 ms mas de espera, sin actividad: factor exp(-200/tau).
+        for tau in (100, 400):
+            self.assertAlmostEqual(
+                change(tau, 3000) / change(tau, 1000),
+                math.exp(-200 / tau), delta=0.002)
+
+    def test_inhibitory_connections_do_not_learn(self):
+        self.assertOutput(self.TRIAL + """
+c = conectar(0, 1, -20) aprender_con_recompensa(500)
+excitar 1 con 300 ensayo() imprimir(recompensar(1), peso(c))""",
+                          ["0", "0.5"])
+
+    def test_random_is_reproducible(self):
+        self.assertOutput("""
+semilla(7) a = [azar(), azar(), azar()] semilla(7)
+imprimir(a == [azar(), azar(), azar()], a[0] != a[1])
+semilla(8) imprimir(azar() != a[0])
+n = 0 total = 0 para i en rango(10000) {
+    x = azar() total = total + x si x < 0 o x >= 1 { n = n + 1 } }
+imprimir(n, abs(total / 10000 - 0.5) < 0.02)""", ["1", "1", "1", "0", "1"])
+
+    def test_learned_weights_survive_a_snapshot(self):
+        self.assertOutput(self.TRIAL + """
+c = conectar(0, 1, 60) aprender_con_recompensa(500)
+ensayo() recompensar(1) aprendido = peso(c)
+guardar "c" fijar_peso(c, 0.1) cargar "c"
+imprimir(peso(conexion(0, 1)) == aprendido, recompensar(1))""",
+                          ["1", "0"], db=True)
+
+    def test_errors(self):
+        for body, message in {
+            "conectar(0, 9, 10)": "fuera de rango",
+            "conectar(0.5, 1, 10)": "fuera de rango",
+            "conectar(-1, 1, 10)": "fuera de rango",
+            "conectar(0, 1, 0)": "no puede ser 0",
+            "conectar(0, 1, 5, -1)": "retardo",
+            "conectar(0, 1, 5) conectar(0, 1, 5)": "ya estan conectadas",
+            "imprimir(peso(0))": "no hay ninguna conexion",
+            "imprimir(peso(conexion(0, 1)))": "no hay ninguna conexion",
+            "conectar(0, 1, 5) fijar_peso(0, 2)": "entre 0 y 1",
+            "recompensar(1)": "aprender_con_recompensa",
+            "aprender_con_recompensa(0)": "mayor que 0",
+            'conectar(0, 1, "a")': "se esperaba un numero",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
+
+    def test_demo_learns_and_relearns(self):
+        src = (EXAMPLES / "vm_recompensa_demo.soma").read_text("utf-8")
+
+        def hits(text, seed):
+            text = text.replace("aprender_con", f"semilla({seed})\n"
+                                "aprender_con", 1)
+            r, _ = self._run(text)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [int(line.split(":")[1].split()[0])
+                    for line in r.stdout.splitlines() if "aciertos" in line]
+
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                blocks = hits(src, seed)
+                self.assertGreaterEqual(blocks[4], 19)
+                self.assertGreaterEqual(blocks[9], 19)
+        # Control: sin recompensa no mejora.
+        control = hits(src.replace("recompensar(1)", "recompensar(0)")
+                       .replace("recompensar(-1)", "recompensar(0)"), 1)
+        self.assertLess(sum(control), 130)
+
+    def _run(self, text):
+        with tempfile.TemporaryDirectory(prefix="soma_rew_") as tmp:
+            src = Path(tmp) / "r.soma"
+            src.write_text(text, encoding="utf-8")
+            return run_soma_cli("vmrun", str(src))
+
+
+class TestGrowth(TestTextBase):
+    """Crecimiento de la red desde el cuerpo (via VM)."""
+
+    HEAD = "neuron LIF { i_ext: 0pA }\n" * 2 + "launch { dt 0.1 }\n"
+
+    def test_new_neurons(self):
+        self.assertOutput("""
+excitar 0 con 300
+imprimir(neuronas(), crear_neurona(), crear_neurona(0), neuronas())
+pensar 1000 imprimir(spikes(0) > 0, spikes(2), spikes(3), voltaje(3))
+excitar 3 con 300 antes = spikes(0) pensar 1000
+imprimir(spikes(3) == spikes(0) - antes o spikes(3) > 0)""",
+                          ["2", "2", "3", "4", "1", "0", "0", "-70", "1"])
+
+    def test_clone_behaves_like_the_original(self):
+        for decl, current in {
+            "LIF { tau_m: 12ms, v_thresh: -52mV, r_m: 130MOhm, i_ext: 0pA }":
+                300,
+            "Izhikevich { a: 0.1, b: 0.2, c: -65, d: 2, i_ext: 0 }": 10,
+            "AdEx { i_ext: 0pA }": 400, "HH { i_ext: 0 }": 10,
+            "Multi { i_ext: 0pA }": 600,
+        }.items():
+            with self.subTest(decl=decl), unittest.mock.patch.object(
+                    TestGrowth, "HEAD", f"neuron {decl}\nlaunch {{ dt 0.1 }}\n"):
+                r = self.run_body(f"""
+c = crear_neurona(0) excitar 0 con {current} excitar c con {current}
+pensar 5000 imprimir(spikes(0), spikes(c), voltaje(0) == voltaje(c))""")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                a, b, same = r.stdout.split()
+                self.assertGreater(int(a), 0)
+                self.assertEqual((a, same), (b, "1"))
+
+    def test_disconnect_and_prune(self):
+        self.assertOutput("""
+a = conectar(0, 1, 60) b = conectar(1, 0, 60)
+imprimir(conexiones())
+desconectar(a) imprimir(conexion(0, 1), conexiones())
+excitar 0 con 300 pensar 2000 imprimir(spikes(0) > 0, spikes(1))
+fijar_peso(b, 0.04) imprimir(podar(0.04), podar(0.05), conexiones())
+imprimir(conectar(0, 1, 10) < 2, longitud(conexiones()))""",
+                          ["[[0, 1, 0.5], [1, 0, 0.5]]", "-1",
+                           "[[1, 0, 0.5]]", "1", "0", "0", "1", "[]",
+                           "1", "1"])
+
+    def test_dead_slots_are_reused(self):
+        self.assertOutput("""
+mayor = 0
+para i en rango(3000) {
+    c = conectar(i % 2, 1 - i % 2, 10) mayor = max(mayor, c) desconectar(c)
+}
+imprimir(mayor)
+a = conectar(0, 1, 10) desconectar(a) conectar(1, 0, 20) conectar(0, 1, 30)
+guardar "x" cargar "x" imprimir(longitud(conexiones()))""", ["0", "2"],
+                          db=True)
+
+    def test_grows_past_the_old_fixed_sizes(self):
+        # Antes: 1024 neuronas y 4096 sinapsis como maximo.
+        self.assertOutput("""
+para i en rango(1998) { crear_neurona(0) }
+para i en rango(1999) {
+    para d en [1, 2, 3] { si i + d < 2000 { conectar(i, i + d, 60) } }
+}
+excitar 0 con 300 pensar 3000
+imprimir(neuronas(), longitud(conexiones()), spikes(0) > 0, spikes(5) > 0,
+         spikes(1999))
+guardar "g" crear_neurona() cargar "g"
+imprimir(neuronas(), longitud(conexiones()))""",
+                          ["2000", "5994", "1", "1", "0", "2000", "5994"],
+                          db=True)
+
+    def test_sprouting_links_what_fires_together(self):
+        self.assertOutput("""
+para i en rango(4) { crear_neurona(0) }
+todas = [0, 1, 2, 3, 4, 5]
+imprimir(brotar(todas, todas, 9, 20))
+excitar 0 con 300 excitar 3 con 400 excitar 4 con 250 pensar 2000
+nuevas = brotar([0, 0, 1], [3, 4, 5, 3, 0], 1, 20)
+imprimir(conexiones())
+brotar([0, 1], todas, 9, 20) imprimir(conexiones())
+imprimir(brotar([0], todas, 9, 20), brotar([0], [3], 0, 5))
+excitar 0 con -300 excitar 3 con -400 excitar 4 con -250 pensar 20000
+imprimir(brotar([3], [4], 1, 20))""",
+                          ["[]", "[[0, 3, 0.5]]",
+                           "[[0, 3, 0.5], [0, 4, 0.5]]", "[]", "[]", "[]"])
+
+    def test_grown_network_continues_in_another_run(self):
+        with tempfile.TemporaryDirectory(prefix="soma_gro_") as tmp:
+            db = str(Path(tmp) / "c.db")
+
+            def run(body):
+                src = Path(tmp) / "p.soma"
+                src.write_text(self.HEAD + body, encoding="utf-8")
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                    capture_output=True, text=True, cwd=ROOT, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.split("\n")[:-1]
+
+            run('n = crear_neurona(0) fijar_peso(conectar(0, n, 60), 0.9)\n'
+                'guardar "c"')
+            self.assertEqual(
+                run('cargar "c" imprimir(neuronas(), conexiones())\n'
+                    'crear_neurona(2) excitar 0 con 300 pensar 2000\n'
+                    'imprimir(spikes(2) > 0, neuronas())'),
+                ["3", "[[0, 2, 0.9]]", "1", "4"])
+
+    def test_errors(self):
+        for body, message in {
+            "crear_neurona(5)": "fuera de rango",
+            "desconectar(0)": "no hay ninguna conexion",
+            "c = conectar(0, 1, 5) desconectar(c) desconectar(c)":
+                "no hay ninguna conexion",
+            "c = conectar(0, 1, 5) desconectar(c) imprimir(peso(c))":
+                "no hay ninguna conexion",
+            "brotar(0, [1], 1, 5)": "dos listas",
+            "brotar([0], [9], 1, 5)": "indice de neurona no valido",
+            'brotar([0], ["a"], 1, 5)': "indice de neurona no valido",
+            "brotar([0], [1], 0.5, 5)": "entero",
+            "brotar([0], [1], 1, 0)": "no puede ser 0",
+            "podar([1])": "se esperaba un numero",
+            "mientras 1 { crear_neurona() }": "demasiadas neuronas",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
+
+    def test_demo_needs_to_grow(self):
+        text = (EXAMPLES / "vm_crecimiento_demo.soma").read_text("utf-8")
+
+        def final(source, seed):
+            source = source.replace("aprender_con", f"semilla({seed})\n"
+                                    "aprender_con", 1)
+            with tempfile.TemporaryDirectory(prefix="soma_gro_") as tmp:
+                src = Path(tmp) / "c.soma"
+                src.write_text(source, encoding="utf-8")
+                r, _ = run_soma_cli("vmrun", str(src))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            last = [x for x in r.stdout.splitlines()
+                    if x.startswith("aciertos")][-1]
+            return int(last.split()[1]), int(last.split()[-1])
+
+        fixed = text.replace("crece = verdadero", "crece = falso")
+        self.assertNotEqual(fixed, text)
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                hits, neurons = final(text, seed)
+                self.assertGreaterEqual(hits, 25)
+                self.assertEqual(neurons, 5)
+                hits, neurons = final(fixed, seed)
+                self.assertLessEqual(hits, 21)
+                self.assertEqual(neurons, 4)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

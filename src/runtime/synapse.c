@@ -243,6 +243,16 @@ void chemical_stdp_scaled(ChemicalSynapse *s, double t_pre, double t_post,
     }
 }
 
+double chemical_stdp_delta(const ChemicalSynapse *s, double t_pre,
+                           double t_post)
+{
+    if (s == 0 || t_pre < 0.0 || t_post < 0.0) return 0.0;
+    double dt = t_post - t_pre;
+    if (dt > 0.0) return s->A_plus * exp(-dt / s->tau_plus);
+    if (dt < 0.0) return -s->A_minus * exp(dt / s->tau_minus);
+    return 0.0;
+}
+
 /* ----------------------- Triplet STDP (simplificado) ------------------- */
 
 void chemical_trace_decay(ChemicalSynapse *s, double dt)
