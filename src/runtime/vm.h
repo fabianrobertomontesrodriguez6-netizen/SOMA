@@ -161,7 +161,11 @@ extern "C" {
  *                        27 conexion(pre, post), 28 peso(c),
  *                        29 fijar_peso(c, w),
  *                        30 aprender_con_recompensa(tau_ms),
- *                        31 recompensar(r))
+ *                        31 recompensar(r), 32 neuronas(),
+ *                        33 conexiones(): lista de [pre, post, peso],
+ *                        34 crear_neurona([modelo]), 35 desconectar(c),
+ *                        36 podar(minimo),
+ *                        37 brotar(desde, hacia, n, nS): ver vm_sprout)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)

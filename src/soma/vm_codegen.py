@@ -318,7 +318,8 @@ _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
             "dividir": 19, "trozo": 20, "copiar": 21, "obtener": 22,
             "azar": 24, "semilla": 25, "conectar": 26, "conexion": 27,
             "peso": 28, "fijar_peso": 29, "aprender_con_recompensa": 30,
-            "recompensar": 31}
+            "recompensar": 31, "neuronas": 32, "conexiones": 33,
+            "crear_neurona": 34, "desconectar": 35, "podar": 36, "brotar": 37}
 _ITERABLE = 23  # nativa: la lista que recorre `para x en coleccion`
 # Elementos de un literal que pasan por la pila (256 huecos); los demas se
 # anaden uno a uno a la coleccion ya creada.
@@ -813,11 +814,6 @@ def soma_vm_text(soma_text: str) -> str:
         edges = _generate_edges(
             n_neur, prob, sp.get("topology", "random"),
             sp.get("topo_param", 0.0))
-        if len(edges) > 4096:
-            raise ValueError(
-                "network VM: demasiadas sinapsis para la VM "
-                f"({len(edges)} > 4096)"
-            )
         for (i, j) in edges:
             cond_factor = max(
                 0.05, 1.0 + (het_rng.uniform() * 2.0 - 1.0) * 0.5)

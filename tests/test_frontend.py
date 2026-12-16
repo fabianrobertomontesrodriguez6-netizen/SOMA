@@ -1896,5 +1896,157 @@ imprimir(peso(conexion(0, 1)) == aprendido, recompensar(1))""",
             src.write_text(text, encoding="utf-8")
             return run_soma_cli("vmrun", str(src))
 
+
+class TestGrowth(TestTextBase):
+    """Crecimiento de la red desde el cuerpo (via VM)."""
+
+    HEAD = "neuron LIF { i_ext: 0pA }\n" * 2 + "launch { dt 0.1 }\n"
+
+    def test_new_neurons(self):
+        self.assertOutput("""
+excitar 0 con 300
+imprimir(neuronas(), crear_neurona(), crear_neurona(0), neuronas())
+pensar 1000 imprimir(spikes(0) > 0, spikes(2), spikes(3), voltaje(3))
+excitar 3 con 300 antes = spikes(0) pensar 1000
+imprimir(spikes(3) == spikes(0) - antes o spikes(3) > 0)""",
+                          ["2", "2", "3", "4", "1", "0", "0", "-70", "1"])
+
+    def test_clone_behaves_like_the_original(self):
+        for decl, current in {
+            "LIF { tau_m: 12ms, v_thresh: -52mV, r_m: 130MOhm, i_ext: 0pA }":
+                300,
+            "Izhikevich { a: 0.1, b: 0.2, c: -65, d: 2, i_ext: 0 }": 10,
+            "AdEx { i_ext: 0pA }": 400, "HH { i_ext: 0 }": 10,
+            "Multi { i_ext: 0pA }": 600,
+        }.items():
+            with self.subTest(decl=decl), unittest.mock.patch.object(
+                    TestGrowth, "HEAD", f"neuron {decl}\nlaunch {{ dt 0.1 }}\n"):
+                r = self.run_body(f"""
+c = crear_neurona(0) excitar 0 con {current} excitar c con {current}
+pensar 5000 imprimir(spikes(0), spikes(c), voltaje(0) == voltaje(c))""")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                a, b, same = r.stdout.split()
+                self.assertGreater(int(a), 0)
+                self.assertEqual((a, same), (b, "1"))
+
+    def test_disconnect_and_prune(self):
+        self.assertOutput("""
+a = conectar(0, 1, 60) b = conectar(1, 0, 60)
+imprimir(conexiones())
+desconectar(a) imprimir(conexion(0, 1), conexiones())
+excitar 0 con 300 pensar 2000 imprimir(spikes(0) > 0, spikes(1))
+fijar_peso(b, 0.04) imprimir(podar(0.04), podar(0.05), conexiones())
+imprimir(conectar(0, 1, 10) < 2, longitud(conexiones()))""",
+                          ["[[0, 1, 0.5], [1, 0, 0.5]]", "-1",
+                           "[[1, 0, 0.5]]", "1", "0", "0", "1", "[]",
+                           "1", "1"])
+
+    def test_dead_slots_are_reused(self):
+        self.assertOutput("""
+mayor = 0
+para i en rango(3000) {
+    c = conectar(i % 2, 1 - i % 2, 10) mayor = max(mayor, c) desconectar(c)
+}
+imprimir(mayor)
+a = conectar(0, 1, 10) desconectar(a) conectar(1, 0, 20) conectar(0, 1, 30)
+guardar "x" cargar "x" imprimir(longitud(conexiones()))""", ["0", "2"],
+                          db=True)
+
+    def test_grows_past_the_old_fixed_sizes(self):
+        # Antes: 1024 neuronas y 4096 sinapsis como maximo.
+        self.assertOutput("""
+para i en rango(1998) { crear_neurona(0) }
+para i en rango(1999) {
+    para d en [1, 2, 3] { si i + d < 2000 { conectar(i, i + d, 60) } }
+}
+excitar 0 con 300 pensar 3000
+imprimir(neuronas(), longitud(conexiones()), spikes(0) > 0, spikes(5) > 0,
+         spikes(1999))
+guardar "g" crear_neurona() cargar "g"
+imprimir(neuronas(), longitud(conexiones()))""",
+                          ["2000", "5994", "1", "1", "0", "2000", "5994"],
+                          db=True)
+
+    def test_sprouting_links_what_fires_together(self):
+        self.assertOutput("""
+para i en rango(4) { crear_neurona(0) }
+todas = [0, 1, 2, 3, 4, 5]
+imprimir(brotar(todas, todas, 9, 20))
+excitar 0 con 300 excitar 3 con 400 excitar 4 con 250 pensar 2000
+nuevas = brotar([0, 0, 1], [3, 4, 5, 3, 0], 1, 20)
+imprimir(conexiones())
+brotar([0, 1], todas, 9, 20) imprimir(conexiones())
+imprimir(brotar([0], todas, 9, 20), brotar([0], [3], 0, 5))
+excitar 0 con -300 excitar 3 con -400 excitar 4 con -250 pensar 20000
+imprimir(brotar([3], [4], 1, 20))""",
+                          ["[]", "[[0, 3, 0.5]]",
+                           "[[0, 3, 0.5], [0, 4, 0.5]]", "[]", "[]", "[]"])
+
+    def test_grown_network_continues_in_another_run(self):
+        with tempfile.TemporaryDirectory(prefix="soma_gro_") as tmp:
+            db = str(Path(tmp) / "c.db")
+
+            def run(body):
+                src = Path(tmp) / "p.soma"
+                src.write_text(self.HEAD + body, encoding="utf-8")
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                    capture_output=True, text=True, cwd=ROOT, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.split("\n")[:-1]
+
+            run('n = crear_neurona(0) fijar_peso(conectar(0, n, 60), 0.9)\n'
+                'guardar "c"')
+            self.assertEqual(
+                run('cargar "c" imprimir(neuronas(), conexiones())\n'
+                    'crear_neurona(2) excitar 0 con 300 pensar 2000\n'
+                    'imprimir(spikes(2) > 0, neuronas())'),
+                ["3", "[[0, 2, 0.9]]", "1", "4"])
+
+    def test_errors(self):
+        for body, message in {
+            "crear_neurona(5)": "fuera de rango",
+            "desconectar(0)": "no hay ninguna conexion",
+            "c = conectar(0, 1, 5) desconectar(c) desconectar(c)":
+                "no hay ninguna conexion",
+            "c = conectar(0, 1, 5) desconectar(c) imprimir(peso(c))":
+                "no hay ninguna conexion",
+            "brotar(0, [1], 1, 5)": "dos listas",
+            "brotar([0], [9], 1, 5)": "indice de neurona no valido",
+            'brotar([0], ["a"], 1, 5)': "indice de neurona no valido",
+            "brotar([0], [1], 0.5, 5)": "entero",
+            "brotar([0], [1], 1, 0)": "no puede ser 0",
+            "podar([1])": "se esperaba un numero",
+            "mientras 1 { crear_neurona() }": "demasiadas neuronas",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
+
+    def test_demo_needs_to_grow(self):
+        text = (EXAMPLES / "vm_crecimiento_demo.soma").read_text("utf-8")
+
+        def final(source, seed):
+            source = source.replace("aprender_con", f"semilla({seed})\n"
+                                    "aprender_con", 1)
+            with tempfile.TemporaryDirectory(prefix="soma_gro_") as tmp:
+                src = Path(tmp) / "c.soma"
+                src.write_text(source, encoding="utf-8")
+                r, _ = run_soma_cli("vmrun", str(src))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            last = [x for x in r.stdout.splitlines()
+                    if x.startswith("aciertos")][-1]
+            return int(last.split()[1]), int(last.split()[-1])
+
+        fixed = text.replace("crece = verdadero", "crece = falso")
+        self.assertNotEqual(fixed, text)
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                hits, neurons = final(text, seed)
+                self.assertGreaterEqual(hits, 25)
+                self.assertEqual(neurons, 5)
+                hits, neurons = final(fixed, seed)
+                self.assertLessEqual(hits, 21)
+                self.assertEqual(neurons, 4)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

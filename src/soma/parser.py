@@ -106,7 +106,8 @@ class Parser:
         "obtener": 3, "unir": 2, "dividir": (1, 2), "trozo": (2, 3),
         "azar": 0, "semilla": 1, "conectar": (3, 4), "conexion": 2,
         "peso": 1, "fijar_peso": 2, "aprender_con_recompensa": 1,
-        "recompensar": 1,
+        "recompensar": 1, "neuronas": 0, "conexiones": 0,
+        "crear_neurona": (0, 1), "desconectar": 1, "podar": 1, "brotar": 4,
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 

@@ -154,6 +154,27 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Ola: crecimiento de la red (2026-12-16)
+
+`crear_neurona`, `brotar`, `podar`, `desconectar`, `neuronas` y
+`conexiones` (nativas 32–37). Tests en `TestGrowth`; demo en
+`examples/vm_crecimiento_demo.soma`.
+
+- Los arrays por neurona y por sinapsis son dinámicos. Uno nuevo se declara
+  en `struct Vm` **y** en `VM_NEURON_ARRAYS`/`VM_SYNAPSE_ARRAYS`, que son los
+  que reservan y liberan. Reservar puede moverlos: no conservar punteros a
+  sus elementos.
+- `conectar` reutiliza huecos de podadas (`n_dead`), antes el de la misma
+  pareja: `snapshot_synapses` solo admite una fila por pareja.
+- La demo necesitó tres cosas, comprobadas por separado: premiar la sorpresa
+  (recompensa menos la esperada), más ruido cuanto más falla, y crecer en
+  cuanto sabe las partes pero falla el conjunto. Creciendo tras varios fallos
+  se atascaba en «siempre la misma respuesta».
+- Es sensible a los parámetros: medir con semillas nuevas tras cualquier
+  cambio de dinámica (26.0 de 30 frente a 14.0 sin crecer, 40 semillas).
+- Falta: eliminar neuronas, periodos críticos y que crecer no dependa de
+  reglas escritas en el programa.
+
 ## Ola: aprendizaje por recompensa (2026-12-16)
 
 `aprender_con_recompensa(ms)` y `recompensar(r)` (R-STDP con traza de
@@ -318,19 +339,18 @@ diff antes de commitearlo; `make test` no lo necesita.
   externos como primitivas del lenguaje) en vez de que generar tokens
   sea el fin. Requiere antes que el lenguaje tenga casi todo el
   stack (bucles, variables, funciones, textos, colecciones, E/S de
-  texto y aprendizaje con recompensa ya están): E/S de voz y
-  sinaptogénesis (altas estructurales).
+  texto, aprendizaje con recompensa y crecimiento ya están): E/S de
+  voz.
   Un prototipo reservoir+Python se descartó por no cumplir esto.
   Nombre del objetivo: **AGI** (en el sentido funcional de arriba:
   conducta que aprende y recuerda, no experiencia subjetiva).
 - **Crecimiento desarrollista (visión del lenguaje)**: que el cuerpo
   *crezca* mientras aprende, como un cerebro en desarrollo — crear
   neuronas y sinapsis nuevas bajo demanda (disparadas por actividad,
-  error o recompensa), podar lo inútil (ya existe) y consolidar lo
-  útil, con periodos críticos. Hoy la red nace con su tamaño fijo
-  (la generación O(E) abarata remodelarla reconstruyendo la CSR,
-  pero el runtime aún no admite altas en caliente ni arrays
-  dinámicos de neuronas/sinapsis en la VM — topes actuales 1024/4096).
+  error o recompensa), podar lo inútil y consolidar lo útil, con
+  periodos críticos. Las altas en caliente ya existen en la VM (ola de
+  arriba); faltan los periodos críticos y que la propia red decida
+  cuándo crecer. La vía C sigue naciendo con su tamaño fijo.
   La AGI nativa de arriba sería un programa que crece así.
 - Solver: `midpoint`/`rk4` verdaderos en neurona única LIF vía C
   (`sim_run_lif_ex2`) y en par/red con la corriente sináptica

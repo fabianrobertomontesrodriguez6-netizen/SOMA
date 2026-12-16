@@ -382,6 +382,7 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
 | `conectar` `conexion` `peso` `fijar_peso` | conexiones entre neuronas (ver «Conexiones y recompensa») |
 | `aprender_con_recompensa(ms)` `recompensar(r)` | aprendizaje por recompensa |
+| `crear_neurona` `brotar` `podar` `desconectar` `neuronas` `conexiones` | crecimiento de la red (ver «Crecimiento») |
 | `sin` `cos` `sqrt` `exp` `log` `abs` `min` `max` | funciones matemáticas |
 
 - `rango(fin)`, `rango(inicio, fin)` o `rango(inicio, fin, paso)`. El paso es una constante
@@ -543,6 +544,44 @@ regla contraria. Media de 20 semillas, en aciertos de cada 20:
 | Regla 1 | 17.4 | 20 | 20 | 20 | 20 |
 | Regla contraria | 0.3 | 6.3 | 16.4 | 19.6 | 20 |
 | Sin recompensa (control) | 9.1 | 8.9 | 9.2 | 9.8 | 9.3 |
+
+### Crecimiento
+
+La red puede cambiar de tamaño mientras funciona.
+
+| Función | Efecto |
+|---|---|
+| `crear_neurona()`, `crear_neurona(modelo)` | neurona nueva en reposo y sin corriente; copia el tipo y los parámetros de la neurona `modelo`. Devuelve su número |
+| `brotar(desde, hacia, n, nS)` | crea hasta `n` conexiones entre neuronas de las dos listas que se han activado juntas. Devuelve la lista de conexiones creadas |
+| `podar(minimo)` | elimina las conexiones químicas con peso menor que `minimo`; devuelve cuántas |
+| `desconectar(c)` | elimina una conexión |
+| `neuronas()` | cuántas hay |
+| `conexiones()` | lista de `[pre, post, peso]` de las conexiones químicas |
+
+- **Cuándo brotan**: empieza por las parejas con más actividad en los últimos 100 ms,
+  aproximadamente, y no une neuronas que llevan medio segundo calladas. Hay que llamarla
+  justo después de estimular.
+- **Cuándo crecer** lo decide el programa: por un fallo, por algo nuevo, por falta de
+  recompensa.
+- **Números de conexión**: el de una conexión eliminada deja de valer y puede pasar a otra
+  nueva. Los de las neuronas no cambian; las neuronas no se eliminan.
+- **Guardar**: `guardar` y `cargar` conservan la red crecida. `conexion(pre, post)` vuelve a
+  dar el número tras cargar.
+- **Límites de la VM**: 100 000 neuronas y un millón de conexiones; cada paso las recorre
+  todas, así que el tiempo crece con ellas.
+
+`examples/vm_crecimiento_demo.soma` aprende que la señal 0 pide la respuesta 2, la 1 también,
+y las dos juntas, la 3. Con conexiones directas no es posible. Cuando la red sabe las partes
+pero falla el conjunto, crea una neurona para esa combinación. Aciertos en el último bloque
+de 30 ensayos, media de 40 semillas no usadas para ajustarla:
+
+| | Aciertos | Neuronas |
+|---|---|---|
+| Crece | 26.0 (entre 15 y 30) | 5 |
+| No crece (control) | 14.0 (entre 6 y 21) | 4 |
+
+El resultado depende de los valores elegidos: con un 17 % más de conductancia hacia la
+neurona nueva, esta responde a una sola señal y la red no aprende.
 
 ### Funciones
 

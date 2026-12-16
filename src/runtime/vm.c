@@ -61,10 +61,14 @@ double sqlite3_column_double(sqlite3_stmt *stmt, int col);
 #define VM_SQLITE_DONE 101
 #define VM_SQLITE_TRANSIENT ((void *)-1)
 
-#define VM_MAX_NEURONS 1024
-#define VM_MAX_SYNAPSES 4096
+/* Los arrays de neuronas y sinapsis crecen segun se crean; esto es solo el
+ * tope (cada paso recorre todas). */
+#define VM_MAX_NEURONS 100000
+#define VM_MAX_SYNAPSES 1000000
 #define VM_STACK_MAX 256
 #define VM_PLASTICITY_REWARD 3
+#define VM_ACTIVITY_TAU_MS 100.0
+#define VM_SPROUT_MIN_ACTIVITY 0.01 /* unos 0.5 s sin disparar */
 #define VM_INHIBITORY_REVERSAL -80.0 /* mV, como GABA-A */
 #define VM_DT_MS 0.1
 #define VM_MAX_NESTING 100 /* colecciones dentro de colecciones */
@@ -108,36 +112,40 @@ typedef struct {
 struct Vm {
     double stack[VM_STACK_MAX];
     int sp;
-    LIF neurons[VM_MAX_NEURONS];
-    Izhikevich izh_neurons[VM_MAX_NEURONS];
-    AdEx adex_neurons[VM_MAX_NEURONS];
-    HodgkinHuxley hh_neurons[VM_MAX_NEURONS];
-    Multi2 multi_neurons[VM_MAX_NEURONS];
-    int neuron_kind[VM_MAX_NEURONS];
+    LIF *neurons;
+    Izhikevich *izh_neurons;
+    AdEx *adex_neurons;
+    HodgkinHuxley *hh_neurons;
+    Multi2 *multi_neurons;
+    int *neuron_kind;
     /* 0 = LIF, 1 = Izhikevich, 2 = AdEx, 3 = Hodgkin-Huxley, 4 = Multi2 */
-    double base_ext[VM_MAX_NEURONS]; /* i_ext propia (sin sinapsis) */
-    double base_dend_ext[VM_MAX_NEURONS]; /* i_dend propia (solo Multi2) */
-    double base_thresh[VM_MAX_NEURONS]; /* v_thresh base (homeostasis) */
-    double rate_est[VM_MAX_NEURONS];    /* estimador EMA de tasa (Hz) */
-    double thresh_off[VM_MAX_NEURONS];  /* offset homeostatico (mV) */
-    double post_act[VM_MAX_NEURONS];    /* actividad post filtrada (BCM) */
-    double theta_arr[VM_MAX_NEURONS];   /* umbral deslizante (BCM) */
-    long spike_counts[VM_MAX_NEURONS];
+    double *base_ext; /* i_ext propia (sin sinapsis) */
+    double *base_dend_ext; /* i_dend propia (solo Multi2) */
+    double *base_thresh; /* v_thresh base (homeostasis) */
+    double *rate_est;    /* estimador EMA de tasa (Hz) */
+    double *thresh_off;  /* offset homeostatico (mV) */
+    double *post_act;    /* actividad post filtrada (BCM) */
+    double *theta_arr;   /* umbral deslizante (BCM) */
+    long *spike_counts;
     int n_neurons;
-    ChemicalSynapse synapses[VM_MAX_SYNAPSES];
-    Synapse basics[VM_MAX_SYNAPSES];
-    int syn_is_basic[VM_MAX_SYNAPSES];
-    int syn_pre[VM_MAX_SYNAPSES];
-    int syn_post[VM_MAX_SYNAPSES];
-    double syn_decay_g[VM_MAX_SYNAPSES];
-    double syn_decay_rise[VM_MAX_SYNAPSES];
-    double syn_peak[VM_MAX_SYNAPSES];
-    unsigned char syn_active[VM_MAX_SYNAPSES]; /* 0 = podada */
+    size_t cap_neurons;
+    ChemicalSynapse *synapses;
+    Synapse *basics;
+    int *syn_is_basic;
+    int *syn_pre;
+    int *syn_post;
+    double *syn_decay_g;
+    double *syn_decay_rise;
+    double *syn_peak;
+    unsigned char *syn_active; /* 0 = podada */
     int n_synapses;
-    double i_syn[VM_MAX_NEURONS];
-    unsigned char spiked[VM_MAX_NEURONS];
-    double last_pre[VM_MAX_NEURONS];
-    double last_post[VM_MAX_NEURONS];
+    size_t cap_synapses;
+    int n_dead;          /* sinapsis podadas, con el hueco reutilizable */
+    double *i_syn;
+    unsigned char *spiked;
+    double *last_pre;
+    double *last_post;
+    double *activity;    /* traza de spikes en el ultimo spike (brotar) */
     long session_id;
     int session_version;
     char *session_brain;
@@ -145,7 +153,7 @@ struct Vm {
     double dopamine;
     double dt_ms;
     int plasticity_mode; /* 0 pairwise, 1 triplet, 2 BCM, 3 recompensa */
-    double syn_elig[VM_MAX_SYNAPSES]; /* trazas de elegibilidad (modo 3) */
+    double *syn_elig; /* trazas de elegibilidad (modo 3) */
     double elig_tau_ms;
     unsigned long long user_rng; /* azar() del programa */
     double homeo_target_hz;
@@ -187,6 +195,95 @@ static int vm_fail(Vm *vm, const char *message)
 {
     snprintf(vm->error, sizeof(vm->error), "%s", message);
     return -1;
+}
+
+/* Arrays con un elemento por neurona y por sinapsis. Uno nuevo debe estar
+ * aqui ademas de en struct Vm. */
+#define VM_NEURON_ARRAYS(X) \
+    X(neurons) \
+    X(izh_neurons) \
+    X(adex_neurons) \
+    X(hh_neurons) \
+    X(multi_neurons) \
+    X(neuron_kind) \
+    X(base_ext) \
+    X(base_dend_ext) \
+    X(base_thresh) \
+    X(rate_est) \
+    X(thresh_off) \
+    X(post_act) \
+    X(theta_arr) \
+    X(spike_counts) \
+    X(i_syn) \
+    X(spiked) \
+    X(last_pre) \
+    X(last_post) \
+    X(activity)
+
+#define VM_SYNAPSE_ARRAYS(X) \
+    X(synapses) \
+    X(basics) \
+    X(syn_is_basic) \
+    X(syn_pre) \
+    X(syn_post) \
+    X(syn_decay_g) \
+    X(syn_decay_rise) \
+    X(syn_peak) \
+    X(syn_active) \
+    X(syn_elig)
+
+/* Amplia un array a `cap` elementos; los nuevos quedan a cero. */
+static int vm_grow_array(void **array, size_t size, size_t old, size_t cap)
+{
+    char *grown = (char *)realloc(*array, cap * size);
+    if (grown == NULL) return -1;
+    memset(grown + old * size, 0, (cap - old) * size);
+    *array = grown;
+    return 0;
+}
+
+/* Sitio para `needed` neuronas. Puede mover los arrays: no conserves
+ * punteros a sus elementos. */
+static int vm_reserve_neurons(Vm *vm, size_t needed)
+{
+    size_t old = vm->cap_neurons;
+    if (needed <= old) return 0;
+    if (needed > VM_MAX_NEURONS) return vm_fail(vm, "demasiadas neuronas");
+    size_t cap = (old == 0) ? 16 : old * 2;
+    if (cap < needed) cap = needed;
+#define X(field) \
+    if (vm_grow_array((void **)&vm->field, sizeof(*vm->field), old, cap)) { \
+        return vm_fail(vm, "sin memoria para neuronas"); \
+    }
+    VM_NEURON_ARRAYS(X)
+#undef X
+    vm->cap_neurons = cap;
+    return 0;
+}
+
+static int vm_reserve_synapses(Vm *vm, size_t needed)
+{
+    size_t old = vm->cap_synapses;
+    if (needed <= old) return 0;
+    if (needed > VM_MAX_SYNAPSES) return vm_fail(vm, "demasiadas sinapsis");
+    size_t cap = (old == 0) ? 32 : old * 2;
+    if (cap < needed) cap = needed;
+#define X(field) \
+    if (vm_grow_array((void **)&vm->field, sizeof(*vm->field), old, cap)) { \
+        return vm_fail(vm, "sin memoria para sinapsis"); \
+    }
+    VM_SYNAPSE_ARRAYS(X)
+#undef X
+    vm->cap_synapses = cap;
+    return 0;
+}
+
+static void vm_free_network(Vm *vm)
+{
+#define X(field) free(vm->field);
+    VM_NEURON_ARRAYS(X)
+    VM_SYNAPSE_ARRAYS(X)
+#undef X
 }
 
 /* Voltaje actual de cualquier neurona (segun su modelo). */
@@ -248,6 +345,7 @@ static void vm_reset_neuron_slot(Vm *vm, int idx, int kind,
     vm->spiked[idx] = 0;
     vm->last_pre[idx] = -1.0;
     vm->last_post[idx] = -1.0;
+    vm->activity[idx] = 0.0;
 }
 
 static int vm_find_global(Vm *vm, const char *name)
@@ -1611,6 +1709,7 @@ void vm_destroy(Vm *vm)
         free(vm->texts[i].data);
     }
     free(vm->texts);
+    vm_free_network(vm);
     lex_close(vm->lexicon);
     free(vm->session_brain);
     free(vm->db_path);
@@ -3692,6 +3791,10 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
             sqlite3_finalize(stmt);
             return vm_fail(vm, "snapshot corrupto: indice invalido");
         }
+        if (vm_reserve_neurons(vm, (size_t)idx + 1) != 0) {
+            sqlite3_finalize(stmt);
+            return -1;
+        }
         int kind = (int)sqlite3_column_int64(stmt, 9);
         if (kind < 0 || kind > 4) {
             sqlite3_finalize(stmt);
@@ -3800,13 +3903,17 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
     }
     sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
     vm->n_synapses = 0;
-    memset(vm->syn_elig, 0, sizeof(vm->syn_elig));
+    vm->n_dead = 0;
     rc = sqlite3_step(stmt);
     while (rc == VM_SQLITE_ROW) {
         int e = vm->n_synapses;
         if (e >= VM_MAX_SYNAPSES) {
             sqlite3_finalize(stmt);
             return vm_fail(vm, "snapshot corrupto: demasiadas sinapsis");
+        }
+        if (vm_reserve_synapses(vm, (size_t)e + 1) != 0) {
+            sqlite3_finalize(stmt);
+            return -1;
         }
         int pre = (int)sqlite3_column_int64(stmt, 0);
         int post = (int)sqlite3_column_int64(stmt, 1);
@@ -3818,6 +3925,8 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
         int is_basic = (int)sqlite3_column_int64(stmt, 10);
         vm->syn_is_basic[e] = is_basic;
         vm->syn_active[e] = sqlite3_column_int64(stmt, 11) ? 1 : 0;
+        vm->syn_elig[e] = 0.0;
+        if (!vm->syn_active[e]) vm->n_dead++;
         if (is_basic) {
             synapse_init(&vm->basics[e], delay, cond, rev, post);
         } else {
@@ -4047,6 +4156,27 @@ static int vm_session_close(Vm *vm)
  * corrientes sinapticas, integracion (5 modelos), spikes, plasticidad
  * segun modo (pairwise/triplet/BCM por fases, como la red de sim.c),
  * homeostasis de umbral LIF y poda periodica. */
+/* Actividad reciente de una neurona: un spike vale 1 y se desvanece. */
+static double vm_activity(const Vm *vm, int i)
+{
+    if (vm->last_pre[i] < 0.0) return 0.0;
+    return vm->activity[i] *
+           exp(-(vm->time_ms - vm->last_pre[i]) / VM_ACTIVITY_TAU_MS);
+}
+
+/* Elimina una sinapsis quimica; su hueco se podra reutilizar. */
+static void vm_disconnect(Vm *vm, int e)
+{
+    ChemicalSynapse *syn = &vm->synapses[e];
+    vm->syn_active[e] = 0;
+    vm->syn_elig[e] = 0.0;
+    vm->n_dead++;
+    syn->g = 0.0;
+    syn->g_rise = 0.0;
+    syn->pending_scheduled = 0;
+    syn->pending_count = 0;
+}
+
 static int vm_do_tick(Vm *vm, long steps, int record_idx)
 {
     /* Decaimiento y pico por sinapsis: precomputados al crearla. */
@@ -4248,6 +4378,7 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
         }
         for (int i = 0; i < vm->n_neurons; ++i) {
             if (vm->spiked[i]) {
+                vm->activity[i] = vm_activity(vm, i) + 1.0;
                 vm->last_pre[i] = t;
                 vm->last_post[i] = t;
                 vm->spiked[i] = 0;
@@ -4258,12 +4389,7 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
             for (int e = 0; e < vm->n_synapses; ++e) {
                 if (vm->syn_active[e] && vm->syn_is_basic[e] == 0 &&
                     vm->synapses[e].w <= vm->prune_w_threshold) {
-                    ChemicalSynapse *syn = &vm->synapses[e];
-                    vm->syn_active[e] = 0;
-                    syn->g = 0.0;
-                    syn->g_rise = 0.0;
-                    syn->pending_scheduled = 0;
-                    syn->pending_count = 0;
+                    vm_disconnect(vm, e);
                 }
             }
         }
@@ -5043,10 +5169,23 @@ static int vm_connect(Vm *vm, int pre, int post, double ns, double delay)
         return vm_fail(vm, "esas neuronas ya estan conectadas "
                            "(buscala con conexion)");
     }
-    if (vm->n_synapses >= VM_MAX_SYNAPSES) {
-        return vm_fail(vm, "demasiadas sinapsis");
+    /* Reutiliza el hueco de una podada, mejor si unia a las mismas: en los
+     * snapshots solo cabe una fila por pareja. */
+    int e = -1;
+    for (int i = 0; vm->n_dead > 0 && i < vm->n_synapses; ++i) {
+        if (vm->syn_active[i] || vm->syn_is_basic[i] != 0) continue;
+        int same = vm->syn_pre[i] == pre && vm->syn_post[i] == post;
+        if (e < 0 || same) e = i;
+        if (same) break;
     }
-    int e = vm->n_synapses++;
+    if (e >= 0) {
+        vm->n_dead--;
+    } else {
+        if (vm_reserve_synapses(vm, (size_t)vm->n_synapses + 1) != 0) {
+            return -1;
+        }
+        e = vm->n_synapses++;
+    }
     chemical_init(&vm->synapses[e], delay, fabs(ns), 0.5, 5.0,
                   ns > 0.0 ? 0.0 : VM_INHIBITORY_REVERSAL, post);
     vm->syn_is_basic[e] = 0;
@@ -5084,6 +5223,230 @@ static double vm_reward(Vm *vm, double r)
         vm->syn_elig[e] = 0.0;
     }
     return total;
+}
+
+/* --- Crecimiento de la red --------------------------------------------- */
+
+/* Neurona nueva con el modelo y los parametros de `like` (o LIF con los de
+ * defecto si es -1), en reposo y sin corriente propia. */
+static int vm_create_neuron(Vm *vm, int like)
+{
+    if (vm_reserve_neurons(vm, (size_t)vm->n_neurons + 1) != 0) return -1;
+    int i = vm->n_neurons;
+    int kind = (like >= 0) ? vm->neuron_kind[like] : 0;
+    LIF lif = {20.0, -70.0, -55.0, -75.0, 100.0, 0.0, 0.0, 0.0};
+    if (like >= 0) {
+        lif = vm->neurons[like];
+        lif.v_thresh = vm->base_thresh[like]; /* sin ajuste homeostatico */
+    }
+    double v_thresh = lif.v_thresh;
+    if (kind == 1) {
+        const Izhikevich src = vm->izh_neurons[like];
+        izh_init(&vm->izh_neurons[i], src.a, src.b, src.c, src.d);
+        vm->izh_neurons[i].i_ext = 0.0;
+    } else if (kind == 2) {
+        const AdEx src = vm->adex_neurons[like];
+        adex_init(&vm->adex_neurons[i], src.tau_m, src.v_rest, src.v_thresh,
+                  src.v_reset, src.r_m, src.delta_t, src.tau_w, src.a, src.b);
+        vm->adex_neurons[i].i_ext = 0.0;
+    } else if (kind == 3) {
+        hh_init(&vm->hh_neurons[i]);
+        vm->hh_neurons[i].i_ext = 0.0;
+    } else if (kind == 4) {
+        const Multi2 src = vm->multi_neurons[like];
+        multi2_init(&vm->multi_neurons[i], src.tau_m, src.v_rest_s,
+                    src.v_thresh, src.v_reset, src.r_m, src.tau_d,
+                    src.v_rest_d, src.r_d, src.g_c);
+        vm->multi_neurons[i].i_soma = 0.0;
+        vm->multi_neurons[i].i_dend = 0.0;
+    }
+    lif_init(&vm->neurons[i], lif.tau_m, lif.v_rest, lif.v_thresh,
+             lif.v_reset, lif.r_m);
+    vm->neurons[i].i_ext = 0.0;
+    vm_reset_neuron_slot(vm, i, kind, 0.0, 0.0, v_thresh);
+    vm->n_neurons++;
+    return i;
+}
+
+typedef struct {
+    int pre;
+    int post;
+    double score;
+} VmSprout;
+
+static int vm_sprout_cmp(const void *pa, const void *pb)
+{
+    const VmSprout *a = (const VmSprout *)pa;
+    const VmSprout *b = (const VmSprout *)pb;
+    if (a->score != b->score) return (a->score < b->score) ? 1 : -1;
+    if (a->pre != b->pre) return (a->pre > b->pre) - (a->pre < b->pre);
+    return (a->post > b->post) - (a->post < b->post);
+}
+
+/* Lista de indices de neurona en un array de malloc; NULL con el error. */
+static int *vm_neuron_list(Vm *vm, double value, size_t *len)
+{
+    const VmCollection *coll = vm_collection_of(vm, value);
+    if (coll == NULL || coll->is_dict) {
+        vm_fail(vm, "brotar necesita dos listas de neuronas");
+        return NULL;
+    }
+    int *out = (int *)malloc((coll->len + 1) * sizeof(int));
+    if (out == NULL) {
+        vm_fail(vm, "sin memoria al brotar");
+        return NULL;
+    }
+    for (size_t i = 0; i < coll->len; ++i) {
+        double v = coll->vals[i];
+        if (vm_is_text(v) || vm_is_collection(v) ||
+            vm_neuron_index(vm, v, &out[i]) != 0) {
+            free(out);
+            vm_fail(vm, "brotar: indice de neurona no valido en la lista");
+            return NULL;
+        }
+    }
+    *len = coll->len;
+    return out;
+}
+
+/* Sinaptogenesis hebbiana: conecta hasta n parejas (desde -> hacia) aun no
+ * conectadas, empezando por las que mas han disparado juntas hace poco
+ * (producto de actividades, VM_ACTIVITY_TAU_MS). Si una de las dos ha estado
+ * callada no brota nada. Apila la lista de conexiones creadas. */
+static int vm_sprout(Vm *vm, const double args[4])
+{
+    if (!(args[2] >= 0.0) || args[2] != floor(args[2])) {
+        return vm_fail(vm, "brotar: la cantidad debe ser un entero positivo");
+    }
+    if (!isfinite(args[3]) || args[3] == 0.0) {
+        return vm_fail(vm, "la conductancia de brotar no puede ser 0");
+    }
+    size_t n_from = 0;
+    size_t n_to = 0;
+    int result = -1;
+    size_t n = 0;
+    size_t cap = 0;
+    VmSprout *found = NULL;
+    unsigned char *linked = NULL;
+    int *from = vm_neuron_list(vm, args[0], &n_from);
+    int *to = (from != NULL) ? vm_neuron_list(vm, args[1], &n_to) : NULL;
+    if (to == NULL) goto done;
+    linked = (unsigned char *)malloc((size_t)vm->n_neurons + 1);
+    if (linked == NULL) {
+        vm_fail(vm, "sin memoria al brotar");
+        goto done;
+    }
+    for (size_t i = 0; i < n_from; ++i) {
+        double pre_activity = vm_activity(vm, from[i]);
+        if (pre_activity < VM_SPROUT_MIN_ACTIVITY) continue;
+        memset(linked, 0, (size_t)vm->n_neurons);
+        linked[from[i]] = 1; /* ni consigo misma */
+        for (int e = 0; e < vm->n_synapses; ++e) {
+            if (vm->syn_active[e] && vm->syn_pre[e] == from[i]) {
+                linked[vm->syn_post[e]] = 1;
+            }
+        }
+        for (size_t j = 0; j < n_to; ++j) {
+            double post_activity = vm_activity(vm, to[j]);
+            if (linked[to[j]] || post_activity < VM_SPROUT_MIN_ACTIVITY) {
+                continue;
+            }
+            linked[to[j]] = 1; /* por si se repite en la lista */
+            if (n == cap) {
+                cap = (cap == 0) ? 32 : cap * 2;
+                VmSprout *grown = (VmSprout *)realloc(
+                    found, cap * sizeof(VmSprout));
+                if (grown == NULL) {
+                    vm_fail(vm, "sin memoria al brotar");
+                    goto done;
+                }
+                found = grown;
+            }
+            found[n].pre = from[i];
+            found[n].post = to[j];
+            found[n++].score = pre_activity * post_activity;
+        }
+    }
+    if (n > 1) qsort(found, n, sizeof(VmSprout), vm_sprout_cmp);
+    double list;
+    VmCollection *out = vm_new_collection(vm, 0, 0, &list);
+    if (out == NULL) goto done;
+    for (size_t i = 0; i < n && (double)out->len < args[2]; ++i) {
+        /* Una neurona repetida en `desde` daria la pareja dos veces. */
+        if (vm_find_synapse(vm, found[i].pre, found[i].post) >= 0) continue;
+        int e = vm_connect(vm, found[i].pre, found[i].post, args[3], 1.0);
+        if (e < 0 || vm_list_append(vm, out, (double)e) != 0) goto done;
+    }
+    result = vm_push_value(vm, list);
+done:
+    free(from);
+    free(to);
+    free(linked);
+    free(found);
+    return result;
+}
+
+/* Lista de [pre, post, peso] de las conexiones quimicas vivas. */
+static int vm_list_connections(Vm *vm)
+{
+    double list;
+    VmCollection *out = vm_new_collection(vm, 0, 0, &list);
+    if (out == NULL) return -1;
+    for (int e = 0; e < vm->n_synapses; ++e) {
+        if (!vm->syn_active[e] || vm->syn_is_basic[e] != 0) continue;
+        double item;
+        VmCollection *row = vm_new_collection(vm, 0, 3, &item);
+        if (row == NULL || vm_list_append(vm, out, item) != 0) return -1;
+        row->vals[0] = (double)vm->syn_pre[e];
+        row->vals[1] = (double)vm->syn_post[e];
+        row->vals[2] = vm->synapses[e].w;
+        row->len = 3;
+    }
+    return vm_push_value(vm, list);
+}
+
+/* Funciones nativas de crecimiento (indices 32..37 de NATIVE_CALL). */
+static int vm_native_growth(Vm *vm, long fn, long argc)
+{
+    static const struct { int min; int max; } arity[] = {
+        {0, 0}, {0, 0}, {0, 1}, {1, 1}, {1, 1}, {4, 4}
+    };
+    if (argc < arity[fn - 32].min || argc > arity[fn - 32].max) {
+        return vm_fail(vm, "numero de argumentos no valido en funcion de red");
+    }
+    double args[4] = {0.0, 0.0, 0.0, 0.0};
+    for (long i = argc - 1; i >= 0; --i) {
+        int lists_allowed = fn == 37 && i < 2;
+        if ((lists_allowed ? vm_pop_value(vm, &args[i])
+                           : vm_pop(vm, &args[i])) != 0) {
+            return -1;
+        }
+    }
+    int a = -1;
+    switch (fn) {
+    case 32: return vm_push(vm, (double)vm->n_neurons);
+    case 33: return vm_list_connections(vm);
+    case 34: /* crear_neurona([modelo]) */
+        if (argc == 1 && vm_neuron_index(vm, args[0], &a) != 0) return -1;
+        a = vm_create_neuron(vm, a);
+        return a < 0 ? -1 : vm_push(vm, (double)a);
+    case 35: /* desconectar(conexion) */
+        if (vm_synapse_index(vm, args[0], &a) != 0) return -1;
+        vm_disconnect(vm, a);
+        return vm_push(vm, 1.0);
+    case 36: { /* podar(minimo): cuantas ha quitado */
+        long removed = 0;
+        for (int e = 0; e < vm->n_synapses; ++e) {
+            if (vm->syn_active[e] && vm->syn_is_basic[e] == 0 &&
+                vm->synapses[e].w < args[0]) {
+                vm_disconnect(vm, e);
+                removed++;
+            }
+        }
+        return vm_push(vm, (double)removed);
+    }
+    default: return vm_sprout(vm, args);
+    }
 }
 
 /* Funciones nativas sobre la red (indices 24..31 de NATIVE_CALL). */
@@ -5139,7 +5502,7 @@ static int vm_native_network(Vm *vm, long fn, long argc)
         }
         vm->plasticity_mode = VM_PLASTICITY_REWARD;
         vm->elig_tau_ms = args[0];
-        memset(vm->syn_elig, 0, sizeof(vm->syn_elig));
+        for (int e = 0; e < vm->n_synapses; ++e) vm->syn_elig[e] = 0.0;
         return vm_push(vm, args[0]);
     default: /* 31: recompensar(r) */
         if (vm->plasticity_mode != VM_PLASTICITY_REWARD) {
@@ -5397,8 +5760,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         case VM_NEW_NEURON: {
             double i_ext;
             if (vm_pop(vm, &i_ext) != 0) return -1;
-            if (vm->n_neurons >= VM_MAX_NEURONS) {
-                return vm_fail(vm, "demasiadas neuronas");
+            if (vm_reserve_neurons(vm, (size_t)vm->n_neurons + 1) != 0) {
+                return -1;
             }
             LIF *n = &vm->neurons[vm->n_neurons];
             lif_init(n, 20.0, -70.0, -55.0, -75.0, 100.0);
@@ -5563,8 +5926,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (delay_d < 0.0 || cond_d < 0.0) {
                 return vm_fail(vm, "NEW_SYNAPSE con valores negativos");
             }
-            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
-                return vm_fail(vm, "demasiadas sinapsis");
+            if (vm_reserve_synapses(vm, (size_t)vm->n_synapses + 1) != 0) {
+                return -1;
             }
             int e = vm->n_synapses;
             chemical_init(&vm->synapses[e], delay_d, cond_d, 0.5, 5.0,
@@ -5600,8 +5963,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 decay_d <= rise_d) {
                 return vm_fail(vm, "NEW_SYNAPSE_TAUS con valores invalidos");
             }
-            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
-                return vm_fail(vm, "demasiadas sinapsis");
+            if (vm_reserve_synapses(vm, (size_t)vm->n_synapses + 1) != 0) {
+                return -1;
             }
             int e = vm->n_synapses;
             chemical_init(&vm->synapses[e], delay_d, cond_d, rise_d,
@@ -5815,8 +6178,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (tau_d <= 0.0 || rm_d <= 0.0) {
                 return vm_fail(vm, "NEW_NEURON_PARAMS con tau/r no positivos");
             }
-            if (vm->n_neurons >= VM_MAX_NEURONS) {
-                return vm_fail(vm, "demasiadas neuronas");
+            if (vm_reserve_neurons(vm, (size_t)vm->n_neurons + 1) != 0) {
+                return -1;
             }
             int idx = vm->n_neurons;
             lif_init(&vm->neurons[idx], tau_d, vrest_d, vthresh_d, vreset_d, rm_d);
@@ -5838,8 +6201,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 vm_pop(vm, &a_d) != 0 || vm_pop(vm, &v0_d) != 0) {
                 return -1;
             }
-            if (vm->n_neurons >= VM_MAX_NEURONS) {
-                return vm_fail(vm, "demasiadas neuronas");
+            if (vm_reserve_neurons(vm, (size_t)vm->n_neurons + 1) != 0) {
+                return -1;
             }
             int idx = vm->n_neurons;
             izh_init(&vm->izh_neurons[idx], a_d, b_d, c_d, d_d);
@@ -5871,8 +6234,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (delay_d < 0.0 || cond_d < 0.0) {
                 return vm_fail(vm, "NEW_SYNAPSE_BASIC con valores negativos");
             }
-            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
-                return vm_fail(vm, "demasiadas sinapsis");
+            if (vm_reserve_synapses(vm, (size_t)vm->n_synapses + 1) != 0) {
+                return -1;
             }
             int e = vm->n_synapses;
             synapse_init(&vm->basics[e], delay_d, cond_d, 0.0, post);
@@ -5917,8 +6280,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (delay_d < 0.0 || cond_d < 0.0) {
                 return vm_fail(vm, "NEW_SYNAPSE_BASIC_REV con valores negativos");
             }
-            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
-                return vm_fail(vm, "demasiadas sinapsis");
+            if (vm_reserve_synapses(vm, (size_t)vm->n_synapses + 1) != 0) {
+                return -1;
             }
             int e = vm->n_synapses;
             synapse_init(&vm->basics[e], delay_d, cond_d, rev_d, post);
@@ -5953,8 +6316,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 decay_d <= rise_d) {
                 return vm_fail(vm, "NEW_SYNAPSE_TAUS_REV con valores invalidos");
             }
-            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
-                return vm_fail(vm, "demasiadas sinapsis");
+            if (vm_reserve_synapses(vm, (size_t)vm->n_synapses + 1) != 0) {
+                return -1;
             }
             int e = vm->n_synapses;
             chemical_init(&vm->synapses[e], delay_d, cond_d, rise_d,
@@ -5986,8 +6349,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (cond_d < 0.0) {
                 return vm_fail(vm, "NEW_SYNAPSE_GAP con conductancia negativa");
             }
-            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
-                return vm_fail(vm, "demasiadas sinapsis");
+            if (vm_reserve_synapses(vm, (size_t)vm->n_synapses + 1) != 0) {
+                return -1;
             }
             int e = vm->n_synapses;
             synapse_init(&vm->basics[e], 0.0, cond_d, 0.0, post);
@@ -6022,8 +6385,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 decay_d <= rise_d) {
                 return vm_fail(vm, "NEW_SYNAPSE_NMDA_REV con valores invalidos");
             }
-            if (vm->n_synapses >= VM_MAX_SYNAPSES) {
-                return vm_fail(vm, "demasiadas sinapsis");
+            if (vm_reserve_synapses(vm, (size_t)vm->n_synapses + 1) != 0) {
+                return -1;
             }
             int e = vm->n_synapses;
             chemical_init(&vm->synapses[e], delay_d, cond_d, rise_d,
@@ -6062,8 +6425,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 tauw_d < 0.0) {
                 return vm_fail(vm, "NEW_NEURON_ADEX con parametros invalidos");
             }
-            if (vm->n_neurons >= VM_MAX_NEURONS) {
-                return vm_fail(vm, "demasiadas neuronas");
+            if (vm_reserve_neurons(vm, (size_t)vm->n_neurons + 1) != 0) {
+                return -1;
             }
             int idx = vm->n_neurons;
             adex_init(&vm->adex_neurons[idx], tau_d, vrest_d, vthresh_d,
@@ -6079,8 +6442,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         case VM_NEW_NEURON_HH: {
             double i_ext;
             if (vm_pop(vm, &i_ext) != 0) return -1;
-            if (vm->n_neurons >= VM_MAX_NEURONS) {
-                return vm_fail(vm, "demasiadas neuronas");
+            if (vm_reserve_neurons(vm, (size_t)vm->n_neurons + 1) != 0) {
+                return -1;
             }
             int idx = vm->n_neurons;
             hh_init(&vm->hh_neurons[idx]);
@@ -6107,8 +6470,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 gc_d < 0.0) {
                 return vm_fail(vm, "NEW_NEURON_MULTI2 con parametros invalidos");
             }
-            if (vm->n_neurons >= VM_MAX_NEURONS) {
-                return vm_fail(vm, "demasiadas neuronas");
+            if (vm_reserve_neurons(vm, (size_t)vm->n_neurons + 1) != 0) {
+                return -1;
             }
             int idx = vm->n_neurons;
             multi2_init(&vm->multi_neurons[idx], tau_d, vrest_d, vthresh_d,
@@ -6439,6 +6802,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             if (fn >= 14 && fn <= 23) {
                 if (vm_native_collection(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn >= 32 && fn <= 37) {
+                if (vm_native_growth(vm, fn, argc) != 0) return -1;
                 break;
             }
             if (fn >= 24 && fn <= 31) {
