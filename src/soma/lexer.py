@@ -41,6 +41,7 @@ KEYWORDS = {
 }
 
 TOKEN_SPEC = [
+    ("COMMENT",   r"#[^\n]*"),
     # Palabras clave (coinciden antes que IDENT por el orden en la lista)
     ("KEYWORD",   r"(?:neuron|LIF|Izhikevich|AdEx|HH|Multi|synapse|network|launch|duration|dt|solver|mode|inject|record|tau_m|v_rest|v_thresh|v_reset|r_m|i_ext|conductance|reversal|delay|tau_rise|tau_decay|inhibitory_fraction|inhibitory_reversal|inhibitory_conductance|inhibitory_delay|inhibitory_tau_rise|inhibitory_tau_decay)\b"),
     ("NUMBER",    r"-?\d+\.?\d*"),
@@ -51,10 +52,15 @@ TOKEN_SPEC = [
     ("COLON",     r":"),
     ("COMMA",     r","),
     ("ARROW",     r"->"),
+    ("OP",        r"\*\*|==|!=|<=|>=|[-+*/%<>]"),
     ("EQ",        r"="),
-    ("STRING",    r'"[^"]*"'),
+    ("LPAREN",    r"\("),
+    ("RPAREN",    r"\)"),
+    ("STRING",    r'"(?:[^"\\\n]|\\.)*"'),
     ("NEWLINE",   r"\n"),
-    ("SKIP",      r"[ \t]+"),
+    ("SKIP",      r"[ \t\r\ufeff]+"),
+    # Cualquier otro caracter: el parser decide (en el cuerpo es un error).
+    ("UNKNOWN",   r"."),
 ]
 
 import re
@@ -89,6 +95,9 @@ def tokenize(texto):
         kind = mo.lastgroup
         value = mo.group()
 
+        if kind == "COMMENT":
+            column += len(value)
+            continue
         if kind == "SKIP":
             # Actualizar columna para espacios (tabulaciones cuentan como 1 columna en nuestro modelo simple)
             column += len(value.replace("\t", " "))

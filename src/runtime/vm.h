@@ -13,7 +13,26 @@ extern "C" {
  * conjunto de neuronas LIF propias (sin sinapsis en esta fase) y persiste
  * engramas (texto + score) en SQLite via MEM_STORE / MEM_RECALL.
  *
+ * Valores: cada hueco de la pila, local o global guarda un numero o un
+ * texto. Aceptan ambos POP, DUP, SWAP, LOAD/STORE, LOAD/STORE_GLOBAL,
+ * PRINT, ADD (une dos textos), EQ..GE (los textos, byte a byte; un texto
+ * y un numero nunca son iguales) y JUMP_IF_FALSE/NOT/AND/OR (el texto
+ * vacio es falso). El resto solo acepta numeros y falla con un texto.
+ *
  * Semántica de la pila (los ops consumen desde el tope):
+ *   PUSH_TEXT "txt"  -> push(texto); admite \n \t \r \" \\
+ *   INPUT_TEXT       -> push(linea de stdin como texto; EOF: error)
+ *   INPUT_READY      -> push(1 si queda entrada, 0 si EOF; espera a que
+ *                       haya algo que leer)
+ *   MEM_RECALL_TEXT ["txt"]    -> push(contenido del engrama mas reciente
+ *                       que contiene txt, o "" si no hay)
+ *   MEM_RECALL_SIMILAR ["txt"] -> push(contenido del engrama mas
+ *                       relacionado con txt, por lemas y sinonimos
+ *                       (lexicon.h), o "" si ninguno lo esta)
+ *   MEM_RECALL, MEM_RECALL_TEXT y MEM_LIST no distinguen mayusculas,
+ *   tampoco en las letras latinas con tilde
+ *   MEM_STORE, MEM_RECALL*, MEM_LIST y MEM_RECALL_HYBRID sin "txt" toman
+ *   el texto del tope de la pila (MEM_STORE, antes que el score)
  *   PUSH_CONST x     -> push(x)
  *   POP              -> pop
  *   ADD/SUB/MUL/DIV  -> pop b, pop a, push(a op b)   (DIV por 0: error)
@@ -122,7 +141,10 @@ extern "C" {
  *                        push(1.0)
  *   NATIVE_CALL i a   -> pop a argumentos y push el resultado de la
  *                        funcion nativa i (0 sin, 1 cos, 2 sqrt,
- *                        3 exp, 4 log, 5 abs, 6 min, 7 max)
+ *                        3 exp, 4 log, 5 abs, 6 min, 7 max; sobre
+ *                        textos: 8 texto(x), 9 numero(t), 10 es_numero(t),
+ *                        11 longitud(t), 12 contiene(donde, que),
+ *                        13 minusculas(t))
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)
@@ -130,7 +152,9 @@ extern "C" {
  *   HALT             -> fin del programa (rc=0)
  *
  * Formato fuente del prototipo: texto, una instrucción por línea
- * (`OP`, `OP numero`, `OP "texto"`), comentarios con `#`. Compilar
+ * (`OP`, `OP numero`, `OP "texto"`), comentarios con `#`. Un comentario
+ * `#@linea:columna` tras la instruccion anota su posicion en el .soma
+ * para los errores de ejecucion (lo emite el compilador). Compilar
  * `.soma` a este bytecode es trabajo futuro; hoy los programas VM se
  * escriben en assembler de texto (ver examples/vm_demo.txt).
  */
@@ -218,13 +242,20 @@ typedef enum {
     VM_ACT,
     VM_NATIVE_CALL,
     VM_TRACE,
-    VM_BREAK
+    VM_BREAK,
+    VM_PUSH_TEXT,
+    VM_INPUT_TEXT,
+    VM_INPUT_READY,
+    VM_MEM_RECALL_TEXT,
+    VM_MEM_RECALL_SIMILAR
 } VmOpcode;
 
 typedef struct {
     int op;          /* VmOpcode */
     double num;      /* operando numerico (PUSH_CONST) */
     const char *text; /* operando de texto (MEM_*), o NULL */
+    int line;        /* posicion en el .soma de origen; 0 = desconocida */
+    int column;
 } VmInstr;
 
 typedef struct Vm Vm;
@@ -280,9 +311,16 @@ int vm_registry_info(Vm *vm, const char *brain, VmRegistryInfo *out);
 
 /* Ejecuta hasta HALT o fin del programa. 0 ok, -1 error (vm_error). */
 int vm_run(Vm *vm, const VmInstr *code, size_t len);
-/* Último valor de la pila sin consumirlo. 0 ok, -1 si está vacía. */
+/* Último valor de la pila sin consumirlo. 0 ok, -1 si está vacía o el
+ * tope es un texto. */
 int vm_stack_top(const Vm *vm, double *out);
+/* Como vm_stack_top si el tope es un texto; NULL si no lo es. Valido hasta
+ * la siguiente llamada a la VM. */
+const char *vm_stack_top_text(const Vm *vm);
 const char *vm_error(const Vm *vm);
+/* Posicion en el .soma de la instruccion que fallo en la ultima vm_run:
+ * 1 si se conoce (marca #@linea:columna del ensamblador), 0 si no. */
+int vm_error_position(const Vm *vm, int *line, int *column);
 
 /* Ensambla texto a instrucciones. 0 ok (hay que vm_free_program), -1 error. */
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len);

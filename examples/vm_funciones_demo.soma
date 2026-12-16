@@ -1,0 +1,26 @@
+# Funciones: medir la tasa de disparo de una neurona y buscar, por
+# biseccion recursiva, la corriente que produce la tasa deseada.
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+pasos = 5000  # 500 ms; las funciones pueden leer las globales
+
+# Aplica la corriente, mide los Hz y deja la neurona como estaba.
+fn tasa(corriente) {
+    excitar 0 con corriente
+    antes = spikes(0)
+    pensar pasos
+    excitar 0 con -corriente
+    retorna (spikes(0) - antes) * 10000 / pasos
+}
+
+fn buscar(hz, bajo, alto, vueltas = 8) {
+    medio = (bajo + alto) / 2
+    si vueltas == 0 { retorna medio }
+    si tasa(medio) < hz { retorna buscar(hz, medio, alto, vueltas - 1) }
+    retorna buscar(hz, bajo, medio, vueltas - 1)
+}
+
+corriente = buscar(60, 150, 400)
+imprimir(corriente, tasa(corriente))
+recordar "corriente para 60 Hz" como procedimental saliencia = 0.9

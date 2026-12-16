@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
-from src.soma.ast_nodes import Program, Neuron, Synapse, Network, Launch, NeuronType, SynapseType, BodyStatement
+import math
+
+from src.soma.ast_nodes import Program, Neuron, Synapse, Network, Launch, NeuronType, SynapseType, BodyStatement, Expr, Function
 
 
 class Token:
@@ -32,6 +34,16 @@ class Parser:
         self.pos = 0
         self.len = len(tokens)
         self._neuron_count = 0
+        self._variables = set()  # globales asignadas hasta este punto
+        self._functions = {}     # nombre -> Function
+        self._pending_fns = []   # (Function, posicion de su '{')
+        self._user_calls = []    # (Expr, token) a validar al final
+        # Estado de la `fn` que se esta leyendo (None en el nivel superior):
+        self._locals = None      # nombre -> hueco
+        self._assigned = set()   # locales asignadas con seguridad aqui
+        self._for_depth = 0
+        self._max_for_depth = 0
+        self._tx_depth = 0
 
     def _peek(self):
         if self.pos < self.len:
@@ -77,7 +89,32 @@ class Parser:
         "pensar", "excitar", "spikes", "recordar", "recuperar", "olvidar",
         "consolidar", "guardar", "cargar", "abrir_sesion", "cerrar_sesion",
         "en_transaccion", "ejecutar", "recuperar_hibrido", "replay",
+        "var", "si", "mientras", "para", "imprimir", "retorna",
     }
+
+    # Funciones utilizables en expresiones: nombre -> numero de argumentos.
+    FUNCTIONS = {
+        "spikes": 1, "voltaje": 1, "leer_entrada": 0,
+        "sin": 1, "cos": 1, "sqrt": 1, "exp": 1, "log": 1, "abs": 1,
+        "min": 2, "max": 2,
+        "leer_texto": 0, "hay_entrada": 0,
+        "texto": 1, "numero": 1, "es_numero": 1,
+        "longitud": 1, "contiene": 2, "minusculas": 1,
+        "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
+    }
+
+    # Nombres que no pueden ser variables. Las funciones si pueden (`texto`,
+    # `numero`...): una llamada se distingue por el parentesis.
+    RESERVED = BODY_KEYWORDS | {
+        "sino", "en", "con", "como", "saliencia", "limite", "rango",
+        "y", "o", "no", "verdadero", "falso", "fn", "nulo",
+    }
+
+    # Anotaciones de parametro admitidas: documentan la intencion y no se
+    # comprueban (el tipado es dinamico).
+    PARAM_TYPES = {"entero", "decimal", "booleano", "texto"}
+
+    MAX_LOCALS = 32  # VM_LOCALS_PER_FRAME
 
     # Lista de keywords para neuronas
     NEURON_KEYWORDS = {"neuron", "LIF", "Izhikevich", "AdEx", "HH", "Multi"}
@@ -118,14 +155,26 @@ class Parser:
                 launch = self._parse_launch()
                 program.launch = launch
             
+            elif self._at_word("fn"):
+                self._parse_function_header()
+
             # Sentencia del cuerpo (pensar/recordar/...) tras las declaraciones
-            elif tok.type == "IDENT" and tok.value in self.BODY_KEYWORDS:
+            elif self._at_body_statement():
                 program.body.append(self._parse_body_statement())
 
-            # Token desconocido: saltarlo para no bloquear
+            # Saltarlo en silencio convertiria una errata en otro programa
+            # (p. ej. `mientra c { ... }` ejecutaria el bloque una vez).
             else:
-                self._consume()
-        
+                raise SyntaxError(
+                    f"sentencia o declaracion desconocida: {tok.value}",
+                    tok.line, tok.column)
+
+        # Los cuerpos de las fn se leen al final, con todas las globales y
+        # funciones ya conocidas: el orden de declaracion no importa.
+        for function, pos in self._pending_fns:
+            self._parse_function_body(function, pos)
+        self._resolve_user_calls()
+        program.functions = list(self._functions.values())
         return program
 
     # ------------------------------------------------------------------
@@ -418,12 +467,40 @@ class Parser:
     # Sentencias del cuerpo: pensar/recordar/recuperar/... (ver TESIS §4.5)
     # ------------------------------------------------------------------
 
+    ESCAPES = {"n": "\n", "t": "\t", '"': '"', "\\": "\\"}
+
     def _parse_string_value(self):
-        tok = self._expect("STRING")
-        raw = tok.value
-        if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
-            return raw[1:-1]
-        return raw
+        tok = self._peek()
+        if tok is not None and tok.type == "UNKNOWN" and tok.value == '"':
+            raise SyntaxError("texto sin cerrar: falta la comilla final",
+                              tok.line, tok.column)
+        tok = self._expect("STRING", "se esperaba un texto entre comillas")
+        raw = tok.value[1:-1]
+        out = []
+        i = 0
+        while i < len(raw):
+            if raw[i] == "\\":
+                code = raw[i + 1]
+                if code not in self.ESCAPES:
+                    raise SyntaxError(
+                        f"escape no valido en el texto: \\{code} "
+                        "(para una barra escribe \\\\)",
+                        tok.line, tok.column + 1 + i)
+                out.append(self.ESCAPES[code])
+                i += 2
+            else:
+                out.append(raw[i])
+                i += 1
+        return "".join(out)
+
+    def _parse_text_expr(self):
+        """Expresion usada como texto: str si es constante, Expr si no."""
+        at = self._position()
+        expr = self._parse_expr()
+        if isinstance(expr, float):
+            raise SyntaxError("se esperaba un texto, recibido un numero",
+                              *(at or (0, 0)))
+        return expr.text if expr.op == "texto" else expr
 
     def _parse_number_value(self):
         val = self._expect_number()
@@ -431,19 +508,500 @@ class Parser:
             self._consume("UNIT")
         return val
 
+    def _position(self):
+        tok = self._peek()
+        return (tok.line, tok.column) if tok is not None else None
+
+    def _at_word(self, word):
+        tok = self._peek()
+        return tok is not None and tok.type == "IDENT" and tok.value == word
+
+    def _at_op(self, *ops):
+        tok = self._peek()
+        return tok is not None and tok.type == "OP" and tok.value in ops
+
+    def _at_negative_number(self):
+        # El lexer pega el signo al numero: en `x -1` y `x-1` llega un solo
+        # NUMBER negativo, que tras un operando es una resta.
+        tok = self._peek()
+        return (tok is not None and tok.type == "NUMBER"
+                and math.copysign(1.0, tok.value) < 0)
+
+    def _take_minus(self):
+        """Consume un '-' suelto o el signo pegado al numero siguiente."""
+        if self._at_op("-"):
+            self._consume("OP")
+            return True
+        if self._at_negative_number():
+            tok = self._peek()
+            self.tokens[self.pos] = Token(
+                "NUMBER", -tok.value, tok.line, tok.column + 1)
+            return True
+        return False
+
+    # Expresiones (TESIS, apendice A), de menor a mayor precedencia. Las
+    # constantes se devuelven como float y el resto como Expr.
+
+    def _parse_expr(self):
+        left = self._parse_and()
+        while self._at_word("o"):
+            at = self._position()
+            self._consume("IDENT")
+            left = Expr("o", [left, self._parse_and()], pos=at)
+        return left
+
+    def _parse_and(self):
+        left = self._parse_equality()
+        while self._at_word("y"):
+            at = self._position()
+            self._consume("IDENT")
+            left = Expr("y", [left, self._parse_equality()], pos=at)
+        return left
+
+    def _parse_equality(self):
+        left = self._parse_comparison()
+        while self._at_op("==", "!="):
+            at = self._position()
+            op = self._consume("OP").value
+            left = Expr(op, [left, self._parse_comparison()], pos=at)
+        return left
+
+    def _parse_comparison(self):
+        left = self._parse_sum()
+        while self._at_op("<", "<=", ">", ">="):
+            at = self._position()
+            op = self._consume("OP").value
+            left = Expr(op, [left, self._parse_sum()], pos=at)
+        return left
+
+    def _parse_sum(self):
+        left = self._parse_product()
+        while True:
+            at = self._position()
+            if self._at_op("+"):
+                self._consume("OP")
+                op = "+"
+            elif self._take_minus():
+                op = "-"
+            else:
+                return left
+            left = Expr(op, [left, self._parse_product()], pos=at)
+
+    def _parse_product(self):
+        left = self._parse_unary()
+        while self._at_op("*", "/", "%"):
+            at = self._position()
+            op = self._consume("OP").value
+            left = Expr(op, [left, self._parse_unary()], pos=at)
+        return left
+
+    def _parse_unary(self):
+        at = self._position()
+        if self._take_minus():
+            arg = self._parse_unary()
+            return -arg if isinstance(arg, float) else Expr("neg", [arg], pos=at)
+        if self._at_word("no"):
+            self._consume("IDENT")
+            return Expr("no", [self._parse_unary()], pos=at)
+        base = self._parse_primary()
+        if self._at_op("**"):
+            at = self._position()
+            self._consume("OP")
+            return Expr("**", [base, self._parse_unary()], pos=at)
+        return base
+
+    def _parse_primary(self):
+        tok = self._peek()
+        if tok is None:
+            last = self.tokens[-1]
+            raise SyntaxError("se esperaba una expresion",
+                              last.line, last.column)
+        if tok.type == "NUMBER":
+            return self._parse_number_value()
+        if tok.type == "STRING" or (tok.type == "UNKNOWN"
+                                    and tok.value == '"'):
+            return Expr("texto", text=self._parse_string_value(),
+                        pos=(tok.line, tok.column))
+        if tok.type == "LPAREN":
+            self._consume("LPAREN")
+            inner = self._parse_expr()
+            self._expect("RPAREN", "se esperaba ')'")
+            return inner
+        if tok.type != "IDENT":
+            raise SyntaxError(
+                f"se esperaba una expresion, recibido {tok.value}",
+                tok.line, tok.column)
+        self._consume("IDENT")
+        name = tok.value
+        at = (tok.line, tok.column)
+        if name in ("verdadero", "falso"):
+            return 1.0 if name == "verdadero" else 0.0
+        nxt = self._peek()
+        if nxt is not None and nxt.type == "LPAREN":
+            return self._parse_call(tok)
+        if name in self.RESERVED:
+            raise SyntaxError(f"se esperaba una expresion, recibido {name}",
+                              tok.line, tok.column)
+        if self._locals is not None and name in self._locals:
+            if name not in self._assigned:
+                raise SyntaxError(
+                    f"la variable local {name} puede no tener valor aqui "
+                    "(dentro de fn, asignar una variable la hace local)",
+                    tok.line, tok.column)
+            return Expr("local", name=name, slot=self._locals[name],
+                        pos=at)
+        if name not in self._variables:
+            raise SyntaxError(f"variable no definida: {name}",
+                              tok.line, tok.column)
+        return Expr("var", name=name, pos=at)
+
+    def _parse_call(self, tok):
+        name = tok.value
+        at = (tok.line, tok.column)
+        if name in self.RESERVED and name not in self.FUNCTIONS:
+            raise SyntaxError(f"se esperaba una expresion, recibido {name}",
+                              tok.line, tok.column)
+        args = self._parse_args()
+        if name not in self.FUNCTIONS:
+            call = Expr("llamada", args, name=name, user=True, pos=at)
+            self._user_calls.append((call, tok))
+            return call
+        expected = self.FUNCTIONS[name]
+        if len(args) != expected:
+            raise SyntaxError(
+                f"{name} espera {expected} argumento(s), recibido {len(args)}",
+                tok.line, tok.column)
+        return Expr("llamada", args, name=name, pos=at)
+
+    def _parse_args(self):
+        self._expect("LPAREN", "se esperaba '('")
+        args = []
+        if self._peek() is not None and self._peek().type != "RPAREN":
+            args.append(self._parse_expr())
+            while self._peek() is not None and self._peek().type == "COMMA":
+                self._consume("COMMA")
+                args.append(self._parse_expr())
+        self._expect("RPAREN", "se esperaba ')'")
+        return args
+
+    def _parse_variable_name(self):
+        tok = self._peek()
+        if tok is None or tok.type != "IDENT" or tok.value in self.RESERVED:
+            raise SyntaxError(
+                "nombre de variable no valido"
+                + (f" (reservado): {tok.value}" if tok else ""),
+                tok.line if tok else 0, tok.column if tok else 0)
+        self._consume("IDENT")
+        return tok.value
+
+    def _at_body_statement(self):
+        tok = self._peek()
+        if tok is None or tok.type != "IDENT":
+            return False
+        nxt = self._peek_at(1)
+        return (tok.value in self.BODY_KEYWORDS
+                or (nxt is not None and nxt.type in ("EQ", "LPAREN")))
+
+    def _parse_block(self, owner):
+        self._expect("LBRACE", f"se esperaba '{{' en {owner}")
+        block = []
+        while self._peek() and self._peek().type != "RBRACE":
+            if not self._at_body_statement():
+                tok = self._peek()
+                raise SyntaxError(
+                    f"Sentencia no valida dentro de {owner}: {tok.value}",
+                    tok.line, tok.column)
+            block.append(self._parse_body_statement())
+        self._expect("RBRACE", f"falta '}}' para cerrar {owner}")
+        return block
+
+    def _parse_assignment(self):
+        name = self._parse_variable_name()
+        self._expect("EQ", f"se esperaba '=' tras {name}")
+        value = self._parse_expr()
+        # Despues de leer el valor: `x = x + 1` exige x previa.
+        slot = self._define(name)
+        return BodyStatement(kind="asignar", text=name, value=value, slot=slot)
+
+    def _define(self, name):
+        """Da por asignada la variable; devuelve su hueco (None = global)."""
+        if self._locals is None:
+            self._variables.add(name)
+            return None
+        self._assigned.add(name)
+        return self._locals[name]
+
+    # --- Funciones -----------------------------------------------------------
+
+    def _parse_function_header(self):
+        """Lee `fn nombre(params)` y salta el cuerpo, que se lee al final."""
+        self._consume("IDENT")
+        tok = self._peek() or self.tokens[-1]
+        if (tok.type != "IDENT" or tok.value in self.RESERVED
+                or tok.value in self.FUNCTIONS):
+            raise SyntaxError(f"nombre de funcion no valido: {tok.value}",
+                              tok.line, tok.column)
+        self._expect("IDENT", "se esperaba el nombre de la funcion")
+        if tok.value in self._functions:
+            raise SyntaxError(f"funcion ya definida: {tok.value}",
+                              tok.line, tok.column)
+        function = Function(name=tok.value)
+        self._expect("LPAREN", f"se esperaba '(' tras fn {tok.value}")
+        while self._peek() is not None and self._peek().type != "RPAREN":
+            if function.params:
+                self._expect("COMMA", "se esperaba ',' o ')' en los parametros")
+            self._parse_param(function)
+        self._expect("RPAREN", "se esperaba ')' en los parametros")
+
+        self._pending_fns.append((function, self.pos))
+        self._functions[function.name] = function
+        self._expect("LBRACE", f"se esperaba '{{' en fn {function.name}")
+        depth = 1
+        while depth > 0:
+            if self._peek() is None:
+                raise SyntaxError(
+                    f"falta '}}' para cerrar fn {function.name}",
+                    tok.line, tok.column)
+            kind = self._consume().type
+            depth += (kind == "LBRACE") - (kind == "RBRACE")
+
+    def _parse_param(self, function):
+        tok = self._peek()
+        name = self._parse_variable_name()
+        if name in function.params:
+            raise SyntaxError(f"parametro repetido: {name}",
+                              tok.line, tok.column)
+        if self._peek() is not None and self._peek().type == "COLON":
+            self._consume("COLON")
+            type_tok = self._expect("IDENT", "se esperaba un tipo")
+            if type_tok.value not in self.PARAM_TYPES:
+                raise SyntaxError(
+                    f"tipo de parametro no soportado: {type_tok.value}",
+                    type_tok.line, type_tok.column)
+        default = None
+        if self._peek() is not None and self._peek().type == "EQ":
+            self._consume("EQ")
+            at = self._peek() or tok
+            default = self._parse_expr()
+            if not (isinstance(default, float)
+                    or (isinstance(default, Expr) and default.op == "texto")):
+                raise SyntaxError(
+                    f"el valor por defecto de {name} debe ser una constante",
+                    at.line, at.column)
+        elif function.defaults and function.defaults[-1] is not None:
+            raise SyntaxError(
+                f"{name} necesita valor por defecto (el anterior lo tiene)",
+                tok.line, tok.column)
+        function.params.append(name)
+        function.defaults.append(default)
+
+    def _local_names(self, pos):
+        """Nombres asignados en el cuerpo que empieza en `pos`."""
+        names = []
+        depth = 0
+        while True:
+            tok = self.tokens[pos]
+            depth += (tok.type == "LBRACE") - (tok.type == "RBRACE")
+            if depth == 0:
+                return names
+            nxt = self.tokens[pos + 1]
+            if tok.type == "IDENT" and tok.value == "para":
+                candidate = nxt
+            else:
+                candidate = tok if nxt.type == "EQ" else None
+            if (candidate is not None and candidate.type == "IDENT"
+                    and candidate.value not in self.RESERVED):
+                names.append(candidate.value)
+            pos += 1
+
+    def _parse_function_body(self, function, pos):
+        self.pos = pos
+        names = dict.fromkeys(function.params + self._local_names(pos))
+        self._locals = {name: slot for slot, name in enumerate(names)}
+        self._assigned = set(function.params)
+        self._for_depth = self._max_for_depth = 0
+        function.n_slots = len(names)
+        where = self._peek()
+        function.body = self._parse_block(f"fn {function.name}")
+        self._locals = None
+        needed = len(names) + 2 * self._max_for_depth
+        if needed > self.MAX_LOCALS:
+            raise SyntaxError(
+                f"fn {function.name} necesita {needed} huecos locales "
+                f"(maximo {self.MAX_LOCALS}; cada `para` anidado usa 2)",
+                where.line, where.column)
+
+    def _resolve_user_calls(self):
+        for call, tok in self._user_calls:
+            function = self._functions.get(call.name)
+            if function is None:
+                raise SyntaxError(f"funcion desconocida: {call.name}",
+                                  tok.line, tok.column)
+            total = len(function.params)
+            required = function.defaults.count(None)
+            if not required <= len(call.args) <= total:
+                expected = (str(total) if required == total
+                            else f"de {required} a {total}")
+                raise SyntaxError(
+                    f"{call.name} espera {expected} argumento(s), "
+                    f"recibido {len(call.args)}", tok.line, tok.column)
+            call.args.extend(function.defaults[len(call.args):])
+
+    def _parse_return(self, tok):
+        if self._locals is None:
+            raise SyntaxError("retorna solo puede usarse dentro de una fn",
+                              tok.line, tok.column)
+        if self._tx_depth > 0:
+            raise SyntaxError(
+                "retorna dentro de en_transaccion la dejaria abierta: "
+                "guarda el valor y retorna despues del bloque",
+                tok.line, tok.column)
+        # Los saltos de linea no son tokens: el valor va en la misma linea.
+        nxt = self._peek()
+        value = 0.0
+        if (nxt is not None and nxt.line == tok.line
+                and nxt.type != "RBRACE"):
+            value = self._parse_expr()
+        return BodyStatement(kind="retorna", value=value)
+
+    @classmethod
+    def _always_returns(cls, block):
+        """Cierto si ninguna ejecucion del bloque llega a su final."""
+        for stmt in block:
+            if stmt.kind == "retorna":
+                return True
+            if (stmt.kind == "si" and stmt.orelse
+                    and cls._always_returns(stmt.block)
+                    and cls._always_returns(stmt.orelse)):
+                return True
+            if (stmt.kind == "mientras" and isinstance(stmt.value, float)
+                    and stmt.value != 0.0):
+                return True
+        return False
+
+    def _parse_loop_block(self, owner):
+        """Bloque que puede no ejecutarse: lo que asigna no cuenta fuera."""
+        before = set(self._assigned)
+        block = self._parse_block(owner)
+        self._assigned = before
+        return block
+
+    # --- Control de flujo ----------------------------------------------------
+
+    def _parse_if(self):
+        cond = self._parse_expr()
+        before = set(self._assigned)
+        block = self._parse_block("si")
+        after_then = self._assigned
+        self._assigned = set(before)
+        orelse = self._parse_else()
+        # Tras el si solo es segura una local asignada en todas las ramas
+        # que continuan.
+        if self._always_returns(orelse):
+            self._assigned = after_then
+        elif not self._always_returns(block):
+            self._assigned &= after_then
+        return BodyStatement(kind="si", value=cond, block=block, orelse=orelse)
+
+    def _parse_else(self):
+        orelse = []
+        if self._at_word("sino"):
+            self._consume("IDENT")
+            if self._at_word("si"):
+                orelse = [self._parse_body_statement()]
+            else:
+                orelse = self._parse_block("sino")
+        return orelse
+
+    def _parse_for(self):
+        name = self._parse_variable_name()
+        if not self._at_word("en"):
+            tok = self._peek()
+            raise SyntaxError("se esperaba 'en' en para",
+                              tok.line if tok else 0, tok.column if tok else 0)
+        self._consume("IDENT")
+        tok = self._peek()
+        if not self._at_word("rango"):
+            raise SyntaxError("para solo admite rango(...) por ahora",
+                              tok.line if tok else 0, tok.column if tok else 0)
+        self._consume("IDENT")
+        args = self._parse_args()
+        if not 1 <= len(args) <= 3:
+            raise SyntaxError("rango espera 1, 2 o 3 argumentos",
+                              tok.line, tok.column)
+        start, stop = (0.0, args[0]) if len(args) == 1 else args[:2]
+        step = args[2] if len(args) == 3 else 1.0
+        if not isinstance(step, float) or step == 0.0:
+            raise SyntaxError(
+                "el paso de rango debe ser una constante distinta de 0",
+                tok.line, tok.column)
+        before = set(self._assigned)
+        slot = self._define(name)
+        self._for_depth += 1
+        self._max_for_depth = max(self._max_for_depth, self._for_depth)
+        block = self._parse_loop_block("para")
+        self._for_depth -= 1
+        self._assigned = before
+        return BodyStatement(kind="para", text=name, value=start, value2=stop,
+                             step=step, block=block, slot=slot)
+
     def _parse_body_statement(self) -> BodyStatement:
+        at = self._position()
+        statement = self._parse_statement_at_cursor()
+        statement.pos = at
+        return statement
+
+    def _parse_statement_at_cursor(self) -> BodyStatement:
+        tok = self._peek()
+        if tok.value not in self.BODY_KEYWORDS:
+            if self._peek_at(1).type == "LPAREN":
+                self._consume("IDENT")
+                return BodyStatement(kind="expresion",
+                                     value=self._parse_call(tok))
+            return self._parse_assignment()
         kw = self._consume("IDENT").value
 
+        if kw == "var":
+            return self._parse_assignment()
+        if kw == "si":
+            return self._parse_if()
+        if kw == "mientras":
+            cond = self._parse_expr()
+            return BodyStatement(kind=kw, value=cond,
+                                 block=self._parse_loop_block(kw))
+        if kw == "para":
+            return self._parse_for()
+        if kw == "retorna":
+            return self._parse_return(tok)
+        if kw == "imprimir":
+            tok = self._peek()
+            args = self._parse_args()
+            if not args:
+                raise SyntaxError("imprimir espera al menos un argumento",
+                                  tok.line, tok.column)
+            return BodyStatement(kind=kw, args=args)
         if kw == "pensar":
-            return BodyStatement(kind=kw, value=self._parse_number_value())
+            return BodyStatement(kind=kw, value=self._parse_expr())
         if kw == "excitar":
-            idx = self._parse_number_value()
-            amount = self._parse_number_value()
-            return BodyStatement(kind=kw, value=idx, value2=amount)
+            # `excitar i con x` (TESIS) o `excitar 0 50`. Sin `con` el indice
+            # es un solo termino, para que `excitar 0 -50` no sea una resta.
+            start = self.pos
+            idx = self._parse_primary()
+            if self._at_word("con"):
+                self._consume("IDENT")
+            elif self._peek() is not None and self._peek().type == "OP":
+                self.pos = start
+                idx = self._parse_expr()
+                if not self._at_word("con"):
+                    tok = self._peek() or self.tokens[-1]
+                    raise SyntaxError("se esperaba 'con' en excitar",
+                                      tok.line, tok.column)
+                self._consume("IDENT")
+            return BodyStatement(kind=kw, value=idx, value2=self._parse_expr())
         if kw == "spikes":
-            return BodyStatement(kind=kw, value=self._parse_number_value())
+            return BodyStatement(kind=kw, value=self._parse_expr())
         if kw == "recordar":
-            text = self._parse_string_value()
+            text = self._parse_text_expr()
             saliencia = 0.5
             tipo = None
             nxt = self._peek()
@@ -462,10 +1020,10 @@ class Parser:
                 self._consume("IDENT")
                 if self._peek() and self._peek().type == "EQ":
                     self._consume("EQ")
-                saliencia = self._parse_number_value()
+                saliencia = self._parse_expr()
             return BodyStatement(kind=kw, text=text, value=saliencia, tipo=tipo)
         if kw == "recuperar_hibrido":
-            text = self._parse_string_value()
+            text = self._parse_text_expr()
             limite = 5.0
             nxt = self._peek()
             if nxt is not None and nxt.type == "IDENT" and nxt.value == "limite":
@@ -486,7 +1044,7 @@ class Parser:
                 limite = self._parse_number_value()
             return BodyStatement(kind=kw, value=limite)
         if kw == "recuperar":
-            text = self._parse_string_value()
+            text = self._parse_text_expr()
             limite = None
             nxt = self._peek()
             if nxt is not None and nxt.type == "IDENT" and nxt.value == "limite":
@@ -496,7 +1054,7 @@ class Parser:
                 limite = self._parse_number_value()
             return BodyStatement(kind=kw, text=text, value2=limite)
         if kw == "olvidar":
-            return BodyStatement(kind=kw, value=self._parse_number_value())
+            return BodyStatement(kind=kw, value=self._parse_expr())
         if kw == "consolidar":
             return BodyStatement(kind=kw)
         if kw in ("guardar", "cargar", "abrir_sesion", "ejecutar"):
@@ -504,18 +1062,9 @@ class Parser:
         if kw == "cerrar_sesion":
             return BodyStatement(kind=kw)
         if kw == "en_transaccion":
-            self._expect("LBRACE")
-            block = []
-            while self._peek() and self._peek().type != "RBRACE":
-                tok = self._peek()
-                if tok.type == "IDENT" and tok.value in self.BODY_KEYWORDS:
-                    block.append(self._parse_body_statement())
-                else:
-                    raise SyntaxError(
-                        "Sentencia no valida dentro de en_transaccion",
-                        tok.line, tok.column,
-                    )
-            self._expect("RBRACE")
+            self._tx_depth += 1
+            block = self._parse_block(kw)
+            self._tx_depth -= 1
             return BodyStatement(kind=kw, block=block)
 
         tok = self._peek()

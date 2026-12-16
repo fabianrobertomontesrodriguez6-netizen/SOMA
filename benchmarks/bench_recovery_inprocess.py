@@ -36,7 +36,7 @@ def main():
         binary = str(tmp / "bench_rec")
         srcs = [str(ROOT / "benchmarks" / "bench_recovery_inprocess.c")] + [
             str(ROOT / "src/runtime" / f)
-            for f in ("neuron.c", "synapse.c", "sim.c", "vm.c")]
+            for f in ("neuron.c", "synapse.c", "sim.c", "vm.c", "lexicon.c")]
         cmd = (["cc", "-O2", "-std=c11", "-I", str(ROOT / "src/runtime")]
                + srcs + ["-o", binary, "-lm", "-l:libsqlite3.so.0"])
         r = subprocess.run(cmd, capture_output=True, text=True)

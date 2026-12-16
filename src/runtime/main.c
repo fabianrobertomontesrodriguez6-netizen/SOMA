@@ -10,7 +10,7 @@
 static void usage(FILE *out)
 {
     fprintf(out,
-        "Soma — runtime neuronal (Fase 1)\n"
+        "Soma — runtime neuronal\n"
         "\n"
         "Uso:\n"
         "  soma_sim alive\n"
@@ -49,7 +49,7 @@ static void usage(FILE *out)
         "  --v0 MV         potencial inicial (-70)\n"
         "\n"
         "Opciones two (par LIF pre -> post):\n"
-        "  --kind TIPO     'chemical' (AMPA) o 'basic' (por defecto: chemical)\n"
+        "  --kind TIPO     chemical (AMPA, defecto), basic, nmda, gabaa, gabab o electrical\n"
         "  --duration MS   duracion (100)\n"
         "  --dt MS         paso temporal (0.1)\n"
         "  --pre-i-ext PA  corriente presinaptica (250)\n"
@@ -68,7 +68,7 @@ static void usage(FILE *out)
         "  --n N            neuronas (1000)\n"
         "  --p PROB         probabilidad de conexion pre->post (0.01)\n"
         "  --seed SEMILLA   semilla de la conectividad (1; reproducible)\n"
-        "  --kind TIPO      'chemical' con STDP (defecto) o 'basic'\n"
+        "  --kind TIPO      chemical con STDP (defecto), basic, nmda, gabaa, gabab o electrical\n"
         "  --duration MS    duracion (1000)\n"
         "  --dt MS          paso temporal (0.1)\n"
         "  --i-ext PA       corriente externa a las neuronas conducidas (250)\n"
@@ -857,7 +857,14 @@ static int cmd_vm_impl(const char *prog_path, const char *db_path, int readonly)
     }
     int rc = vm_run(vm, code, len);
     if (rc != 0) {
-        fprintf(stderr, "error VM: %s\n", vm_error(vm));
+        int line = 0;
+        int column = 0;
+        if (vm_error_position(vm, &line, &column)) {
+            fprintf(stderr, "error VM l%d:c%d: %s\n", line, column,
+                    vm_error(vm));
+        } else {
+            fprintf(stderr, "error VM: %s\n", vm_error(vm));
+        }
     }
     vm_destroy(vm);
     vm_free_program(code, len);

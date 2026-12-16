@@ -103,18 +103,20 @@ La forma del programa decide qué se ejecuta:
 - **Números**: enteros o decimales, con signo opcional (`-70`, `0.02`).
 - **Unidades**: se pegan al número (`20ms`, `-70mV`, `250pA`, `1.5nS`, `10Hz`, `100MOhm`).
   Unidades reconocidas: `ms`, `mV`, `pA`, `nS`, `Hz`, `s`, `mM`, `MOhm`.
-- **Cadenas**: comillas dobles, sin escapes (`"gato negro"`).
-- **Llaves y separadores**: `{ } : , = ->`.
+- **Textos**: entre comillas dobles y en una sola línea (`"gato negro"`). Escapes: `\n`,
+  `\t`, `\"` y `\\`; cualquier otro es un error, así que una ruta de Windows se escribe
+  `"c:\\datos"`.
+- **Llaves y separadores**: `{ } ( ) : , = ->`.
 - **Mayúsculas y minúsculas importan**: `LIF` es tipo de neurona; `lif` no.
 - Los parámetros de un bloque se separan por comas o saltos de línea indistintamente.
 - Los errores de sintaxis llevan **línea:columna**: p. ej.
   `Sintaxis error l3:c19: tipo de engrama no valido: inventada`.
+- Los errores del cuerpo al ejecutarse también: `error VM l4:c16: division por cero`. En
+  una recursión excesiva señalan la llamada que superó el límite.
 
-> ⚠️ **Comentarios**: el lenguaje `.soma` **no soporta comentarios todavía**. El lexer
-> descarta el carácter `#` pero sigue tokenizando el resto de la línea, así que un
-> comentario puede introducir tokens con efecto (`# launch { duration 5 }`). Hasta que el
-> lexer los soporte, no pongas comentarios en `.soma`. El ensamblador de la VM sí los
-> soporta (`# ...`), como se ve en los ejemplos `vm_*.txt`.
+- **Comentarios**: de `#` al final de la línea.
+- Una palabra desconocida en el nivel superior o dentro de un bloque del cuerpo es un
+  error. Dentro de `neuron`, `synapse`, `network` y `launch` aún se ignora en silencio.
 
 ---
 
@@ -312,11 +314,11 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | Sentencia | Efecto | Opcode VM |
 |---|---|---|
 | `pensar N` | avanza N pasos (dt de la VM) | `TICK` |
-| `excitar idx pA` | suma corriente a la neurona idx | `EXCITE` |
+| `excitar idx con pA` (o `excitar idx pA`) | suma corriente a la neurona idx | `EXCITE` |
 | `spikes idx` | imprime el conteo de spikes de idx | `SPIKES`, `PRINT` |
-| `recordar "txt" [como TIPO] [saliencia = S]` | guarda un engrama (TIPO por defecto `episodica`, S por defecto 0.5) | `MEM_STORE` |
-| `recuperar "txt" [limite = K]` | imprime el score (o K scores) que contienen txt | `MEM_RECALL` / `MEM_LIST`, `PRINT` |
-| `recuperar_hibrido "txt" [limite = K]` | imprime los K mejores por score híbrido (0.7·((cos+1)/2) + 0.3·hit textual) | `MEM_RECALL_HYBRID`, `PRINT` |
+| `recordar txt [como TIPO] [saliencia = S]` | guarda un engrama (TIPO por defecto `episodica`, S por defecto 0.5) | `MEM_STORE` |
+| `recuperar txt [limite = K]` | imprime el score (o K scores) que contienen txt | `MEM_RECALL` / `MEM_LIST`, `PRINT` |
+| `recuperar_hibrido txt [limite = K]` | imprime los K mejores por score híbrido (0.7·((cos+1)/2) + 0.3·hit textual) | `MEM_RECALL_HYBRID`, `PRINT` |
 | `replay [limite = K]` | refuerza una muestra de engramas recuperados (+0.05 por recuperación, tope 1.0) | `MEM_REPLAY`, `POP` |
 | `olvidar ID` | borra el engrama ID | `MEM_FORGET_ID`, `POP` |
 | `consolidar` | fusiona duplicados exactos (conserva el más reciente) | `MEM_CONSOLIDATE`, `POP` |
@@ -325,10 +327,157 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | `abrir_sesion "cuerpo"` | abre sesión (versión+1; conflicto si ya hay una abierta) | `SESSION_OPEN` |
 | `cerrar_sesion` | cierra (rollback si hay transacción abierta) | `SESSION_CLOSE` |
 | `ejecutar "script"` | ejecuta un script guardado en sandbox (BD readonly) e imprime su salida | `RUN_SCRIPT`, `POP` |
+| `fn nombre(params) { ... }` | define una función (solo en el nivel superior) | código tras `HALT` |
+| `retorna [expr]` | termina la función con ese valor (0 si se omite) | `RETURN` |
+| `nombre(args)` | llama a una función y descarta su valor | `CALL`, `POP` |
 | `en_transaccion { ... }` | transacción SQLite con commit al final | `TX_BEGIN` … `TX_COMMIT` |
+| `[var] x = expr` | asigna una variable global (número o texto) | `STORE_GLOBAL` |
+| `imprimir(expr, ...)` | imprime cada valor en su línea | `PRINT` |
+| `si cond { ... } [sino { ... }]` | condicional; admite `sino si` | `JUMP_IF_FALSE`, `JUMP` |
+| `mientras cond { ... }` | repite mientras la condición no sea 0 | `JUMP_IF_FALSE`, `JUMP` |
+| `para i en rango(...) { ... }` | repite con `i` de inicio a fin (sin incluir el fin) | `LOAD`/`STORE`, `JUMP` |
 
 Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asociativa` (3),
 `identidad` (4), `emocional` (5).
+
+### Variables, expresiones y control de flujo
+
+`pensar`, `excitar`, `spikes`, `olvidar`, `saliencia` y el texto de `recordar`,
+`recuperar` y `recuperar_hibrido` aceptan cualquier expresión. `limite` y los nombres de
+`guardar`, `cargar`, `abrir_sesion` y `ejecutar` siguen siendo literales. Un valor es un
+número o un texto: 0 y `""` son falsos y lo demás, verdadero.
+
+| Precedencia (menor a mayor) | Operadores |
+|---|---|
+| 1 | `o` |
+| 2 | `y` |
+| 3 | `==` `!=` |
+| 4 | `<` `<=` `>` `>=` |
+| 5 | `+` `-` |
+| 6 | `*` `/` `%` |
+| 7 | `-x`, `no x` |
+| 8 | `**` (asocia a la derecha) |
+
+`y` y `o` no evalúan el lado derecho si el izquierdo ya decide. `no` liga más que las
+comparaciones: para negar una, escribe `no (a < b)`.
+
+| Función | Valor |
+|---|---|
+| `spikes(i)` | spikes acumulados de la neurona i |
+| `voltaje(i)` | voltaje actual de la neurona i |
+| `recuperar(t)` | score del engrama más reciente que contiene t, o -1 |
+| `recuperar_texto(t)` | contenido de ese mismo engrama, o `""` |
+| `recuperar_similar(t)` | contenido del engrama más relacionado con t, o `""` si ninguno lo está |
+| `leer_entrada()` | número leído de una línea de la entrada estándar |
+| `leer_texto()` | la siguiente línea de la entrada estándar, como texto |
+| `hay_entrada()` | 1 si queda entrada, 0 si se acabó; espera hasta saberlo |
+| `texto(x)` `numero(t)` `es_numero(x)` | conversiones (ver «Textos») |
+| `longitud(t)` `contiene(donde, que)` `minusculas(t)` | funciones de texto |
+| `sin` `cos` `sqrt` `exp` `log` `abs` `min` `max` | funciones matemáticas |
+
+- `rango(fin)`, `rango(inicio, fin)` o `rango(inicio, fin, paso)`. El paso es una constante
+  distinta de 0. Inicio y fin se evalúan una vez, y reasignar `i` dentro del bloque no
+  cambia las vueltas.
+- Usar una variable antes de asignarla es un error. Si solo se asignó en una rama que no se
+  ejecutó, falla al ejecutar con `variable no definida`.
+- No pueden ser variables las sentencias y operadores del cuerpo, las palabras
+  clave de las declaraciones (`dt`, `delay`...) ni las unidades (`s`, `ms`...).
+- Límites de la VM: 128 variables y 16 `para` anidados.
+
+`examples/vm_aprende_demo.soma` busca así la corriente que logra 10 spikes cada 200 ms:
+
+```soma
+mientras error != 0 y intentos < 50 {
+    antes = spikes(0)
+    pensar 2000
+    error = objetivo - (spikes(0) - antes)
+    intentos = intentos + 1
+    si error != 0 { excitar 0 con 4 * error }
+}
+```
+
+### Textos
+
+```soma
+nombre = leer_texto()
+imprimir("Hola, " + nombre + ". Tu nombre tiene " + texto(longitud(nombre)) + " letras.")
+recordar "nombre=" + nombre como identidad saliencia = 0.9
+imprimir(recuperar_texto("nombre="))
+```
+
+- **Unir**: `+` une dos textos. Un texto y un número no se suman: usa `texto(n)` o
+  `numero(t)`. Los demás operadores aritméticos rechazan los textos.
+- **Comparar**: `==` y `!=` distinguen mayúsculas, y un texto nunca es igual a un número
+  (`"5" == 5` es falso). `<`, `<=`, `>` y `>=` ordenan textos byte a byte: las mayúsculas
+  van antes que las minúsculas y las letras con tilde, al final. Ordenar un texto con un
+  número es un error.
+- **Convertir**: `texto(n)` escribe el número como `imprimir` (6 cifras significativas),
+  salvo los enteros, que salen completos hasta 10¹⁵. `numero(t)` admite espacios alrededor
+  y falla si el resto no es un número decimal; compruébalo antes con `es_numero(t)`.
+- **Caracteres**: `longitud` cuenta caracteres, no bytes. `minusculas` cubre el español y
+  el resto de letras latinas hasta `Þ`, no otros alfabetos.
+- **Leer**: `leer_texto()` falla si no queda entrada; pregunta antes con `hay_entrada()`.
+- **Buscar**: `recuperar` y `recuperar_texto` buscan el texto literal (`%` y `_` no son
+  comodines) sin distinguir mayúsculas, pero sí tildes: `"ano"` no encuentra «año».
+- **Buscar por relación**: `recuperar_similar` compara palabras sin mayúsculas ni tildes y
+  exige que coincida alguna con contenido; las muy comunes («el», «mi», «es», «qué»...) solo
+  cuentan si no hay otras. Reconoce las formas de una misma palabra (`llamo`/`llamas`,
+  `gato`/`gatita`) sin confundirla con otra parecida (`libro`/`libre`), y los sinónimos
+  (`coche`/`automóvil`), que pesan menos que la palabra exacta. Gana el recuerdo que cubre
+  mejor las palabras de la pregunta.
+  - Los sinónimos salen de un tesauro y de `extensions/sinonimos_extra_es.txt`, donde puedes
+    añadir los tuyos sin recompilar.
+  - Compara palabras sueltas, no el sentido de la frase: una palabra ambigua vale en
+    cualquiera de sus usos (`vino` también es de `venir`).
+  - Con un embedder externo (`SOMA_EMBED_CMD`) basta además un coseno de 0.5, ajustable con
+    `SOMA_SIMILAR_MIN` según el modelo.
+  - El léxico se busca en `SOMA_LEXICO_DIR`, en `../extensions` junto al ejecutable y en
+    `./extensions`. Si falta, solo se reconocen plurales y terminaciones parecidas.
+- **Nombres**: las funciones internas pueden ser también variables (`texto = "a"`), porque
+  una llamada se distingue por el paréntesis. Una `fn` no puede llamarse como ellas.
+- **Límites de la VM**: 1 MiB por texto y 64 MiB en total; los que ya no se usan se liberan
+  solos.
+
+`examples/vm_dialogo_demo.soma` conversa con esto: guarda lo que le cuentas, con una
+saliencia que depende de los spikes que provoca la frase, y contesta a las preguntas con el
+recuerdo más relacionado. Con una base de datos recuerda entre ejecuciones:
+
+```sh
+python3 -m src.soma vmrun examples/vm_dialogo_demo.soma memoria.db
+```
+
+### Funciones
+
+```soma
+fn fact(n) {
+    si n <= 1 { retorna 1 }
+    retorna n * fact(n - 1)
+}
+
+fn escala(x, factor: decimal = 10) { retorna x * factor }
+
+imprimir(fact(6), escala(2), escala(2, 3))   # 720, 20 y 6
+```
+
+- **Orden**: se pueden llamar antes de definirlas y llamarse entre sí. Solo se definen en el
+  nivel superior, no dentro de otro bloque.
+- **Parámetros**: se pasan por posición. Los que tienen valor por defecto van al final, y
+  ese valor es una constante. Las anotaciones `entero`, `decimal`, `booleano` y `texto` se
+  admiten como documentación; no se comprueban.
+- **Variables**: asignar dentro de una función, con o sin `var`, crea una variable local de
+  esa llamada. Las globales se pueden leer pero no modificar: devuelve el valor con
+  `retorna` y asígnalo fuera.
+- **Locales sin valor**: es un error usar una local que podría no tenerlo, por ejemplo si
+  solo se asigna en una rama de un `si` o dentro de un bucle.
+- **`retorna`**: su valor va en la misma línea. Sin valor, o si la función acaba sin
+  `retorna`, el resultado es 0. No se admite dentro de `en_transaccion`, porque la dejaría
+  abierta.
+- **Límites de la VM**: 64 llamadas anidadas (la recursión sin fin falla con `profundidad de
+  llamadas excedida`) y 32 huecos por función, contando parámetros, locales y 2 por cada
+  nivel de `para`.
+
+`examples/vm_funciones_demo.soma` busca por bisección recursiva la corriente que hace
+disparar a la neurona a 60 Hz; imprime `300.879` y `60`.
 
 Ejemplo completo:
 
@@ -358,7 +507,8 @@ guardar "demo"
 | Redes con topologías y plasticidad | ✅ | ✅ (≤64 neuronas) |
 | `launch record` | ✅ | ✅ (sin cuerpo) |
 | Sentencias del cuerpo (memoria, sesiones, scripts) | ❌ (error explícito) | ✅ |
-| Colecciones, control de flujo, INPUT/TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
+| Variables, textos, expresiones, `si`/`mientras`/`para`, `fn`, `leer_entrada()`, `leer_texto()` | ❌ (error explícito) | ✅ |
+| Colecciones, TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
 | Persistencia SQLite | ❌ | ✅ |
 
 La vía C es la más rápida para simular; la VM es la que implementa el *cuerpo* persistente
@@ -399,29 +549,35 @@ las opciones; los subcomandos nuevos se documentan en la tabla de la sección 7.
 
 Los scripts guardados se ejecutan en un proceso hijo sandboxeado: límites de CPU y
 memoria, timeout con SIGKILL y la BD abierta en **solo lectura** (`db:read`). Un script no
-puede escribir memoria ni tocar el entorno del operador.
+puede escribir memoria ni tocar el entorno del operador. Lanzado con `ejecutar` tampoco lee
+la entrada estándar, que es del programa que lo llama; con `script-run`, sí.
 
 ---
 
 ## 12. Ensamblador de la VM
 
 La VM ejecuta texto, una instrucción por línea: `OP`, `OP numero` u `OP "texto"`;
-`#` inicia comentario. Es la superficie de bajo nivel del lenguaje (y donde viven las
-colecciones, el control de flujo, la E/S y la depuración). Referencia completa de la pila
+`#` inicia comentario (salvo entre comillas). El compilador añade a cada instrucción del
+cuerpo la marca `#@línea:columna`, que sitúa sus errores en el `.soma`. Es la superficie de bajo nivel del lenguaje (y donde viven las
+colecciones y la depuración). Referencia completa de la pila
 en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
 
 | Grupo | Opcodes |
 |---|---|
-| Pila y aritmética | `PUSH_CONST`, `POP`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`, `POW`, `DUP`, `SWAP` |
+| Pila y aritmética | `PUSH_CONST`, `PUSH_TEXT`, `POP`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`, `POW`, `DUP`, `SWAP` |
 | Comparación y lógica | `EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `AND`, `OR`, `NOT` |
 | Control | `JUMP`, `JUMP_IF_FALSE`, `CALL`, `RETURN`, `LOOP`, `BREAK`, `HALT` |
 | Neuronas y red | `NEW_NEURON`, `NEW_NEURON_PARAMS`, `NEW_NEURON_IZH`, `NEW_NEURON_ADEX`, `NEW_NEURON_HH`, `NEW_NEURON_MULTI2`, `EXCITE`, `ACT`, `TICK`, `SPIKES`, `VOLTAGE`, `RECORD_TICK`, `SET_DT`, `READ_LAYER`, `SET_PARAM` |
 | Sinapsis y plasticidad | `NEW_SYNAPSE`, `NEW_SYNAPSE_TAUS`, `NEW_SYNAPSE_BASIC`, `NEW_SYNAPSE_BASIC_REV`, `NEW_SYNAPSE_TAUS_REV`, `NEW_SYNAPSE_GAP`, `NEW_SYNAPSE_NMDA_REV`, `SET_DOPAMINE`, `SET_PLASTICITY`, `SET_HOMEOSTASIS`, `SET_PRUNING` |
-| Memoria | `MEM_STORE`, `MEM_RECALL`, `MEM_LIST`, `MEM_RECALL_HYBRID`, `MEM_FORGET`, `MEM_FORGET_ID`, `MEM_CONSOLIDATE`, `MEM_REPLAY`, `MEM_LINK` |
+| Memoria | `MEM_STORE`, `MEM_RECALL`, `MEM_RECALL_TEXT`, `MEM_RECALL_SIMILAR`, `MEM_LIST`, `MEM_RECALL_HYBRID`, `MEM_FORGET`, `MEM_FORGET_ID`, `MEM_CONSOLIDATE`, `MEM_REPLAY`, `MEM_LINK` |
 | Persistencia y sesiones | `SNAPSHOT_SAVE`, `SNAPSHOT_LOAD`, `SESSION_OPEN`, `SESSION_CLOSE`, `TX_BEGIN`, `TX_COMMIT`, `TX_ROLLBACK`, `RUN_SCRIPT` |
 | Colecciones | `BUILD_VECTOR`, `BUILD_DICT`, `INDEX`, `SET_INDEX`, `COLLECTION_LEN`, `STORE_GLOBAL`, `LOAD_GLOBAL` |
 | Locales y nativos | `LOAD`, `STORE`, `NATIVE_CALL` |
-| E/S y depuración | `INPUT`, `PRINT`, `TRACE` |
+| E/S y depuración | `INPUT`, `INPUT_TEXT`, `INPUT_READY`, `PRINT`, `TRACE` |
+
+Los textos son valores de la pila, como los números. `PUSH_TEXT "..."` es el único opcode
+con escapes; en los demás la barra es literal. Los `MEM_*` que llevan texto lo toman del
+tope de la pila si no se les da entre comillas.
 
 Ejemplo mínimo:
 
@@ -510,6 +666,17 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 | `unidad invalida para tau_m: se esperaba ms, recibido mV` | unidad incorrecta; usa la de la tabla de la sección 4 |
 | `las sentencias del cuerpo ... aun no estan en la via C` | el programa tiene cuerpo; ejecútalo con `soma vmrun` |
 | `launch record aun no soportado en la VM` (con cuerpo) | quita el cuerpo o el `record` |
+| `sentencia o declaracion desconocida: ...` | palabra mal escrita o carácter suelto en esa posición |
+| `texto sin cerrar: falta la comilla final` | los textos van en una sola línea; usa `\n` para un salto |
+| `escape no valido en el texto: ...` | para una barra literal escribe `\\` |
+| `no se puede sumar un texto y un numero ...` | convierte con `texto(n)` o `numero(t)` |
+| `se esperaba un numero y se recibio un texto` (o al revés) | la operación no admite ese tipo |
+| `no queda entrada que leer (EOF)` | comprueba `hay_entrada()` antes de `leer_texto()` |
+| `variable no definida: x` | asígnala antes de usarla |
+| `la variable local x puede no tener valor aqui` | dentro de `fn`, dale un valor inicial antes del `si` o del bucle |
+| `funcion desconocida: f` / `f espera N argumento(s)` | revisa el nombre o los argumentos |
+| `profundidad de llamadas excedida` | la recursión pasó de 64 niveles; revisa el caso base |
+| `nombre de variable no valido (reservado): ...` | elige otro nombre (sección 9) |
 | `tipo de engrama no valido: ...` | usa uno de los seis tipos de la sección 9 |
 | `network VM: como maximo 1 sinapsis plantilla` | declara una sola sinapsis para la red |
 | `Error: no existe .../build/soma_sim; ejecuta 'make' primero` | compila antes de `vmrun` |
@@ -521,17 +688,19 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 
 Declaradas y verificadas en el repo:
 
-- **Sin comentarios en `.soma`** (el `#` solo está soportado en el ensamblador de la VM).
 - El **REPL** no está implementado (`soma repl` lo dice).
-- El frontend `.soma` no emite aún todos los opcodes de la VM (colecciones, control de
-  flujo, `INPUT`, `TRACE`...): esos se usan por el ensamblador de la VM.
-- `solver` solo distingue `euler`/`midpoint` en la vía C; RK4 no está soportado.
+- El frontend `.soma` no emite aún todos los opcodes de la VM (colecciones,
+  `TRACE`...): esos se usan por el ensamblador de la VM.
+- Cuerpo: no hay listas ni diccionarios, ni forma de extraer o reemplazar una parte de un
+  texto. Las funciones no admiten argumentos por nombre ni modifican globales. `para` solo recorre `rango(...)`.
+- `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
 - Memoria: los embeddings semánticos reales y la búsqueda vectorial indexada están
   pendientes; el vectorizador por defecto es determinista por hashing (o el comando
   externo configurado con `SOMA_EMBED_CMD`, del operador). La consolidación por replay de
   episodios completa (§5.5) también está pendiente.
 - Sin backend GPU/Loihi/SpiNNaker ni salida HDF5; el formato documentado es CSV.
-- El motor sigue siendo tick-driven (event-driven diferido).
+- El motor es tick-driven por defecto; el kernel de eventos (`event_driven: 1`, vía C) solo
+  cubre redes LIF químicas con plasticidad pairwise.
 - El sandbox por capacidades cubre `db:read`, no el diseño completo de §4.9.
 
 ---

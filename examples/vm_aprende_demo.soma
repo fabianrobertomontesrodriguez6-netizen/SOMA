@@ -1,0 +1,28 @@
+# Una neurona que busca por si misma la corriente con la que dispara
+# 10 veces cada 200 ms, y recuerda lo bien que le fue.
+neuron LIF { i_ext: 160pA }
+launch { dt 0.1 }
+
+var objetivo = 10
+var corriente = 160
+var error = objetivo
+var intentos = 0
+
+mientras error != 0 y intentos < 50 {
+    antes = spikes(0)
+    pensar 2000
+    error = objetivo - (spikes(0) - antes)
+    intentos = intentos + 1
+    si error != 0 {
+        ajuste = 4 * error
+        excitar 0 con ajuste
+        corriente = corriente + ajuste
+    }
+}
+
+si error == 0 {
+    recordar "corriente encontrada" como procedimental saliencia = 1 / intentos
+    imprimir(corriente, intentos)
+} sino {
+    imprimir(-1)
+}

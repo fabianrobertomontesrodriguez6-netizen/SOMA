@@ -1,0 +1,102 @@
+# Sinonimos propios de Soma: completan sinonimos_es.txt. Se editan a mano y
+# se leen al ejecutar, sin recompilar nada.
+#
+# Cada linea es un grupo: todas sus palabras valen lo mismo en
+# recuperar_similar. Escribe la forma de diccionario (singular, masculino,
+# infinitivo); plurales y conjugaciones se reconocen solos. Solo palabras
+# sueltas, no expresiones. Da igual poner tildes o no.
+
+teléfono móvil celular smartphone
+ordenador computadora computador portátil laptop pc
+coche automóvil auto carro vehículo
+moto motocicleta
+bici bicicleta
+autobús bus colectivo guagua
+avión vuelo
+padre papá
+madre mamá
+abuelo yayo
+hijo niño crío
+esposo marido
+esposa mujer
+novio pareja
+hermano hermanito
+amigo compañero colega
+bebé nene
+piso apartamento departamento vivienda
+trabajo empleo curro oficio profesión
+trabajar currar laborar
+jefe patrón encargado
+colegio escuela instituto
+universidad facultad
+clase lección
+examen prueba
+perro can chucho
+gato felino minino
+mascota animal
+comida alimento almuerzo
+cena comida
+comer almorzar cenar
+bebida refresco
+patata papa
+pez pescado
+gafas lentes anteojos
+médico doctor
+hospital clínica
+medicina medicamento fármaco pastilla
+enfermo indispuesto
+enfermedad dolencia
+alergia alérgico
+dinero plata
+precio coste costo
+comprar adquirir
+tienda comercio negocio
+cumpleaños aniversario
+fiesta celebración
+vacaciones viaje
+viajar viaje
+película filme peli
+canción tema
+música canción
+foto fotografía imagen
+tele televisión televisor
+correo email mail
+contraseña clave
+internet web red
+ver mirar
+hablar conversar charlar platicar
+decir contar
+querer amar
+gustar encantar
+preferido favorito predilecto
+preferir gustar
+odiar detestar aborrecer
+enfadado enojado cabreado
+contento feliz alegre
+triste deprimido
+cansado agotado
+nervioso ansioso
+miedo temor
+bonito guapo lindo
+grande enorme
+pequeño chico
+viejo anciano mayor
+deprisa rápido
+llamarse nombre llamar
+nombre llamar apellido
+vivir residir habitar
+casa hogar vivienda domicilio
+dirección domicilio
+ciudad pueblo localidad
+país nación
+calle avenida
+nacer nacimiento
+morir fallecer
+edad año
+reunión cita
+recordar acordar
+olvidar olvido
+empezar comenzar
+acabar terminar finalizar
+arreglar reparar
+romper estropear

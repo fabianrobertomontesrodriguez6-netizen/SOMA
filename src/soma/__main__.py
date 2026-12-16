@@ -89,7 +89,7 @@ def main() -> int:
     args = sys.argv[1:]
     if not args:
         print("Uso: soma <comando> [args]")
-        print("Comandos: run, check, repl")
+        print("Comandos: run, vmrun, check, repl")
         return 1
 
     comando = args[0]
@@ -99,15 +99,15 @@ def main() -> int:
         if len(args) < 2:
             print(usage)
             return 1
+        # No es el SyntaxError de Python: lleva su formato con línea:columna.
+        from src.soma.parser import SyntaxError as SomaSyntaxError
         try:
             if comando == "run":
                 return _cmd_run(args[1])
             if comando == "check":
                 return _cmd_check(args[1])
             return _cmd_vmrun(args[1], args[2] if len(args) > 2 else None)
-        except (OSError, ValueError, SyntaxError) as exc:
-            # SyntaxError aquí es la del parser de Soma (src.soma.parser),
-            # que lleva su propio formato con línea:columna.
+        except (OSError, ValueError, SomaSyntaxError) as exc:
             print(f"Error: {exc}")
             return 1
 
