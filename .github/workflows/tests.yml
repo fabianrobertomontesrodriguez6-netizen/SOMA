@@ -30,7 +30,7 @@ jobs:
           - nombre: ASan y UBSan
             cflags: -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       # El Python del sistema: su sqlite3 puede cargar extensions/vec0.so.
