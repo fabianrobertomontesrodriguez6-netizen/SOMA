@@ -1,0 +1,174 @@
+# Un dialogo que aprende de ti. Cada palabra enciende su neurona, la red
+# elige una respuesta y tu contestas si esta bien:
+#   bien           premia lo que acaba de responder
+#   mal            lo castiga
+#   no: respuesta  lo castiga y le enseña la respuesta correcta
+#   adios          guarda lo aprendido y termina
+# Con una base de datos sigue aprendiendo otro dia:
+#   soma vmrun examples/vm_dialogo_aprende_demo.soma memoria.db
+neuron LIF { i_ext: 0pA }   # la 0 solo sirve de molde para las demas
+launch { dt 0.1 }
+
+palabras = {}               # palabra -> neurona que la representa
+respuestas = {}             # neurona de salida -> texto que dice
+salidas = []
+esperado = {}
+lecciones = {}              # caso -> [neuronas, respuesta] para repasar
+
+# --- Memoria: la red va en el snapshot y los nombres, en un recuerdo ------
+
+fn apuntar_nombres() {
+    partes = ["nombres"]
+    para p en palabras { agregar(partes, "p=" + texto(palabras[p]) + "=" + p) }
+    para n en respuestas { agregar(partes, "r=" + texto(n) + "=" + respuestas[n]) }
+    retorna unir(partes, "\t")
+}
+
+fn leer_nombres(apunte) {
+    para parte en trozo(dividir(apunte, "\t"), 1) {
+        campos = dividir(parte, "=")
+        n = numero(campos[1])
+        nombre = unir(trozo(campos, 2), "=")
+        si campos[0] == "p" { palabras[nombre] = n } sino {
+            respuestas[n] = nombre
+            agregar(salidas, n)
+        }
+    }
+}
+
+# --- La red ---------------------------------------------------------------
+
+# Conexion que nace floja: si no, una palabra nueva empujaria por igual a todas
+# las respuestas. Con menos de 0.2 la enseñanza dejaria una traza negativa.
+fn unir_floja(pre, post) { fijar_peso(conectar(pre, post, 20), 0.2) }
+
+fn limpiar(frase) {
+    para signo en ["¿", "?", "¡", "!", ".", ",", ";", ":"] {
+        frase = unir(dividir(frase, signo), " ")
+    }
+    retorna dividir(minusculas(frase))
+}
+
+fn neuronas_de(frase) {
+    lista = []
+    para p en limpiar(frase) {
+        si no contiene(palabras, p) {
+            palabras[p] = crear_neurona(0)
+            para j en salidas { unir_floja(palabras[p], j) }
+        }
+        si no contiene(lista, palabras[p]) { agregar(lista, palabras[p]) }
+    }
+    retorna lista
+}
+
+fn salida_para(dicho) {
+    para n en respuestas { si respuestas[n] == dicho { retorna n } }
+    nueva = crear_neurona(0)
+    para p en palabras { unir_floja(palabras[p], nueva) }
+    para j en salidas { conectar(j, nueva, -60) conectar(nueva, j, -60) }
+    respuestas[nueva] = dicho
+    agregar(salidas, nueva)
+    retorna nueva
+}
+
+# Enciende las palabras y devuelve la respuesta con mas spikes (-1: ninguna).
+# `ayuda` empuja una salida: asi se le enseña la respuesta correcta. Llega 1 ms
+# despues de las palabras: si fuera antes, las conexiones aprenderian al reves.
+fn pensar_respuesta(lista, ayuda) {
+    pensar 600              # deja que se apague lo anterior
+    antes = {}
+    para j en salidas { antes[j] = spikes(j) }
+    para i en lista { excitar i con 300 }
+    pensar 10
+    si ayuda >= 0 { excitar ayuda con 300 }
+    pensar 990
+    para i en lista { excitar i con -300 }
+    si ayuda >= 0 { excitar ayuda con -300 }
+    mejor = -1 maximo = 0
+    para j en salidas {
+        n = spikes(j) - antes[j]
+        si n == maximo { mejor = -1 }
+        si n > maximo { maximo = n mejor = j }
+    }
+    retorna mejor
+}
+
+# Practica un caso hasta acertarlo `seguidas` veces; devuelve los fallos.
+fn practicar(lista, correcta, seguidas, tope) {
+    fallos = 0 bien = 0 vez = 0
+    mientras bien < seguidas y vez < tope {
+        vez = vez + 1
+        si pensar_respuesta(lista, -1) == correcta {
+            aprender_caso(esperado, lista, salidas, 1)
+            bien = bien + 1
+        } sino {
+            fallos = fallos + 1 bien = 0
+            aprender_caso(esperado, lista, salidas, -1)
+            pensar_respuesta(lista, correcta)
+            recompensar(10)     # enseñar deja una traza debil: se amplifica
+        }
+    }
+    retorna fallos
+}
+
+fn comparten(a, b) {
+    para x en a { si contiene(b, x) { retorna verdadero } }
+    retorna falso
+}
+
+# Aprende un caso y repasa los que eso puede haber estropeado: los que comparten
+# palabras con el o, si la respuesta es nueva y compite con las demas, todos.
+fn ensenar(lista, correcta, es_nueva) {
+    lecciones[texto(ordenar(lista))] = [lista, correcta]
+    practicar(lista, correcta, 2, 20)
+    para repaso en rango(3) {
+        fallos = 0
+        para clave en lecciones {
+            caso = lecciones[clave]
+            si es_nueva o comparten(caso[0], lista) {
+                fallos = fallos + practicar(caso[0], caso[1], 1, 5)
+            }
+        }
+        si fallos == 0 { retorna 0 }
+    }
+}
+
+# --- Conversacion ---------------------------------------------------------
+
+apunte = recuperar_texto("nombres\t")
+si apunte != "" {
+    cargar "dialogo"
+    leer_nombres(apunte)
+    imprimir("Sigo donde lo dejamos: " + texto(longitud(palabras)) + " palabras.")
+}
+aprender_con_recompensa(200)
+imprimir("Dime algo.")
+ultima = []
+seguir = verdadero
+mientras seguir y hay_entrada() {
+    frase = leer_texto()
+    orden = minusculas(frase)
+    si orden == "adios" { seguir = falso } sino si orden == "bien" o orden == "mal" {
+        si longitud(ultima) > 0 {
+            aprender_caso(esperado, ultima, salidas, 2 * (orden == "bien") - 1)
+            imprimir("Apuntado.")
+        }
+    } sino si trozo(orden, 0, 3) == "no:" {
+        correcta = unir(dividir(trozo(frase, 3)), " ")
+        si longitud(ultima) > 0 y correcta != "" {
+            habia = longitud(salidas)
+            n = salida_para(correcta)
+            ensenar(ultima, n, longitud(salidas) > habia)
+            imprimir("Gracias, lo recordare.")
+        }
+    } sino si longitud(limpiar(frase)) > 0 {
+        ultima = neuronas_de(frase)
+        elegida = pensar_respuesta(ultima, -1)
+        si elegida < 0 { imprimir("No se que decir. Enseñame con no: ...") } sino {
+            imprimir(respuestas[elegida])
+        }
+    }
+}
+guardar "dialogo"
+recordar apuntar_nombres() como semantica
+imprimir("Hasta luego.")

@@ -154,6 +154,51 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Ola EN CURSO: palabras, combinaciones y secuencias (2026-12-16)
+
+Rama local `dialogo-aprende` (sale de `aprendizaje-estable`), **sin
+publicar**: el usuario pidió publicar solo lo que esté al 100 %. Objetivo
+suyo: que el diálogo aprenda de las respuestas, que deduzca combinaciones no
+vistas y que aprenda secuencias.
+
+**Hecho**
+- `examples/vm_dialogo_aprende_demo.soma`: cada palabra enciende su neurona;
+  «bien», «mal» y «no: respuesta» enseñan; sigue otro día con la misma DB.
+  Examen tras 3 rondas, 4 semillas (`benchmarks/bench_dialogo_aprende.py`):
+  96 % con 6 frases (mínimo 83), 80 % con 10 (mínimo 70). Con 16 no acaba en
+  140 s.
+- Prototipo de combinaciones no vistas (`benchmarks/proto_combinaciones.py`,
+  `K=2 RD=6`): enseñando la mitad, acierta el 98–100 % de las vistas y el
+  50–53 % de las nunca vistas (azar, 3 % con 6×6 y 6 % con 4×4; 8 semillas,
+  usadas también para ajustar). Regla contrastiva: `recompensar(-k)` tras
+  responder sola y `recompensar(k)` tras enseñarle.
+- `guardar` explica el error si un voltaje no es finito.
+
+**Aprendido**
+- Enseñar es empujar la salida correcta 1 ms **después** de las entradas y
+  con la conexión en 0.2 o más. Con peso 0.05 y 3 ms, o con la salida antes,
+  la traza es negativa y enseñar debilita.
+- Si nace una respuesta nueva hay que repasarlo todo: una palabra que
+  acertaba por ser la única respuesta nunca llegó a fijarse.
+- Con k=5 y peso inicial 0.2 el prototipo se desestabiliza; con k=2, no.
+
+**Falta, en este orden**
+1. Frases parecidas («te gusta el té / el café / la música»): se confunden y
+   el repaso insiste sin resolverlas; es también la causa de la lentitud.
+   Mirar si `aprender_caso` les crea neurona y por qué no se impone (¿dos
+   neuronas de caso activas a la vez, empates por disparar en sincronía?).
+2. Llevar la regla contrastiva al diálogo: respuestas por partes, para que
+   deduzca combinaciones nuevas. Medir con semillas nuevas.
+3. Sinónimos: que una palabra desconocida use la neurona de una conocida
+   (`lexicon.c` ya sabe que coche ~ automóvil; falta exponerlo en `.soma`).
+4. Secuencias: sin empezar. `aprender_caso` ignora el orden.
+5. Al terminar: guía del lenguaje, informe §27 y tesis (nada de esta ola está
+   documentado ahí), ASan y publicar.
+
+**También pendiente**: `aprendizaje-estable` está publicada y en verde, sin
+pull request. El usuario condicionó la fusión a que no hubiera errores ni
+limitaciones; errores no se conocen, limitaciones sí (se le explicaron).
+
 ## Ola: aprender sin olvidar (2026-12-16)
 
 `aprender_caso`, `calibrar`, `plasticidad` y `fijar_plasticidad` (nativas

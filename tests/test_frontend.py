@@ -2221,5 +2221,40 @@ imprimir(aprender_caso({"[0]": 0.9, "[1]": 0.9}, [0, 1], [2, 3], -1),
         self.assertGreaterEqual(min(before, after, pairs), 85)
         self.assertLessEqual(grown, 4)
 
+
+class TestLearningDialogue(unittest.TestCase):
+    """Demo del dialogo que aprende de las respuestas del usuario."""
+
+    def test_learns_corrects_and_remembers(self):
+        demo = str(EXAMPLES / "vm_dialogo_aprende_demo.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_dla_") as tmp:
+            def talk(*lines):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "d.db")], capture_output=True, text=True,
+                    input="\n".join(lines) + "\n", cwd=ROOT, timeout=300)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                return r.stdout.splitlines()
+
+            out = talk("hola", "no: buenos días", "¿qué tal?",
+                       "no: muy bien", "¡Hola!", "bien", "qué tal", "adios")
+            self.assertTrue(out[1].startswith("No se que decir"))
+            self.assertEqual(out[5], "buenos días")
+            self.assertEqual(out[7:], ["muy bien", "Hasta luego."])
+            # Otro dia: recuerda, y acepta una correccion sin olvidar lo demas.
+            out = talk("hola", "no: ¡ey!", "hola", "¿qué tal?", "adios")
+            self.assertEqual(out[0], "Sigo donde lo dejamos: 3 palabras.")
+            self.assertEqual([out[2], out[4], out[5]],
+                             ["buenos días", "¡ey!", "muy bien"])
+
+    def test_impossible_voltage_is_not_saved(self):
+        with tempfile.TemporaryDirectory(prefix="soma_nan_") as tmp:
+            src = Path(tmp) / "n.soma"
+            src.write_text("neuron HH { i_ext: 0 }\nlaunch { dt 0.1 }\n"
+                           'excitar 0 con -600 pensar 1000 guardar "x"\n')
+            r, _ = run_soma_cli("vmrun", str(src))
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("voltaje imposible", r.stderr)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

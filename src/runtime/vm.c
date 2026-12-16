@@ -3676,6 +3676,12 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
         return vm_fail(vm, "sqlite: prepare snapshot");
     }
     for (int i = 0; i < vm->n_neurons; ++i) {
+        if (!isfinite(vm_neuron_v(vm, i))) {
+            sqlite3_finalize(stmt);
+            if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+            return vm_fail(vm, "no se puede guardar: una neurona tiene un "
+                               "voltaje imposible (corriente excesiva)");
+        }
         LIF *n = &vm->neurons[i];
         sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
         sqlite3_bind_double(stmt, 2, (double)i);
