@@ -11,8 +11,12 @@
 **Paper (borrador PDF):** [`paper_soma.pdf`](paper_soma.pdf)
 
 Soma v0.2 trata con células excitables que se comunican mediante sinapsis con
-dinámica química, retardo y plasticidad. El sustrato de rendimiento es C; el
-frontend del lenguaje será Python y generará C (Fase 3).
+dinámica química, retardo y plasticidad. El frontend del lenguaje está en
+Python y el runtime en C11. Un programa `.soma` se puede ejecutar por dos vías:
+
+- **`soma run`**: genera C, lo compila y lo ejecuta. Es la más rápida para simular.
+- **`soma vmrun`**: lo compila a bytecode de una VM con memoria persistente en
+  SQLite. Es la única que admite sentencias de cuerpo (recuerdos, sesiones, scripts).
 
 El plan completo y las notas de diseño están en
 [`NOTAS_COMPLETAS.md`](NOTAS_COMPLETAS.md). La guía de uso del lenguaje
@@ -32,11 +36,10 @@ El plan completo y las notas de diseño están en
 
 ## Requisitos
 
-- `gcc` o `clang`
-- `make`
+- `gcc` (`soma run` lo invoca directamente) y `make`
+- Python 3 (el frontend no necesita paquetes adicionales)
+- La librería runtime de SQLite 3 (`libsqlite3.so.0`; no hace falta el paquete `-dev`)
 - `bash` y `awk` (para los tests de CLI)
-
-Python 3 será necesario a partir de la Fase 3.
 
 ## Uso rápido
 
@@ -44,32 +47,43 @@ Python 3 será necesario a partir de la Fase 3.
 make                      # compila build/soma_sim
 ./build/soma_sim alive    # -> Soma alive
 
-# Neurona LIF: 100 ms, corriente 250 pA, salida run.csv
-./build/soma_sim lif
+# Programas .soma (desde la raíz del repo)
+python3 -m src.soma check examples/example1_neuron.soma        # solo parsea
+python3 -m src.soma run   examples/example4_two_chemical.soma  # vía C, escribe run.csv
+python3 -m src.soma vmrun examples/vm_body_demo.soma cuerpo.db # vía VM con memoria
 
-# Izhikevich: 200 ms con I=10, salida run_izh.csv
-./build/soma_sim izh --i-ext 10 --duration 200 --out run_izh.csv
-
-# Tests: unitarios + CLI de punta a punta (genera run.csv)
-make test
-
-# Ambos demos
-make demo
+make test                 # tests C + CLI + frontend
+make demo                 # simulaciones de ejemplo, escribe varios CSV
 ```
 
-### CLI
+Así se escribe una neurona que dispara:
 
 ```
-soma_sim alive
-soma_sim lif [--tau-m MS] [--v-rest MV] [--v-thresh MV] [--v-reset MV]
-             [--r-m MOHM] [--i-ext PA] [--duration MS] [--dt MS] [--out FILE]
-soma_sim izh [--a N] [--b N] [--c MV] [--d N] [--v0 MV]
-             [--i-ext VALOR] [--duration MS] [--dt MS] [--out FILE]
+neuron LIF { tau_m: 20ms, v_rest: -70mV, v_thresh: -55mV, v_reset: -75mV, r_m: 100MOhm, i_ext: 250pA }
+launch {
+    duration 100
+    dt 0.1
+}
 ```
 
-`--out -` escribe el CSV a stdout (el resumen va a stderr).
+### CLI del runtime
+
+`soma_sim` también simula sin pasar por el lenguaje:
+
+| Subcomando | Qué hace |
+|---|---|
+| `lif`, `izh`, `adex`, `hh`, `multi` | Una neurona de ese modelo |
+| `two` | Par pre → post con una sinapsis |
+| `network` | Red recurrente LIF con topologías y plasticidad |
+| `vm PROGRAMA.txt [DB]` | Ensamblador de la VM |
+| `script-save`, `script-info`, `script-run` | Scripts guardados en la base de datos |
+
+`./build/soma_sim --help` lista todas las opciones. `--out -` escribe el CSV a
+stdout (el resumen va a stderr).
 
 ### Formato del CSV
+
+Con una sola neurona:
 
 ```
 time_ms,v_mv,spike
@@ -79,6 +93,7 @@ time_ms,v_mv,spike
 ```
 
 En la fila del spike `spike=1` y `v_mv` muestra el potencial ya reseteado.
+En las redes la salida es una fila por spike: `time_ms,neuron`.
 
 ## Unidades y notas de modelo
 
@@ -92,23 +107,43 @@ En la fila del spike `spike=1` y `v_mv` muestra el potencial ya reseteado.
   se resetea `v = c` y `u += d`. Valores por defecto: `a=0.02, b=0.2,
   c=-65, d=8, v0=-70, I=10`.
 
+## Validación con NEURON
+
+`benchmarks/bench_neuron.py` compara la neurona LIF de Soma con una sección
+pasiva equivalente en [NEURON](https://www.neuron.yale.edu/). Es opcional y no
+forma parte de `make test`. NEURON se instala en un entorno virtual dentro del
+repo (`.venv/`, que git ignora), con [`uv`](https://docs.astral.sh/uv/):
+
+```sh
+uv venv .venv --python python3
+uv pip install --python .venv/bin/python neuron==9.0.2
+make
+.venv/bin/python benchmarks/bench_neuron.py
+```
+
+Resultado con NEURON 9.0.2: 0,023 mV de diferencia en `v` a los 10 ms y
+0,05 ms en el primer cruce del umbral de -55 mV.
+
 ## Estructura
 
 ```
 src/
   runtime/
     neuron.h/c     LIF, Izhikevich, AdEx, Hodgkin-Huxley y Multi2 (API y ecuaciones)
+    synapse.h/c    Sinapsis (basic, química) y reglas de plasticidad
     sim.h/c        Simulación (neurona, par, red E/I con topologías/plasticidad) y salida CSV/eventos
     vm.h/c         VM de pila + memoria SQLite (5 modelos, §4.7 completo: colecciones/control/nativos, triplet/BCM/homeostasis/poda, replay muestreado, record)
-    main.c         CLI soma_sim (lif/izh/adex/hh/multi/two/network/vm/script-info)
+    main.c         CLI soma_sim (lif/izh/adex/hh/multi/two/network/vm/script-*)
   soma/            Frontend del lenguaje en Python (lexer, parser, codegen C y VM)
 assets/            Logo de Soma (logo.webp original, logo.png 512px)
-benchmarks/        Benchmarks de red y comparativa NumPy/PyTorch
+benchmarks/        Rendimiento (red, NumPy/PyTorch) y validación (Brian2, NEURON)
 examples/          Programas .soma y demos VM
+extensions/        vec0.so (sqlite-vec, Linux x86_64): índice vectorial opcional
 docs/              LENGUAJE.md: guía de uso del lenguaje (viva)
 tests/
-  test_neuron.c    Tests unitarios en C
+  test_*.c         Tests en C (neurona, sinapsis y red, VM)
   test_cli.sh      Tests de integración del CLI
+  test_frontend.py Tests del lenguaje y de equivalencia entre las dos vías
 Makefile
 NOTAS_COMPLETAS.md Plan y notas de referencia
 ```

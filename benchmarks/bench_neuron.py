@@ -10,11 +10,11 @@ Se comparan contra `soma_sim lif --i-ext 250`:
   * v a t=10 ms (antes del primer spike), y
   * primer cruce de -55 mV (Soma: spike a 18.3 ms con dt=0.1).
 
-Uso (NEURON en un venv aislado):
-  uv venv /tmp/opencode/neuron-venv --python python3
-  uv pip install --python /tmp/opencode/neuron-venv/bin/python neuron
+Uso (desde la raíz; NEURON en un venv del repo, ignorado por git):
+  uv venv .venv --python python3
+  uv pip install --python .venv/bin/python neuron==9.0.2
   make
-  /tmp/opencode/neuron-venv/bin/python benchmarks/bench_neuron.py
+  .venv/bin/python benchmarks/bench_neuron.py
 """
 import subprocess
 import sys

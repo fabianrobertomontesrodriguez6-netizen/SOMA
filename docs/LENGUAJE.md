@@ -104,17 +104,15 @@ La forma del programa decide qué se ejecuta:
 - **Unidades**: se pegan al número (`20ms`, `-70mV`, `250pA`, `1.5nS`, `10Hz`, `100MOhm`).
   Unidades reconocidas: `ms`, `mV`, `pA`, `nS`, `Hz`, `s`, `mM`, `MOhm`.
 - **Cadenas**: comillas dobles, sin escapes (`"gato negro"`).
-- **Llaves y separadores**: `{ } : , = ->`.
+- **Llaves y separadores**: `{ } ( ) : , = ->`.
 - **Mayúsculas y minúsculas importan**: `LIF` es tipo de neurona; `lif` no.
 - Los parámetros de un bloque se separan por comas o saltos de línea indistintamente.
 - Los errores de sintaxis llevan **línea:columna**: p. ej.
   `Sintaxis error l3:c19: tipo de engrama no valido: inventada`.
 
-> ⚠️ **Comentarios**: el lenguaje `.soma` **no soporta comentarios todavía**. El lexer
-> descarta el carácter `#` pero sigue tokenizando el resto de la línea, así que un
-> comentario puede introducir tokens con efecto (`# launch { duration 5 }`). Hasta que el
-> lexer los soporte, no pongas comentarios en `.soma`. El ensamblador de la VM sí los
-> soporta (`# ...`), como se ve en los ejemplos `vm_*.txt`.
+- **Comentarios**: de `#` al final de la línea.
+- Una palabra desconocida en el nivel superior o dentro de un bloque del cuerpo es un
+  error. Dentro de `neuron`, `synapse`, `network` y `launch` aún se ignora en silencio.
 
 ---
 
@@ -312,7 +310,7 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | Sentencia | Efecto | Opcode VM |
 |---|---|---|
 | `pensar N` | avanza N pasos (dt de la VM) | `TICK` |
-| `excitar idx pA` | suma corriente a la neurona idx | `EXCITE` |
+| `excitar idx con pA` (o `excitar idx pA`) | suma corriente a la neurona idx | `EXCITE` |
 | `spikes idx` | imprime el conteo de spikes de idx | `SPIKES`, `PRINT` |
 | `recordar "txt" [como TIPO] [saliencia = S]` | guarda un engrama (TIPO por defecto `episodica`, S por defecto 0.5) | `MEM_STORE` |
 | `recuperar "txt" [limite = K]` | imprime el score (o K scores) que contienen txt | `MEM_RECALL` / `MEM_LIST`, `PRINT` |
@@ -326,9 +324,63 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | `cerrar_sesion` | cierra (rollback si hay transacción abierta) | `SESSION_CLOSE` |
 | `ejecutar "script"` | ejecuta un script guardado en sandbox (BD readonly) e imprime su salida | `RUN_SCRIPT`, `POP` |
 | `en_transaccion { ... }` | transacción SQLite con commit al final | `TX_BEGIN` … `TX_COMMIT` |
+| `[var] x = expr` | asigna una variable numérica global | `STORE_GLOBAL` |
+| `imprimir(expr, ...)` | imprime cada valor en su línea | `PRINT` |
+| `si cond { ... } [sino { ... }]` | condicional; admite `sino si` | `JUMP_IF_FALSE`, `JUMP` |
+| `mientras cond { ... }` | repite mientras la condición no sea 0 | `JUMP_IF_FALSE`, `JUMP` |
+| `para i en rango(...) { ... }` | repite con `i` de inicio a fin (sin incluir el fin) | `LOAD`/`STORE`, `JUMP` |
 
 Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asociativa` (3),
 `identidad` (4), `emocional` (5).
+
+### Variables, expresiones y control de flujo
+
+`pensar`, `excitar`, `spikes`, `olvidar` y `saliencia` aceptan cualquier expresión; los
+textos y `limite` siguen siendo literales. Todos los valores son números: 0 es falso y lo
+demás, verdadero.
+
+| Precedencia (menor a mayor) | Operadores |
+|---|---|
+| 1 | `o` |
+| 2 | `y` |
+| 3 | `==` `!=` |
+| 4 | `<` `<=` `>` `>=` |
+| 5 | `+` `-` |
+| 6 | `*` `/` `%` |
+| 7 | `-x`, `no x` |
+| 8 | `**` (asocia a la derecha) |
+
+`y` y `o` no evalúan el lado derecho si el izquierdo ya decide. `no` liga más que las
+comparaciones: para negar una, escribe `no (a < b)`.
+
+| Función | Valor |
+|---|---|
+| `spikes(i)` | spikes acumulados de la neurona i |
+| `voltaje(i)` | voltaje actual de la neurona i |
+| `recuperar("txt")` | score del engrama más reciente que contiene txt, o -1 |
+| `leer_entrada()` | número leído de una línea de la entrada estándar |
+| `sin` `cos` `sqrt` `exp` `log` `abs` `min` `max` | funciones matemáticas |
+
+- `rango(fin)`, `rango(inicio, fin)` o `rango(inicio, fin, paso)`. El paso es una constante
+  distinta de 0. Inicio y fin se evalúan una vez, y reasignar `i` dentro del bloque no
+  cambia las vueltas.
+- Usar una variable antes de asignarla es un error. Si solo se asignó en una rama que no se
+  ejecutó, falla al ejecutar con `variable no definida`.
+- No pueden ser variables las sentencias, funciones y operadores del cuerpo, las palabras
+  clave de las declaraciones (`dt`, `delay`...) ni las unidades (`s`, `ms`...).
+- Límites de la VM: 128 variables y 16 `para` anidados.
+
+`examples/vm_aprende_demo.soma` busca así la corriente que logra 10 spikes cada 200 ms:
+
+```soma
+mientras error != 0 y intentos < 50 {
+    antes = spikes(0)
+    pensar 2000
+    error = objetivo - (spikes(0) - antes)
+    intentos = intentos + 1
+    si error != 0 { excitar 0 con 4 * error }
+}
+```
 
 Ejemplo completo:
 
@@ -358,7 +410,8 @@ guardar "demo"
 | Redes con topologías y plasticidad | ✅ | ✅ (≤64 neuronas) |
 | `launch record` | ✅ | ✅ (sin cuerpo) |
 | Sentencias del cuerpo (memoria, sesiones, scripts) | ❌ (error explícito) | ✅ |
-| Colecciones, control de flujo, INPUT/TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
+| Variables, expresiones, `si`/`mientras`/`para`, `leer_entrada()` | ❌ (error explícito) | ✅ |
+| Colecciones, subrutinas, TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
 | Persistencia SQLite | ❌ | ✅ |
 
 La vía C es la más rápida para simular; la VM es la que implementa el *cuerpo* persistente
@@ -407,7 +460,7 @@ puede escribir memoria ni tocar el entorno del operador.
 
 La VM ejecuta texto, una instrucción por línea: `OP`, `OP numero` u `OP "texto"`;
 `#` inicia comentario. Es la superficie de bajo nivel del lenguaje (y donde viven las
-colecciones, el control de flujo, la E/S y la depuración). Referencia completa de la pila
+colecciones, las subrutinas y la depuración). Referencia completa de la pila
 en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
 
 | Grupo | Opcodes |
@@ -510,6 +563,9 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 | `unidad invalida para tau_m: se esperaba ms, recibido mV` | unidad incorrecta; usa la de la tabla de la sección 4 |
 | `las sentencias del cuerpo ... aun no estan en la via C` | el programa tiene cuerpo; ejecútalo con `soma vmrun` |
 | `launch record aun no soportado en la VM` (con cuerpo) | quita el cuerpo o el `record` |
+| `sentencia o declaracion desconocida: ...` | palabra mal escrita o carácter suelto en esa posición |
+| `variable no definida: x` | asígnala antes de usarla |
+| `nombre de variable no valido (reservado): ...` | elige otro nombre (sección 9) |
 | `tipo de engrama no valido: ...` | usa uno de los seis tipos de la sección 9 |
 | `network VM: como maximo 1 sinapsis plantilla` | declara una sola sinapsis para la red |
 | `Error: no existe .../build/soma_sim; ejecuta 'make' primero` | compila antes de `vmrun` |
@@ -521,17 +577,19 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 
 Declaradas y verificadas en el repo:
 
-- **Sin comentarios en `.soma`** (el `#` solo está soportado en el ensamblador de la VM).
 - El **REPL** no está implementado (`soma repl` lo dice).
-- El frontend `.soma` no emite aún todos los opcodes de la VM (colecciones, control de
-  flujo, `INPUT`, `TRACE`...): esos se usan por el ensamblador de la VM.
-- `solver` solo distingue `euler`/`midpoint` en la vía C; RK4 no está soportado.
+- El frontend `.soma` no emite aún todos los opcodes de la VM (colecciones,
+  subrutinas, `TRACE`...): esos se usan por el ensamblador de la VM.
+- Cuerpo: las variables son numéricas; no hay `fn`/`retorna`, listas, variables de texto ni
+  salida de texto. `para` solo recorre `rango(...)`.
+- `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
 - Memoria: los embeddings semánticos reales y la búsqueda vectorial indexada están
   pendientes; el vectorizador por defecto es determinista por hashing (o el comando
   externo configurado con `SOMA_EMBED_CMD`, del operador). La consolidación por replay de
   episodios completa (§5.5) también está pendiente.
 - Sin backend GPU/Loihi/SpiNNaker ni salida HDF5; el formato documentado es CSV.
-- El motor sigue siendo tick-driven (event-driven diferido).
+- El motor es tick-driven por defecto; el kernel de eventos (`event_driven: 1`, vía C) solo
+  cubre redes LIF químicas con plasticidad pairwise.
 - El sandbox por capacidades cubre `db:read`, no el diseño completo de §4.9.
 
 ---

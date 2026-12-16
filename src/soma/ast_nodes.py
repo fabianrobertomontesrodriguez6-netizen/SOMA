@@ -52,23 +52,46 @@ class Launch:
     output: str = "run.csv"
 
 @dataclass
+class Expr:
+    """Expresion numerica del cuerpo (las constantes sueltas son float).
+
+    op: var (name) | neg | no | llamada (name, text) | y | o |
+        + - * / % ** == != < <= > >=
+    """
+    op: str
+    args: List[Any] = field(default_factory=list)  # float | Expr
+    name: Optional[str] = None
+    text: Optional[str] = None
+
+
+@dataclass
 class BodyStatement:
     """Sentencia ejecutable del cuerpo del programa (post-construccion).
 
     kind: pensar|excitar|spikes|recordar|recuperar|recuperar_hibrido|
           olvidar|consolidar|replay|guardar|cargar|abrir_sesion|
-          cerrar_sesion|en_transaccion|ejecutar
+          cerrar_sesion|en_transaccion|ejecutar|
+          asignar|si|mientras|para|imprimir
     text: cadena entre comillas (recordar/recuperar/guardar/cargar/abrir_sesion)
-    value: numero principal (pasos, indice, cantidad, saliencia, id)
-    value2: numero secundario (cantidad en excitar, limite en recuperar)
-    block: sentencias hijas (solo en_transaccion)
+          o nombre de variable (asignar/para)
+    value: valor principal (pasos, indice, cantidad, saliencia, id, condicion,
+           inicio de para); float si es constante, Expr si no
+    value2: valor secundario (cantidad en excitar, limite en recuperar,
+            fin de para)
+    step: paso de para (constante distinta de 0)
+    args: expresiones de imprimir
+    block: sentencias hijas (en_transaccion/si/mientras/para)
+    orelse: sentencias de la rama sino
     tipo: tipo de engrama (solo recordar: episodica/semantica/...)
     """
     kind: str
     text: Optional[str] = None
-    value: Optional[float] = None
-    value2: Optional[float] = None
+    value: Any = None
+    value2: Any = None
+    step: float = 1.0
+    args: List[Any] = field(default_factory=list)
     block: List["BodyStatement"] = field(default_factory=list)
+    orelse: List["BodyStatement"] = field(default_factory=list)
     tipo: Optional[str] = None
 
 

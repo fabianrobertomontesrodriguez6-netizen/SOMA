@@ -89,7 +89,7 @@ def main() -> int:
     args = sys.argv[1:]
     if not args:
         print("Uso: soma <comando> [args]")
-        print("Comandos: run, check, repl")
+        print("Comandos: run, vmrun, check, repl")
         return 1
 
     comando = args[0]

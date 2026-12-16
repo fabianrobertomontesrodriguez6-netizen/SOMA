@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 
-from src.soma.ast_nodes import NeuronType, SynapseType
+from src.soma.ast_nodes import Expr, NeuronType, SynapseType
 
 _MASK64 = (1 << 64) - 1
 
@@ -306,23 +306,118 @@ def _quoted(text):
     return f'"{text}"'
 
 
-def _emit_body(lines, statements):
-    """Emite las sentencias del cuerpo (pensar/recordar/...) tras construir."""
+_BINARY_OPS = {
+    "+": "ADD", "-": "SUB", "*": "MUL", "/": "DIV", "%": "MOD", "**": "POW",
+    "==": "EQ", "!=": "NE", "<": "LT", "<=": "LE", ">": "GT", ">=": "GE",
+}
+# Funciones nativas: indice de NATIVE_CALL (ver vm.h).
+_NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
+            "min": 6, "max": 7}
+_VM_LOCALS = 32  # VM_LOCALS_PER_FRAME; cada `para` anidado usa dos
+
+
+def _jump(lines, op):
+    """Emite un salto hacia delante; devuelve su posicion para _land."""
+    lines.append(op)
+    return len(lines) - 1
+
+
+def _land(lines, pos):
+    """Resuelve el salto `pos` a la siguiente instruccion. Los destinos son
+    indices absolutos: `lines` debe tener una instruccion por elemento."""
+    lines[pos] += f" {len(lines)}"
+
+
+def _emit_expr(lines, expr):
+    """Emite una expresion: deja exactamente un valor en la pila."""
+    if not isinstance(expr, Expr):
+        lines.append(f"PUSH_CONST {_num(expr)}")
+        return
+    if expr.op == "var":
+        lines.append(f"LOAD_GLOBAL {_quoted(expr.name)}")
+        return
+    if expr.op in ("y", "o"):
+        # Cortocircuito (AND/OR de la VM evaluan ambos lados):
+        # permite `i < n y spikes(i) > 0`.
+        stop_on_true = expr.op == "o"
+        exits = []
+        for arg in expr.args:
+            _emit_expr(lines, arg)
+            if stop_on_true:
+                lines.append("NOT")
+            exits.append(_jump(lines, "JUMP_IF_FALSE"))
+        lines.append(f"PUSH_CONST {0.0 if stop_on_true else 1.0}")
+        end = _jump(lines, "JUMP")
+        for pos in exits:
+            _land(lines, pos)
+        lines.append(f"PUSH_CONST {1.0 if stop_on_true else 0.0}")
+        _land(lines, end)
+        return
+    for arg in expr.args:
+        _emit_expr(lines, arg)
+    if expr.op == "neg":
+        lines.append("NEG")
+    elif expr.op == "no":
+        lines.append("NOT")
+    elif expr.op in _BINARY_OPS:
+        lines.append(_BINARY_OPS[expr.op])
+    elif expr.name == "recuperar":
+        lines.append(f"MEM_RECALL {_quoted(expr.text)}")
+    elif expr.name in _NATIVES:
+        lines.append(f"NATIVE_CALL {_NATIVES[expr.name]} {len(expr.args)}")
+    else:
+        lines.append({"spikes": "SPIKES", "voltaje": "VOLTAGE",
+                      "leer_entrada": "INPUT"}[expr.name])
+
+
+def _emit_for(lines, stmt, depth):
+    """`para`: contador y fin viven en locales, asi que reasignar la
+    variable dentro del bloque no altera las vueltas."""
+    i, stop = 2 * depth, 2 * depth + 1
+    if stop >= _VM_LOCALS:
+        raise ValueError(
+            f"VM: demasiados `para` anidados (maximo {_VM_LOCALS // 2})")
+    _emit_expr(lines, stmt.value)
+    _emit_expr(lines, stmt.value2)
+    lines.append(f"STORE {stop}")
+    lines.append(f"STORE {i}")
+    start = len(lines)
+    lines.append(f"LOAD {i}")
+    lines.append(f"LOAD {stop}")
+    lines.append("LT" if stmt.step > 0 else "GT")
+    end = _jump(lines, "JUMP_IF_FALSE")
+    lines.append(f"LOAD {i}")
+    lines.append(f"STORE_GLOBAL {_quoted(stmt.text)}")
+    _emit_body(lines, stmt.block, depth + 1)
+    lines.append(f"LOAD {i}")
+    lines.append(f"PUSH_CONST {_num(stmt.step)}")
+    lines.append("ADD")
+    lines.append(f"STORE {i}")
+    lines.append(f"JUMP {start}")
+    _land(lines, end)
+
+
+def _emit_body(lines, statements, depth=0):
+    """Emite las sentencias del cuerpo (pensar/recordar/...) tras construir.
+
+    Cada sentencia deja la pila como estaba (los bucles dependen de ello).
+    depth: numero de `para` que la envuelven.
+    """
     for stmt in statements:
         kind = stmt.kind
         if kind == "pensar":
-            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            _emit_expr(lines, stmt.value)
             lines.append("TICK")
         elif kind == "excitar":
-            lines.append(f"PUSH_CONST {_num(stmt.value)}")
-            lines.append(f"PUSH_CONST {_num(stmt.value2)}")
+            _emit_expr(lines, stmt.value)
+            _emit_expr(lines, stmt.value2)
             lines.append("EXCITE")
         elif kind == "spikes":
-            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            _emit_expr(lines, stmt.value)
             lines.append("SPIKES")
             lines.append("PRINT")
         elif kind == "recordar":
-            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            _emit_expr(lines, stmt.value)
             if stmt.tipo is None:
                 lines.append(f"MEM_STORE {_quoted(stmt.text)}")
             else:
@@ -351,7 +446,7 @@ def _emit_body(lines, statements):
                 lines.append(f"MEM_REPLAY {_num(stmt.value)}")
             lines.append("POP")
         elif kind == "olvidar":
-            lines.append(f"PUSH_CONST {_num(stmt.value)}")
+            _emit_expr(lines, stmt.value)
             lines.append("MEM_FORGET_ID")
             lines.append("POP")
         elif kind == "consolidar":
@@ -371,8 +466,35 @@ def _emit_body(lines, statements):
             lines.append("POP")
         elif kind == "en_transaccion":
             lines.append("TX_BEGIN")
-            _emit_body(lines, stmt.block)
+            _emit_body(lines, stmt.block, depth)
             lines.append("TX_COMMIT")
+        elif kind == "asignar":
+            _emit_expr(lines, stmt.value)
+            lines.append(f"STORE_GLOBAL {_quoted(stmt.text)}")
+        elif kind == "imprimir":
+            for arg in stmt.args:
+                _emit_expr(lines, arg)
+                lines.append("PRINT")
+        elif kind == "si":
+            _emit_expr(lines, stmt.value)
+            skip = _jump(lines, "JUMP_IF_FALSE")
+            _emit_body(lines, stmt.block, depth)
+            if stmt.orelse:
+                end = _jump(lines, "JUMP")
+                _land(lines, skip)
+                _emit_body(lines, stmt.orelse, depth)
+                _land(lines, end)
+            else:
+                _land(lines, skip)
+        elif kind == "mientras":
+            start = len(lines)
+            _emit_expr(lines, stmt.value)
+            end = _jump(lines, "JUMP_IF_FALSE")
+            _emit_body(lines, stmt.block, depth)
+            lines.append(f"JUMP {start}")
+            _land(lines, end)
+        elif kind == "para":
+            _emit_for(lines, stmt, depth)
         else:  # pragma: no cover - el parser solo produce estos kinds
             raise ValueError(f"VM: sentencia no soportada: {kind}")
 

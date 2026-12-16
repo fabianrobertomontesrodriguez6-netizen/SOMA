@@ -1,10 +1,28 @@
 # Ejemplos
 
-Los programas `.soma` llegan en la Fase 3, cuando exista lexer + parser + codegen C.
+Ejecutar desde la raíz del repo, tras `make`.
 
-Por ahora, los ejemplos ejecutables son los del runtime:
+## Programas `.soma`
+
+| Archivo | Qué muestra |
+|---|---|
+| `example1_neuron.soma`, `neuron_example.soma` | Una neurona LIF |
+| `example2_neuron_izhikevich.soma` | Una neurona Izhikevich |
+| `example_adex.soma`, `example_hh.soma`, `example_multi.soma` | AdEx, Hodgkin-Huxley y bicompartimental |
+| `example3_two_basic.soma`, `example4_two_chemical.soma` | Par de neuronas con sinapsis básica o química |
+| `example5_network.soma` | Red de tres neuronas |
+| `vm_body_demo.soma` | Cuerpo con memoria, sesión y snapshot (solo `vmrun`) |
+| `vm_aprende_demo.soma` | Bucle que ajusta la corriente hasta lograr un objetivo de disparo (solo `vmrun`) |
 
 ```sh
-./build/soma_sim lif --out run.csv
-./build/soma_sim izh --i-ext 10 --duration 200 --out run_izh.csv
+python3 -m src.soma run   examples/example1_neuron.soma     # vía C, escribe run.csv
+python3 -m src.soma vmrun examples/vm_aprende_demo.soma     # vía VM -> 260 (pA) y 11 (intentos)
+```
+
+## Ensamblador de la VM
+
+Los `vm_*.txt` son programas de bajo nivel:
+
+```sh
+./build/soma_sim vm examples/vm_demo.txt
 ```

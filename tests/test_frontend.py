@@ -626,5 +626,164 @@ class TestVmCodegen(unittest.TestCase):
         self.assertGreater(int(post_spikes), 0)
 
 
+class TestBodyControl(unittest.TestCase):
+    """Variables, expresiones y control de flujo del cuerpo (via VM)."""
+
+    HEAD = "neuron LIF { i_ext: 250pA }\nlaunch { dt 0.1 }\n"
+
+    def run_body(self, body, stdin="", db=False):
+        with tempfile.TemporaryDirectory(prefix="soma_body_") as tmp:
+            path = Path(tmp) / "p.soma"
+            path.write_text(self.HEAD + body, encoding="utf-8")
+            args = [sys.executable, "-m", "src.soma", "vmrun", str(path)]
+            if db:
+                args.append(str(Path(tmp) / "b.db"))
+            return subprocess.run(args, capture_output=True, text=True,
+                                  input=stdin, cwd=ROOT, timeout=120)
+
+    def assertPrints(self, body, expected, **kw):
+        r = self.run_body(body, **kw)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([float(x) for x in r.stdout.split()], expected, body)
+
+    def assertRejected(self, body, message):
+        with self.assertRaises(Exception) as ctx:
+            parse_soma(self.HEAD + body)
+        self.assertIn(message, str(ctx.exception))
+        self.assertRegex(str(ctx.exception), r"l[1-9]\d*:c\d+")
+
+    def test_expressions(self):
+        cases = {
+            "1 + 2 * 3": 7, "(1 + 2) * 3": 9, "10 - 2 - 3": 5,
+            "5 -2": 3, "5-2": 3, "5 - -2": 7, "5 -2*2": 1, "2 * -3": -6,
+            "-2 ** 2": -4, "2 ** 3 ** 2": 512, "2 ** -1": 0.5,
+            "7 % 4": 3, "9 / 2": 4.5, "-(3)": -3,
+            "1 < 2 == verdadero": 1, "3 <= 2": 0, "3 != 2": 1,
+            "no 0": 1, "no falso y 0": 0, "1 o 0 y 0": 1, "0 o 5": 1,
+            "2 y 3": 1, "max(2, min(9, 4))": 4, "abs(-3) + sqrt(16)": 7,
+        }
+        body = "\n".join(f"imprimir({e})" for e in cases)
+        self.assertPrints(body, [float(v) for v in cases.values()])
+
+    def test_minus_glued_to_variable(self):
+        self.assertPrints("x = 5\nimprimir(x-1, x -1, x - 1, -x)",
+                          [4, 4, 4, -5])
+
+    def test_short_circuit_skips_right_side(self):
+        # spikes(9) fallaria por indice fuera de rango si se evaluara.
+        self.assertPrints(
+            "imprimir(0 y spikes(9))\nimprimir(1 o spikes(9))", [0, 1])
+
+    def test_if_else_chain(self):
+        self.assertPrints("""
+para i en rango(3) {
+    si i == 0 { imprimir(10) } sino si i == 1 { imprimir(11) }
+    sino { imprimir(12) }
+}
+si 0 { imprimir(99) }
+imprimir(1)""", [10, 11, 12, 1])
+
+    def test_while_and_comments(self):
+        self.assertPrints("""
+# imprimir(99)
+var n = 3  # cuenta atras
+mientras n > 0 { imprimir(n) n = n - 1 }
+mientras falso { imprimir(99) }""", [3, 2, 1])
+
+    def test_for_ranges(self):
+        self.assertPrints("para i en rango(2, 5) { imprimir(i) }", [2, 3, 4])
+        self.assertPrints("para i en rango(5, 0, -2) { imprimir(i) }",
+                          [5, 3, 1])
+        self.assertPrints("para i en rango(0) { imprimir(i) }\nimprimir(7)",
+                          [7])
+        # Anidados, y reasignar la variable no altera las vueltas.
+        self.assertPrints("""
+para i en rango(2) {
+    para j en rango(2) { imprimir(i * 10 + j) j = 50 }
+}""", [0, 1, 10, 11])
+
+    def test_loop_matches_single_tick(self):
+        one = self.run_body("pensar 1000\nimprimir(spikes(0), voltaje(0))")
+        many = self.run_body("para i en rango(1000) { pensar 1 }\n"
+                             "imprimir(spikes(0), voltaje(0))")
+        self.assertEqual(one.returncode, 0, one.stderr)
+        self.assertEqual(one.stdout, many.stdout)
+        self.assertEqual(one.stdout.split()[0], "4")
+
+    def test_statements_keep_stack_balanced(self):
+        # La pila de la VM tiene 256 huecos: un resto por vuelta desborda.
+        r = self.run_body("""
+para i en rango(300) {
+    excitar 0 con 0
+    si i % 2 { pensar 1 } sino { x = i }
+    en_transaccion { recordar "a" como semantica saliencia = i / 300 }
+    recuperar "a"
+    recuperar "a" limite = 1
+    recuperar_hibrido "a" limite = 1
+    replay
+    consolidar
+    olvidar 999999
+    guardar "b"
+    cargar "b"
+    abrir_sesion "b"
+    cerrar_sesion
+}
+imprimir(12345)""", db=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split()[-1], "12345")
+
+    def test_memory_and_input_in_expressions(self):
+        self.assertPrints("""
+n = leer_entrada()
+recordar "dato" saliencia = n / 10
+si recuperar("dato") > 0.5 { imprimir(recuperar("dato")) }
+imprimir(recuperar("nada"))""", [0.7, -1], stdin="7\n")
+
+    def test_excitar_forms(self):
+        for stmt in ("excitar 0 -50", "excitar 0 con -50",
+                     "excitar 1 - 1 con -50"):
+            body = parse_soma(self.HEAD + stmt).body
+            self.assertEqual(len(body), 1, stmt)
+            self.assertEqual(body[0].value2, -50.0, stmt)
+
+    def test_errors_have_position(self):
+        self.assertRejected("mientra 1 { pensar 1 }", "desconocida: mientra")
+        self.assertRejected("imprimir(x)", "variable no definida: x")
+        self.assertRejected("x = x + 1", "variable no definida: x")
+        self.assertRejected("si = 3", "expresion")
+        self.assertRejected("var limite = 3", "reservado")
+        self.assertRejected("imprimir(foo(1))", "funcion desconocida: foo")
+        self.assertRejected("imprimir(min(1))", "min espera 2")
+        self.assertRejected("para i en rango(0, 5, 0) { }", "paso de rango")
+        self.assertRejected("x = 3 & 2", "desconocida: &")
+        self.assertRejected("si 1 { neuron LIF { } }", "dentro de si")
+        self.assertRejected('imprimir("hola")', "expresion")
+        self.assertRejected("x = 1 +\nvar y2 = 3", "expresion")
+
+    def test_truncated_program_is_a_syntax_error(self):
+        from src.soma.parser import SyntaxError as SomaSyntaxError
+        for body in ("si 1 {", "x =", "imprimir(", "para i", "var",
+                     "imprimir(1", "para i en", "excitar 0", "pensar",
+                     "excitar", "imprimir", "para i en rango"):
+            with self.assertRaises(SomaSyntaxError, msg=body):
+                parse_soma(self.HEAD + body)
+
+    def test_too_many_nested_for_rejected(self):
+        from src.soma.vm_codegen import soma_vm_text
+        body = "para i en rango(1) { " * 17 + "}" * 17
+        with self.assertRaises(ValueError):
+            soma_vm_text(self.HEAD + body)
+
+    def test_control_flow_rejected_in_c_path(self):
+        from src.soma.codegen_c import soma_code
+        with self.assertRaises(ValueError):
+            soma_code(self.HEAD + "x = 1", output_file=os.devnull)
+
+    def test_learning_demo(self):
+        r, _ = run_soma_cli("vmrun", str(EXAMPLES / "vm_aprende_demo.soma"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.split(), ["260", "11"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

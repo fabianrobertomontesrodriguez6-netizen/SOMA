@@ -1,31 +1,114 @@
-# CLAUDE.md — estado y pendientes de Soma
+# CLAUDE.md
 
-Documento de traspaso: qué hay, qué quedó a medias y qué falta. Actualizado
-al cerrar la ola de tablas del prototipo literales + vec0 (suite y ASan en
-verde; ver «Ola cerrada» abajo).
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Primera mitad: cómo trabajar en el repo (comandos y arquitectura). Segunda
+mitad: traspaso (qué hay commiteado, qué falta y decisiones tomadas).
 
 ## Proyecto
 
-Soma: lenguaje de simulación neuronal. Frontend Python (`src/soma/`: lexer,
-parser, codegen C, compilador a VM) + runtime C11 (`src/runtime/`:
-`neuron.c/h`, `synapse.c/h`, `sim.c/h`, `vm.c/h`, `main.c`).
-Dos vías: `soma run` (compila a C y ejecuta) y `soma vmrun` (bytecode VM
-con memoria SQLite). Tests: `make test` (C + CLI + frontend). Docs de
-proyecto en `../Documentos` (repo **INFORMES-DOCUMENTACION**, rama
-`documentacion-soma`); código en https://github.com/fabianrobertomontesrodriguez6-netizen/SOMA.
+Soma: lenguaje de simulación neuronal. Frontend Python sin dependencias
+(`src/soma/`) + runtime C11 (`src/runtime/`). Docs de proyecto (tesis,
+informes) en `../Documentos` (repo **INFORMES-DOCUMENTACION**, rama
+`documentacion-soma`); código en
+https://github.com/fabianrobertomontesrodriguez6-netizen/SOMA.
+Código, comentarios, mensajes de error y docs van en español.
 
-Comandos útiles:
+## Comandos
 
 ```sh
-make test            # suite completa (C, CLI, 43 frontend) — debe estar verde
-make build/soma_sim  # solo el runtime
-/tmp/opencode/neuron-venv/bin/python benchmarks/bench_neuron.py  # validación NEURON
-python3 benchmarks/bench_recovery_inprocess.py  # p95 recuperación in-process
+make                 # compila build/soma_sim
+make test            # suite completa (C + CLI + frontend, <1 min) — debe estar verde
+make bench           # benchmarks de red y comparativa
+
+# Un solo test de frontend (unittest; Clase.metodo)
+python3 tests/test_frontend.py TestVmCodegen.test_vmrun_variable_dt
+# Una sola suite C (no hay filtro por test: main() los llama a todos)
+make build/test_vm && ./build/test_vm      # idem test_neuron, test_synapse
+bash tests/test_cli.sh                     # requiere build/soma_sim
+
+# Frontend sin instalar (desde la raíz)
+python3 -m src.soma check|run|vmrun examples/example1_neuron.soma [db]   # db solo en vmrun
+# Runtime directo: ensamblador de la VM
+./build/soma_sim vm examples/vm_demo.txt [db]
+
+# ASan/UBSan (los targets no dependen de CFLAGS: limpiar antes y después)
+make clean && make test CFLAGS="-std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined"
 ```
 
-NEURON 9.0.2 está instalado en un venv aislado (`uv venv
-/tmp/opencode/neuron-venv` + `uv pip install neuron`); el pip del sistema
-está bloqueado por PEP 668, no tocarlo.
+- No hay linter: el C compila con `-Wall -Wextra -Werror`.
+- `soma run` recompila `neuron.c`/`synapse.c`/`sim.c` con `gcc` en cada
+  ejecución; `soma vmrun` usa `build/soma_sim`, así que tras tocar el
+  runtime hay que hacer `make` o se prueba un binario viejo.
+- `make install` copia `soma_sim` a `~/.local/bin`: esa copia también se
+  queda vieja; el `soma` instalado sí apunta a este repo.
+- Las salidas (`run.csv`…) se escriben en el directorio actual.
+- Validación NEURON: `.venv/bin/python benchmarks/bench_neuron.py`. El
+  venv `.venv/` (NEURON 9.0.2) no se versiona; la cabecera del script trae
+  los comandos para recrearlo. El pip del sistema está bloqueado por
+  PEP 668, no tocarlo.
+- p95 de recuperación: `python3 benchmarks/bench_recovery_inprocess.py`.
+
+## Arquitectura
+
+Un `.soma` pasa por `lexer.py` → `parser.py` → AST (`ast_nodes.Program`:
+neurons, synapses, networks, launch, body) y ahí se bifurca:
+
+- **Vía C (`soma run`)**: `codegen_c.py` emite un `main()` que rellena una
+  config (`PairConfig`, `NetworkConfig`…) y llama a `sim_run_*` de `sim.c`.
+  No genera ecuaciones: la dinámica vive en el runtime. Solo acepta 1
+  neurona, 2 neuronas + 1 sinapsis o una `network`. Rechaza el cuerpo.
+- **Vía VM (`soma vmrun`)**: `vm_codegen.py` emite ensamblador de texto, que
+  `vm_load_text` convierte en `VmInstr` y `vm_run` ejecuta. Única vía con
+  cuerpo (memoria, sesiones, scripts) y SQLite. Redes `.soma` de ≤64
+  neuronas, solo LIF y solo Euler; sin ruido, adaptación ni `event_driven`.
+
+**Cuerpo del lenguaje.** La sintaxis sigue la gramática de la tesis
+(`../Documentos/TESIS.md`, apéndice A): consultarla antes de añadir
+construcciones. El parser produce `Expr` (las constantes quedan como
+`float`) y `_emit_body` las compila a saltos con **destinos absolutos**:
+`lines` debe tener una instrucción por elemento, sin insertar nada delante
+después. Cada sentencia debe dejar la pila como estaba, o los bucles la
+desbordan (`test_statements_keep_stack_balanced`).
+
+Lo que una vía no soporta se rechaza con `ValueError` explícito, nunca se
+ignora en silencio; hay tests de esos rechazos.
+
+**Equivalencia C↔VM (invariante principal).** `vm_codegen.py` replica en
+Python la generación de red de `sim_run_network`: el RNG xorshift64*, el
+orden exacto en que se consume, las topologías, la heterogeneidad y el
+reparto de inhibidoras. La VM tiene además su propio bucle de paso
+(`vm_do_tick`). Cambiar la generación o la dinámica en `sim.c` obliga a
+cambiar su espejo; lo fijan los tests `test_vmrun_network_*`.
+
+**Runtime.** `neuron.c` (modelos) y `synapse.c` (sinapsis, plasticidad) son
+las ecuaciones por paso, compartidas por ambas vías. `sim.c` son los bucles
+(neurona, par, red en CSR) y el kernel de eventos. `main.c` es el CLI.
+Unidades: ms, mV, pA, MΩ, nS (HH usa µA/cm²).
+
+**`vm.c`** reúne intérprete, memoria y persistencia:
+
+- Esquema y migraciones corren al abrir la DB (`vm_create_internal`). El
+  orden importa: ALTER → migraciones literales → backfills.
+- Declara a mano los prototipos de SQLite y enlaza con
+  `-l:libsqlite3.so.0` porque falta el paquete `-dev`: no incluir
+  `sqlite3.h`; una función nueva de SQLite se declara al principio.
+- `RUN_SCRIPT` lanza el propio binario como hijo (`vm-sandbox-child`) con
+  límites de CPU/memoria y la DB en solo lectura.
+- Entorno: `SOMA_VEC0_PATH` (extensión vec0), `SOMA_EMBED_CMD` (embedder:
+  texto por stdin, 64 floats por stdout; si falla, hashing interno),
+  `SOMA_AUTHOR` (procedencia de scripts), `SOMA_SIM_BIN` (binario del
+  sandbox cuando el proceso no es `soma_sim`).
+
+**Añadir un opcode** toca: enum y comentario de semántica en `vm.h`, `case`
+en `vm_run`, tabla de nombres del ensamblador al final de `vm.c` (y
+`vm_load_text` si lleva operando), `_emit_body` en `vm_codegen.py` si se
+expone en el lenguaje, y tests.
+
+**Documentación**: `docs/LENGUAJE.md` es la guía viva; su §16 indica qué
+tabla actualizar al añadir parámetros, sentencias, opcodes o subcomandos. El
+README conserva texto de fases antiguas (p. ej. «Python será necesario a
+partir de la Fase 3»): fiarse del código y de esa guía.
 
 ## Estado commiteado (HEAD en origin)
 
@@ -59,6 +142,20 @@ está bloqueado por PEP 668, no tocarlo.
   sqlite-vec (`extensions/vec0.so`, tabla `engram_vec`, KNN en la
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
+
+## Ola: control de flujo en el cuerpo (2026-12-16)
+
+`.soma` tiene variables (`[var] x = …`), expresiones, `si`/`sino`,
+`mientras`, `para … en rango(…)`, `imprimir(…)`, `leer_entrada()` y
+comentarios `#`, solo por la vía VM y sin opcodes nuevos. Tests en
+`TestBodyControl`; demo en `examples/vm_aprende_demo.soma`.
+
+- Cambio de conducta: una palabra desconocida en el nivel superior es un
+  error (antes se saltaba, y `mientra c { … }` ejecutaba el bloque).
+  Dentro de los bloques declarativos aún se ignora.
+- Falta de la gramática de la tesis: `fn`/`retorna` (la VM ya tiene
+  CALL/RETURN y locales), listas y diccionarios, y variables y salida de
+  texto (la VM no tiene valores de texto ni opcode para imprimirlos).
 
 ## Ola cerrada: prototipo literal + vec0
 
@@ -118,8 +215,8 @@ diff antes de commitearlo; `make test` no lo necesita.
   **voz como interfaz** (escuchar por micrófono y hablar, vía STT/TTS
   externos como primitivas del lenguaje) en vez de que generar tokens
   sea el fin. Requiere antes que el lenguaje tenga casi todo el
-  stack: bucles y variables en el frontend de cuerpo, E/S de voz/
-  texto en el lenguaje, tareas de aprendizaje con recompensa
+  stack: funciones y colecciones en el frontend de cuerpo (bucles y
+  variables ya están), E/S de voz/texto en el lenguaje, tareas de aprendizaje con recompensa
   expresables en `.soma`, y sinaptogénesis (altas estructurales).
   Un prototipo reservoir+Python se descartó por no cumplir esto.
   Nombre del objetivo: **AGI** (en el sentido funcional de arriba:
