@@ -37,6 +37,8 @@ make clean && make test CFLAGS="-std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize
 ```
 
 - No hay linter: el C compila con `-Wall -Wextra -Werror`.
+- GitHub ejecuta `make test` y la pasada ASan/UBSan en cada subida
+  (`.github/workflows/tests.yml`). Ver el resultado: `gh run list`.
 - `soma run` recompila `neuron.c`/`synapse.c`/`sim.c` con `gcc` en cada
   ejecución; `soma vmrun` usa `build/soma_sim`, así que tras tocar el
   runtime hay que hacer `make` o se prueba un binario viejo.

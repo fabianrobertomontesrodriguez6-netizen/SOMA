@@ -1,0 +1,45 @@
+# Suite completa en cada subida a cualquier rama y en los pull requests que
+# llegan de copias (fork) del repositorio. Es lo mismo que `make test`.
+name: Tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    # Las ramas propias ya se comprueban al subirlas.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    name: ${{ matrix.nombre }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nombre: make test
+            cflags: -std=c11 -O2 -Wall -Wextra -Werror
+          - nombre: ASan y UBSan
+            cflags: -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # El Python del sistema: su sqlite3 puede cargar extensions/vec0.so.
+      - name: Versiones
+        run: |
+          cc --version | head -1
+          /usr/bin/python3 -c "import sqlite3, sys; print(sys.version); print('SQLite', sqlite3.sqlite_version)"
+          ls -l /usr/lib/x86_64-linux-gnu/libsqlite3.so.0
+      - name: Suite
+        env:
+          CFLAGS_SUITE: ${{ matrix.cflags }}
+        run: PATH="/usr/bin:$PATH" make test CFLAGS="$CFLAGS_SUITE"
