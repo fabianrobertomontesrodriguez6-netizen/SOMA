@@ -252,6 +252,72 @@ static void test_forget_consolidate_and_scripts(void)
     unlink(tmpl);
 }
 
+/* Textos como valores: pila, locales, globales, recolector y limites. */
+static void test_vm_texts(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    double top = 0.0;
+    const char *text;
+
+    CHECK(run_text(vm,
+        "PUSH_TEXT \"a \\\"b\\\" # \\n\\t\\\\\" # comentario\nHALT\n") == 0);
+    text = vm_stack_top_text(vm);
+    CHECK(text != NULL && strcmp(text, "a \"b\" # \n\t\\") == 0);
+    CHECK(vm_stack_top(vm, &top) == -1); /* no es un numero */
+
+    /* DUP, SWAP, locales y globales conservan el texto. */
+    CHECK(run_text(vm,
+        "PUSH_TEXT \"x\"\nSTORE 3\nPUSH_TEXT \"y\"\nSTORE_GLOBAL \"g\"\n"
+        "LOAD 3\nLOAD_GLOBAL \"g\"\nSWAP\nADD\nDUP\nADD\nHALT\n") == 0);
+    text = vm_stack_top_text(vm);
+    CHECK(text != NULL && strcmp(text, "yxyx") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 1\nHALT\n") == 0);
+    CHECK(vm_stack_top_text(vm) == NULL);
+
+    /* Una operacion numerica rechaza un texto. */
+    CHECK(run_text(vm, "PUSH_TEXT \"1\"\nTICK\nHALT\n") == -1);
+    CHECK(strstr(vm_error(vm), "se esperaba un numero") != NULL);
+    CHECK(run_text(vm, "PUSH_TEXT \"1\"\nBUILD_VECTOR 1\nHALT\n") == -1);
+    CHECK(run_text(vm, "PUSH_TEXT \"1\"\nLOOP 0\nHALT\n") == -1);
+
+    /* Un NaN con la etiqueta de los textos no se convierte en uno. */
+    CHECK(run_text(vm,
+        "PUSH_CONST nan(0x4000000000000)\nPRINT\nHALT\n") == 0);
+    CHECK(run_text(vm, "PUSH_CONST nan(0x4000000000000)\nHALT\n") == 0);
+    CHECK(vm_stack_top_text(vm) == NULL);
+
+    /* Recolector: 200000 textos temporales; el vivo no cambia. */
+    CHECK(run_text(vm,
+        "PUSH_TEXT \"vivo\"\n"                    /* 0 */
+        "PUSH_CONST 200000\n"                     /* 1 */
+        "PUSH_TEXT \"temporal de relleno\"\nPOP\n" /* 2 */
+        "LOOP 2\nHALT\n") == 0);
+    text = vm_stack_top_text(vm);
+    CHECK(text != NULL && strcmp(text, "vivo") == 0);
+
+    /* Memoria con el texto en la pila; sin el, pila vacia o numero. */
+    CHECK(run_text(vm,
+        "PUSH_CONST 0.5\nPUSH_TEXT \"k=v\"\nMEM_STORE 1\n"
+        "PUSH_TEXT \"k=\"\nMEM_RECALL_TEXT\nHALT\n") == 0);
+    text = vm_stack_top_text(vm);
+    CHECK(text != NULL && strcmp(text, "k=v") == 0);
+    CHECK(run_text(vm, "PUSH_CONST 1\nMEM_RECALL\nHALT\n") == -1);
+    vm_destroy(vm);
+
+    VmInstr *code = NULL;
+    size_t len = 0;
+    const char *bad[] = {
+        "PUSH_TEXT\n", "PUSH_TEXT hola\n", "PUSH_TEXT \"a\n",
+        "PUSH_TEXT \"a\\q\"\n", "PUSH_TEXT \"a\\\n", "PUSH_TEXT \"a\" b\n",
+        "MEM_STORE gato\n", "MEM_LIST x\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        CHECK(vm_load_text(bad[i], &code, &len) == -1);
+    }
+}
+
 static void test_bad_program(void)
 {
     VmInstr *code = NULL;
@@ -1452,6 +1518,7 @@ int main(void)
     test_vm_engram_metadata();
     test_vm_literal_migration();
     test_vm_prototype_tables_migration();
+    test_vm_texts();
     test_bad_program();
 
     if (failures != 0) {

@@ -53,9 +53,9 @@ class Launch:
 
 @dataclass
 class Expr:
-    """Expresion numerica del cuerpo (las constantes sueltas son float).
+    """Expresion del cuerpo (las constantes numericas sueltas son float).
 
-    op: var (global, name) | local (name, slot) | neg | no | llamada (name, text) | y | o |
+    op: texto (constante, en text) | var (global, name) | local (name, slot) | neg | no | llamada (name) | y | o |
         + - * / % ** == != < <= > >=
     En llamada, `user` distingue las `fn` del programa de las internas.
     """
@@ -76,8 +76,9 @@ class BodyStatement:
           olvidar|consolidar|replay|guardar|cargar|abrir_sesion|
           cerrar_sesion|en_transaccion|ejecutar|
           asignar|si|mientras|para|imprimir|retorna|expresion
-    text: cadena entre comillas (recordar/recuperar/guardar/cargar/abrir_sesion)
-          o nombre de variable (asignar/para)
+    text: texto de recordar/recuperar* (str si es constante, Expr si no),
+          cadena literal (guardar/cargar/abrir_sesion/ejecutar) o nombre de
+          variable (asignar/para)
     value: valor principal (pasos, indice, cantidad, saliencia, id, condicion,
            inicio de para); float si es constante, Expr si no
     value2: valor secundario (cantidad en excitar, limite en recuperar,
@@ -90,7 +91,7 @@ class BodyStatement:
     tipo: tipo de engrama (solo recordar: episodica/semantica/...)
     """
     kind: str
-    text: Optional[str] = None
+    text: Any = None
     value: Any = None
     value2: Any = None
     step: float = 1.0

@@ -1,0 +1,38 @@
+# Dialogo con memoria: guarda lo que le cuentas y responde a las
+# preguntas con el recuerdo mas relacionado. Con una base de datos recuerda
+# entre ejecuciones: soma vmrun examples/vm_dialogo_demo.soma memoria.db
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+# Cada frase estimula a la neurona segun su longitud; los spikes que
+# provoca deciden lo importante que es el recuerdo (entre 0.1 y 1).
+fn atencion(frase: texto) {
+    estimulo = 150 + 5 * longitud(frase)
+    antes = spikes(0)
+    excitar 0 con estimulo
+    pensar 1000
+    excitar 0 con -estimulo
+    retorna min(1, max(0.1, (spikes(0) - antes) / 10))
+}
+
+fn responder(pregunta: texto) {
+    recuerdo = recuperar_similar(pregunta)
+    si recuerdo == "" { retorna "No recuerdo nada sobre eso." }
+    retorna "Recuerdo esto: " + recuerdo
+}
+
+imprimir("Cuentame algo, o pregunta con '?'. Escribe adios para salir.")
+seguir = verdadero
+mientras seguir y hay_entrada() {
+    frase = leer_texto()
+    si minusculas(frase) == "adios" {
+        seguir = falso
+    } sino si contiene(frase, "?") {
+        imprimir(responder(frase))
+    } sino si frase != "" {
+        importancia = atencion(frase)
+        recordar frase como episodica saliencia = importancia
+        imprimir("Guardado con importancia " + texto(importancia) + ".")
+    }
+}
+imprimir("Hasta luego.")

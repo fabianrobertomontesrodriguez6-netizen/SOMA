@@ -93,22 +93,26 @@ class Parser:
     }
 
     # Funciones utilizables en expresiones: nombre -> numero de argumentos.
-    # `recuperar` es aparte: su argumento es una cadena.
     FUNCTIONS = {
         "spikes": 1, "voltaje": 1, "leer_entrada": 0,
         "sin": 1, "cos": 1, "sqrt": 1, "exp": 1, "log": 1, "abs": 1,
         "min": 2, "max": 2,
+        "leer_texto": 0, "hay_entrada": 0,
+        "texto": 1, "numero": 1, "es_numero": 1,
+        "longitud": 1, "contiene": 2, "minusculas": 1,
+        "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 
-    # Nombres que no pueden ser variables.
-    RESERVED = BODY_KEYWORDS | set(FUNCTIONS) | {
+    # Nombres que no pueden ser variables. Las funciones si pueden (`texto`,
+    # `numero`...): una llamada se distingue por el parentesis.
+    RESERVED = BODY_KEYWORDS | {
         "sino", "en", "con", "como", "saliencia", "limite", "rango",
         "y", "o", "no", "verdadero", "falso", "fn", "nulo",
     }
 
-    # Anotaciones de parametro admitidas. La VM solo tiene numeros (double):
-    # documentan la intencion y no se comprueban.
-    PARAM_TYPES = {"entero", "decimal", "booleano"}
+    # Anotaciones de parametro admitidas: documentan la intencion y no se
+    # comprueban (el tipado es dinamico).
+    PARAM_TYPES = {"entero", "decimal", "booleano", "texto"}
 
     MAX_LOCALS = 32  # VM_LOCALS_PER_FRAME
 
@@ -463,12 +467,40 @@ class Parser:
     # Sentencias del cuerpo: pensar/recordar/recuperar/... (ver TESIS §4.5)
     # ------------------------------------------------------------------
 
+    ESCAPES = {"n": "\n", "t": "\t", '"': '"', "\\": "\\"}
+
     def _parse_string_value(self):
-        tok = self._expect("STRING")
-        raw = tok.value
-        if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
-            return raw[1:-1]
-        return raw
+        tok = self._peek()
+        if tok is not None and tok.type == "UNKNOWN" and tok.value == '"':
+            raise SyntaxError("texto sin cerrar: falta la comilla final",
+                              tok.line, tok.column)
+        tok = self._expect("STRING", "se esperaba un texto entre comillas")
+        raw = tok.value[1:-1]
+        out = []
+        i = 0
+        while i < len(raw):
+            if raw[i] == "\\":
+                code = raw[i + 1]
+                if code not in self.ESCAPES:
+                    raise SyntaxError(
+                        f"escape no valido en el texto: \\{code} "
+                        "(para una barra escribe \\\\)",
+                        tok.line, tok.column + 1 + i)
+                out.append(self.ESCAPES[code])
+                i += 2
+            else:
+                out.append(raw[i])
+                i += 1
+        return "".join(out)
+
+    def _parse_text_expr(self):
+        """Expresion usada como texto: str si es constante, Expr si no."""
+        at = self._position()
+        expr = self._parse_expr()
+        if isinstance(expr, float):
+            raise SyntaxError("se esperaba un texto, recibido un numero",
+                              *(at or (0, 0)))
+        return expr.text if expr.op == "texto" else expr
 
     def _parse_number_value(self):
         val = self._expect_number()
@@ -586,6 +618,10 @@ class Parser:
                               last.line, last.column)
         if tok.type == "NUMBER":
             return self._parse_number_value()
+        if tok.type == "STRING" or (tok.type == "UNKNOWN"
+                                    and tok.value == '"'):
+            return Expr("texto", text=self._parse_string_value(),
+                        pos=(tok.line, tok.column))
         if tok.type == "LPAREN":
             self._consume("LPAREN")
             inner = self._parse_expr()
@@ -622,11 +658,6 @@ class Parser:
     def _parse_call(self, tok):
         name = tok.value
         at = (tok.line, tok.column)
-        if name == "recuperar":
-            self._consume("LPAREN")
-            text = self._parse_string_value()
-            self._expect("RPAREN", "se esperaba ')'")
-            return Expr("llamada", name=name, text=text, pos=at)
         if name in self.RESERVED and name not in self.FUNCTIONS:
             raise SyntaxError(f"se esperaba una expresion, recibido {name}",
                               tok.line, tok.column)
@@ -706,7 +737,8 @@ class Parser:
         """Lee `fn nombre(params)` y salta el cuerpo, que se lee al final."""
         self._consume("IDENT")
         tok = self._peek() or self.tokens[-1]
-        if tok.type != "IDENT" or tok.value in self.RESERVED:
+        if (tok.type != "IDENT" or tok.value in self.RESERVED
+                or tok.value in self.FUNCTIONS):
             raise SyntaxError(f"nombre de funcion no valido: {tok.value}",
                               tok.line, tok.column)
         self._expect("IDENT", "se esperaba el nombre de la funcion")
@@ -751,7 +783,8 @@ class Parser:
             self._consume("EQ")
             at = self._peek() or tok
             default = self._parse_expr()
-            if not isinstance(default, float):
+            if not (isinstance(default, float)
+                    or (isinstance(default, Expr) and default.op == "texto")):
                 raise SyntaxError(
                     f"el valor por defecto de {name} debe ser una constante",
                     at.line, at.column)
@@ -968,7 +1001,7 @@ class Parser:
         if kw == "spikes":
             return BodyStatement(kind=kw, value=self._parse_expr())
         if kw == "recordar":
-            text = self._parse_string_value()
+            text = self._parse_text_expr()
             saliencia = 0.5
             tipo = None
             nxt = self._peek()
@@ -990,7 +1023,7 @@ class Parser:
                 saliencia = self._parse_expr()
             return BodyStatement(kind=kw, text=text, value=saliencia, tipo=tipo)
         if kw == "recuperar_hibrido":
-            text = self._parse_string_value()
+            text = self._parse_text_expr()
             limite = 5.0
             nxt = self._peek()
             if nxt is not None and nxt.type == "IDENT" and nxt.value == "limite":
@@ -1011,7 +1044,7 @@ class Parser:
                 limite = self._parse_number_value()
             return BodyStatement(kind=kw, value=limite)
         if kw == "recuperar":
-            text = self._parse_string_value()
+            text = self._parse_text_expr()
             limite = None
             nxt = self._peek()
             if nxt is not None and nxt.type == "IDENT" and nxt.value == "limite":

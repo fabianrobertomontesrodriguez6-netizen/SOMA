@@ -312,7 +312,10 @@ _BINARY_OPS = {
 }
 # Funciones nativas: indice de NATIVE_CALL (ver vm.h).
 _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
-            "min": 6, "max": 7}
+            "min": 6, "max": 7, "texto": 8, "numero": 9, "es_numero": 10,
+            "longitud": 11, "contiene": 12, "minusculas": 13}
+_RECALLS = {"recuperar": "MEM_RECALL", "recuperar_texto": "MEM_RECALL_TEXT",
+            "recuperar_similar": "MEM_RECALL_SIMILAR"}
 _VM_LOCALS = 32  # VM_LOCALS_PER_FRAME; cada `para` anidado usa dos
 _CALL_MARK = "CALL @"  # llamada a una fn pendiente de direccion
 
@@ -348,6 +351,27 @@ def _land(lines, pos):
     lines[pos] += f" {len(lines)}"
 
 
+def _text_operand(text):
+    """Cadena para PUSH_TEXT, el unico opcode con escapes."""
+    for char, code in (("\\", "\\\\"), ('"', '\\"'), ("\n", "\\n"),
+                       ("\t", "\\t"), ("\r", "\\r")):
+        text = text.replace(char, code)
+    return f'"{text}"'
+
+
+def _emit_text_op(lines, op, text, operand=""):
+    """Emite una operacion de memoria con su texto: en la instruccion si es
+    una constante simple, o por la pila si se calcula o lleva escapes."""
+    if isinstance(text, str) and not set(text) & set('"\n\r'):
+        lines.append(f"{op} {_quoted(text)}{operand}")
+        return
+    if isinstance(text, str):
+        lines.append(f"PUSH_TEXT {_text_operand(text)}")
+    else:
+        _emit_expr(lines, text)
+    lines.append(f"{op}{operand}")
+
+
 def _emit_expr(lines, expr):
     """Emite una expresion: deja exactamente un valor en la pila."""
     outer = lines.pos
@@ -363,6 +387,15 @@ def _emit_expr_code(lines, expr):
         return
     if expr.op == "var":
         lines.append(f"LOAD_GLOBAL {_quoted(expr.name)}")
+        return
+    if expr.op == "texto":
+        lines.append(f"PUSH_TEXT {_text_operand(expr.text)}")
+        return
+    if expr.op == "llamada" and expr.name in _RECALLS:
+        arg = expr.args[0]
+        constant = isinstance(arg, Expr) and arg.op == "texto"
+        _emit_text_op(lines, _RECALLS[expr.name],
+                      arg.text if constant else arg)
         return
     if expr.op == "local":
         lines.append(f"LOAD {expr.slot}")
@@ -395,13 +428,12 @@ def _emit_expr_code(lines, expr):
     elif expr.user:
         # La direccion se conoce al final: la resuelve _finish.
         lines.append(f"{_CALL_MARK}{expr.name}")
-    elif expr.name == "recuperar":
-        lines.append(f"MEM_RECALL {_quoted(expr.text)}")
     elif expr.name in _NATIVES:
         lines.append(f"NATIVE_CALL {_NATIVES[expr.name]} {len(expr.args)}")
     else:
         lines.append({"spikes": "SPIKES", "voltaje": "VOLTAGE",
-                      "leer_entrada": "INPUT"}[expr.name])
+                      "leer_entrada": "INPUT", "leer_texto": "INPUT_TEXT",
+                      "hay_entrada": "INPUT_READY"}[expr.name])
 
 
 def _emit_store(lines, stmt):
@@ -468,25 +500,25 @@ def _emit_statement(lines, stmt, free):
     elif kind == "recordar":
         _emit_expr(lines, stmt.value)
         if stmt.tipo is None:
-            lines.append(f"MEM_STORE {_quoted(stmt.text)}")
+            _emit_text_op(lines, "MEM_STORE", stmt.text)
         else:
             tipo_codes = {"episodica": 0, "semantica": 1,
                           "procedimental": 2, "asociativa": 3,
                           "identidad": 4, "emocional": 5}
             if stmt.tipo not in tipo_codes:
                 raise ValueError(f"tipo de engrama no valido: {stmt.tipo!r}")
-            lines.append(
-                f"MEM_STORE {_quoted(stmt.text)} {_num(float(tipo_codes[stmt.tipo]))}")
+            _emit_text_op(lines, "MEM_STORE", stmt.text,
+                          f" {_num(float(tipo_codes[stmt.tipo]))}")
     elif kind == "recuperar":
         if stmt.value2 is None:
-            lines.append(f"MEM_RECALL {_quoted(stmt.text)}")
+            _emit_text_op(lines, "MEM_RECALL", stmt.text)
         else:
-            lines.append(
-                f"MEM_LIST {_quoted(stmt.text)} {_num(stmt.value2)}")
+            _emit_text_op(lines, "MEM_LIST", stmt.text,
+                          f" {_num(stmt.value2)}")
         lines.append("PRINT")
     elif kind == "recuperar_hibrido":
-        lines.append(
-            f"MEM_RECALL_HYBRID {_quoted(stmt.text)} {_num(stmt.value2)}")
+        _emit_text_op(lines, "MEM_RECALL_HYBRID", stmt.text,
+                      f" {_num(stmt.value2)}")
         lines.append("PRINT")
     elif kind == "replay":
         if stmt.value is None:

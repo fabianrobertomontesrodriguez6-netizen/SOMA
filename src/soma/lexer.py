@@ -56,7 +56,7 @@ TOKEN_SPEC = [
     ("EQ",        r"="),
     ("LPAREN",    r"\("),
     ("RPAREN",    r"\)"),
-    ("STRING",    r'"[^"]*"'),
+    ("STRING",    r'"(?:[^"\\\n]|\\.)*"'),
     ("NEWLINE",   r"\n"),
     ("SKIP",      r"[ \t\r\ufeff]+"),
     # Cualquier otro caracter: el parser decide (en el cuerpo es un error).

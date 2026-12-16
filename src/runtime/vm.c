@@ -67,6 +67,10 @@ double sqlite3_column_double(sqlite3_stmt *stmt, int col);
 #define VM_MAX_COLLECTIONS 64
 #define VM_MAX_COLLECTION_ELEMS 4096
 #define VM_MAX_GLOBALS 128
+/* Textos: limite por texto y total vivo (tras recolectar). */
+#define VM_MAX_TEXT_LEN ((size_t)1 << 20)
+#define VM_MAX_TEXT_BYTES ((size_t)64 << 20)
+#define VM_TEXT_GC_MIN ((size_t)1 << 20)
 #define VM_CALL_MAX_DEPTH 64
 #define VM_LOCALS_PER_FRAME 32
 /* +1: el marco principal (profundidad 0) tambien tiene locales. */
@@ -86,6 +90,13 @@ typedef struct {
 typedef struct {
     long return_pc;
 } VmFrame;
+
+typedef struct {
+    char *data;      /* NULL = hueco libre */
+    size_t len;
+    long next_free;
+    int marked;
+} VmText;
 
 struct Vm {
     double stack[VM_STACK_MAX];
@@ -140,6 +151,13 @@ struct Vm {
     double global_values[VM_MAX_GLOBALS];
     int n_globals;
     int vec0_loaded;
+    /* Textos vivos; un valor los referencia por indice (vm_text_value). */
+    VmText *texts;
+    size_t n_texts;
+    size_t cap_texts;
+    long free_text;      /* primer hueco libre, -1 si no hay */
+    size_t text_bytes;
+    size_t text_gc_at;   /* al pasar de aqui se recolecta */
     VmFrame call_stack[VM_CALL_MAX_DEPTH];
     int call_depth;
     double locals[VM_MAX_LOCALS];
@@ -268,7 +286,8 @@ static int vm_set_global(Vm *vm, const char *name, double value)
     return 0;
 }
 
-/* Embedding determinista por hashing (v2): cada token suma +/-1 en un
+/* Embedding determinista por hashing (v3): cada palabra normalizada (ver
+ * vm_normalize_words; la v2 las partia en las letras con tilde) suma +/-1 en un
  * bucket de 64 dims segun FNV-1a, y cada trigrama de caracteres del
  * token suma +/-0.5 (robustez morfologica: gato~gatos). Sin dependencias
  * externas; sigue sin ser semantica de lenguaje natural — es el
@@ -277,7 +296,108 @@ static int vm_set_global(Vm *vm, const char *name, double value)
  * en engram_dims como indice invertido para la recuperacion en dos
  * etapas (§5.5): candidatos por indice, reordenamiento por score. */
 #define VM_EMB_DIM 64
-#define VM_EMB_ALGO_VERSION "2"
+#define VM_EMB_ALGO_VERSION "3"
+
+/* Minusculas en ASCII y en las letras latinas con tilde, dieresis o ene
+ * (U+00C0..U+00DE, dos bytes en UTF-8); el resto queda igual. */
+static void vm_lowercase(char *text)
+{
+    for (unsigned char *p = (unsigned char *)text; *p != '\0'; ++p) {
+        if (*p >= 'A' && *p <= 'Z') {
+            *p = (unsigned char)(*p + 32);
+        } else if (*p == 0xC3 && p[1] >= 0x80 && p[1] <= 0x9E &&
+                   p[1] != 0x97) { /* 0x97 es el signo de multiplicar */
+            p[1] = (unsigned char)(p[1] + 0x20);
+            ++p;
+        }
+    }
+}
+
+/* Copia sin distincion de mayusculas (ver vm_lowercase), o NULL. */
+static char *vm_fold_case(const char *text)
+{
+    size_t len = strlen(text);
+    char *copy = (char *)malloc(len + 1);
+    if (copy == NULL) return NULL;
+    memcpy(copy, text, len + 1);
+    vm_lowercase(copy);
+    return copy;
+}
+
+/* 1 si `text` contiene `folded` (ya pasado por vm_fold_case) sin distinguir
+ * mayusculas, 0 si no, -1 sin memoria. */
+static int vm_contains_folded(const char *text, const char *folded)
+{
+    char *copy = vm_fold_case(text);
+    if (copy == NULL) return -1;
+    int found = strstr(copy, folded) != NULL;
+    free(copy);
+    return found;
+}
+
+/* Byte que forma parte de una palabra en la salida de vm_normalize_words. */
+static int vm_is_word_byte(unsigned char c)
+{
+    return isalnum(c) || c >= 0x80;
+}
+
+/* Copia de `text` para comparar palabras: minusculas, sin tildes ni
+ * dieresis (la enye pasa a n, como en el indice FTS5) y con un espacio por
+ * cada signo, incluidos los de fuera de ASCII. Fuera del latin basico las
+ * letras quedan como estan. Memoria de malloc, o NULL. */
+static char *vm_normalize_words(const char *text)
+{
+    /* U+00C0..U+00DF; U+00E0..U+00FF son sus minusculas. '.' = se copia. */
+    static const char base[33] = "aaaaaa.ceeeeiiii.nooooo .uuuuy..";
+    static const unsigned char latin_words[] = { /* U+0080..U+00BF */
+        0xAA, 0xB2, 0xB3, 0xB5, 0xB9, 0xBA, 0xBC, 0xBD, 0xBE, 0
+    };
+    char *out = (char *)malloc(strlen(text) + 1);
+    if (out == NULL) return NULL;
+    size_t n = 0;
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p != '\0') {
+        unsigned char c = *p;
+        unsigned char next = p[1];
+        if (c < 0x80) {
+            out[n++] = isalnum(c) ? (char)tolower(c) : ' ';
+            p++;
+        } else if (c == 0xC2 && (next & 0xC0) == 0x80) {
+            if (strchr((const char *)latin_words, next) != NULL) {
+                out[n++] = (char)c;
+                out[n++] = (char)next;
+            } else {
+                out[n++] = ' ';
+            }
+            p += 2;
+        } else if (c == 0xC3 && (next & 0xC0) == 0x80) {
+            char plain = base[next & 0x1F];
+            if (next == 0xBF) plain = 'y'; /* y con dieresis */
+            if (plain == '.') {
+                out[n++] = (char)c;
+                /* 0x9F es la eszett, sin mayuscula en este bloque. */
+                out[n++] = (char)(next < 0x9F ? next + 0x20 : next);
+            } else {
+                out[n++] = plain;
+            }
+            p += 2;
+        } else if ((c == 0xCC && (next & 0xC0) == 0x80) ||
+                   (c == 0xCD && next >= 0x80 && next <= 0xAF)) {
+            p += 2; /* tilde suelta (texto descompuesto): no separa */
+        } else if ((c == 0xE2 && next >= 0x80 && next <= 0xAF) ||
+                   (c == 0xE3 && next == 0x80) ||
+                   (c == 0xF0 && next == 0x9F)) {
+            out[n++] = ' '; /* comillas, rayas, simbolos y emojis */
+            p++;
+            while ((*p & 0xC0) == 0x80) p++;
+        } else {
+            out[n++] = (char)c;
+            p++;
+        }
+    }
+    out[n] = '\0';
+    return out;
+}
 
 static unsigned long long vm_fnv1a_str(const char *text)
 {
@@ -365,18 +485,21 @@ static int vm_embed_external(const char *text, float out[VM_EMB_DIM])
     return 0;
 }
 
-static void vm_embed_text(const char *text, float out[VM_EMB_DIM])
+/* Devuelve 1 si el vector es del embedder externo, 0 si es del hashing. */
+static int vm_embed_text(const char *text, float out[VM_EMB_DIM])
 {
     memset(out, 0, sizeof(float) * VM_EMB_DIM);
-    if (vm_embed_external(text, out) == 0) return;
+    if (vm_embed_external(text, out) == 0) return 1;
+    memset(out, 0, sizeof(float) * VM_EMB_DIM);
+    char *words = vm_normalize_words(text);
+    if (words == NULL) return 0;
     unsigned long long h = 1469598103934665603ULL;
     int in_token = 0;
     int tok_len = 0;
     unsigned char prev1 = 0;
     unsigned char prev2 = 0;
-    for (const unsigned char *p = (const unsigned char *)text; ; ++p) {
-        int alnum = isalnum(*p) != 0;
-        if (alnum) {
+    for (const unsigned char *p = (const unsigned char *)words; ; ++p) {
+        if (vm_is_word_byte(*p)) {
             if (in_token && tok_len >= 2) {
                 char tri[4];
                 tri[0] = (char)prev2;
@@ -404,12 +527,14 @@ static void vm_embed_text(const char *text, float out[VM_EMB_DIM])
         }
         if (*p == '\0') break;
     }
+    free(words);
     double norm = 0.0;
     for (int i = 0; i < VM_EMB_DIM; ++i) norm += (double)out[i] * out[i];
     norm = sqrt(norm);
     if (norm > 0.0) {
         for (int i = 0; i < VM_EMB_DIM; ++i) out[i] = (float)(out[i] / norm);
     }
+    return 0;
 }
 
 static int vm_store_dims(sqlite3 *db, long long engram_id,
@@ -585,24 +710,46 @@ static void vm_backfill_vectors(sqlite3 *db)
     free(dvecs);
 }
 
-/* Si el algoritmo de embedding cambio (embed_meta), recomputa todos los
- * vectores e indices de dimensiones con el vigente. Idempotente. */
-static void vm_embed_ensure_current(sqlite3 *db)
+/* 1 si la clave de embed_meta guarda la version vigente del algoritmo. */
+static int vm_embed_is_current(sqlite3 *db, const char *key)
 {
     sqlite3_stmt *stmt = NULL;
     int current = 0;
-    if (sqlite3_prepare_v2(db,
-            "SELECT value FROM embed_meta WHERE key='algo_version';",
-            -1, &stmt, NULL) == VM_SQLITE_OK && stmt != NULL) {
+    if (sqlite3_prepare_v2(db, "SELECT value FROM embed_meta WHERE key=?1;",
+                           -1, &stmt, NULL) == VM_SQLITE_OK && stmt != NULL) {
+        sqlite3_bind_text(stmt, 1, key, -1, VM_SQLITE_TRANSIENT);
         if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
             const char *v = sqlite3_column_text(stmt, 0);
             current = (v != NULL && strcmp(v, VM_EMB_ALGO_VERSION) == 0);
         }
         sqlite3_finalize(stmt);
     }
-    if (current) return;
+    return current;
+}
 
-    stmt = NULL;
+static void vm_embed_mark_current(sqlite3 *db, const char *key)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO embed_meta(key, value) "
+            "VALUES(?1, ?2);", -1, &stmt, NULL) == VM_SQLITE_OK &&
+        stmt != NULL) {
+        sqlite3_bind_text(stmt, 1, key, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, VM_EMB_ALGO_VERSION, -1,
+                          VM_SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+}
+
+/* Si el algoritmo de embedding cambio (embed_meta), recomputa todos los
+ * vectores e indices de dimensiones con el vigente. Idempotente. El indice
+ * vec0 se rehace aparte (clave vec0_version) al crearlo en la conexion. */
+static void vm_embed_ensure_current(sqlite3 *db)
+{
+    if (vm_embed_is_current(db, "algo_version")) return;
+
+    sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, "SELECT id, contenido FROM engrams;",
                            -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
         return;
@@ -644,17 +791,7 @@ static void vm_embed_ensure_current(sqlite3 *db)
     vm_exec_quiet(db, "COMMIT;");
     free(ids);
     free(texts);
-
-    stmt = NULL;
-    if (sqlite3_prepare_v2(db,
-            "INSERT OR REPLACE INTO embed_meta(key, value) "
-            "VALUES('algo_version', ?1);", -1, &stmt, NULL) == VM_SQLITE_OK &&
-        stmt != NULL) {
-        sqlite3_bind_text(stmt, 1, VM_EMB_ALGO_VERSION, -1,
-                          VM_SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
+    vm_embed_mark_current(db, "algo_version");
 }
 
 /* --- Migraciones a la forma fisica literal del Apendice B ----------
@@ -1165,6 +1302,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
         return NULL;
     }
     vm->dopamine = 1.0;
+    vm->free_text = -1;
+    vm->text_gc_at = VM_TEXT_GC_MIN;
     vm->dt_ms = VM_DT_MS;
     vm->homeo_eta = 0.1;
     vm->homeo_tau_ms = 1000.0;
@@ -1469,8 +1608,18 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
          * indice vectorial real, con backfill desde engram_vectors. */
         if (vm->vec0_loaded) {
             char *verr = NULL;
-            int vrc = sqlite3_exec(vm->db,
-                "CREATE VIRTUAL TABLE IF NOT EXISTS engram_vec"
+            /* vec0 no admite INSERT OR REPLACE: los vectores de una version
+             * anterior se borran y se copian de nuevo. */
+            int stale = !vm_embed_is_current(vm->db, "vec0_version");
+            int vrc = sqlite3_exec(vm->db, stale
+                ? "BEGIN;"
+                  "CREATE VIRTUAL TABLE IF NOT EXISTS engram_vec"
+                  " USING vec0(embedding float[64]);"
+                  "DELETE FROM engram_vec;"
+                  "INSERT INTO engram_vec(rowid, embedding)"
+                  " SELECT engram_id, vec FROM engram_vectors;"
+                  "COMMIT;"
+                : "CREATE VIRTUAL TABLE IF NOT EXISTS engram_vec"
                 " USING vec0(embedding float[64]);"
                 "INSERT OR IGNORE INTO engram_vec(rowid, embedding)"
                 " SELECT engram_id, vec FROM engram_vectors v"
@@ -1478,7 +1627,12 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
                 "  (SELECT 1 FROM engram_vec e WHERE e.rowid=v.engram_id);",
                 NULL, NULL, &verr);
             if (verr != NULL) sqlite3_free(verr);
-            if (vrc != VM_SQLITE_OK) vm->vec0_loaded = 0;
+            if (vrc != VM_SQLITE_OK) {
+                if (stale) vm_exec_quiet(vm->db, "ROLLBACK;");
+                vm->vec0_loaded = 0;
+            } else if (stale) {
+                vm_embed_mark_current(vm->db, "vec0_version");
+            }
         }
         /* Registro de migraciones aplicadas (INV6). */
         {
@@ -1537,6 +1691,10 @@ void vm_destroy(Vm *vm)
     for (int i = 0; i < vm->n_globals; ++i) {
         free(vm->global_names[i]);
     }
+    for (size_t i = 0; i < vm->n_texts; ++i) {
+        free(vm->texts[i].data);
+    }
+    free(vm->texts);
     free(vm->session_brain);
     free(vm->db_path);
     free(vm);
@@ -1555,7 +1713,42 @@ int vm_error_position(const Vm *vm, int *line, int *column)
     return 1;
 }
 
-static int vm_push(Vm *vm, double value)
+/* --- Valores de la pila ------------------------------------------------
+ * Un valor es un double. Los textos viajan como un NaN con etiqueta propia
+ * en los 16 bits altos y el indice en vm->texts en los 32 bajos; ningun
+ * calculo produce esa etiqueta y vm_push normaliza los NaN que llegan de
+ * fuera (strtod acepta "nan(...)"), asi que no se puede falsificar un texto.
+ *
+ * vm_pop solo entrega numeros: una operacion numerica que reciba un texto
+ * falla con un mensaje claro. Las que aceptan ambos usan vm_pop_value. */
+#define VM_TEXT_TAG 0x7FFCULL
+
+static int vm_is_text(double value)
+{
+    unsigned long long bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits >> 48) == VM_TEXT_TAG;
+}
+
+static double vm_text_value(size_t index)
+{
+    unsigned long long bits = (VM_TEXT_TAG << 48) | (unsigned long long)index;
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static VmText *vm_text_of(const Vm *vm, double value)
+{
+    unsigned long long bits;
+    if (!vm_is_text(value)) return NULL;
+    memcpy(&bits, &value, sizeof(bits));
+    size_t index = (size_t)(bits & 0xFFFFFFFFULL);
+    if (index >= vm->n_texts || vm->texts[index].data == NULL) return NULL;
+    return &vm->texts[index];
+}
+
+static int vm_push_value(Vm *vm, double value)
 {
     if (vm->sp >= VM_STACK_MAX) {
         return vm_fail(vm, "pila llena");
@@ -1564,7 +1757,12 @@ static int vm_push(Vm *vm, double value)
     return 0;
 }
 
-static int vm_pop(Vm *vm, double *out)
+static int vm_push(Vm *vm, double value)
+{
+    return vm_push_value(vm, vm_is_text(value) ? (double)NAN : value);
+}
+
+static int vm_pop_value(Vm *vm, double *out)
 {
     if (vm->sp <= 0) {
         return vm_fail(vm, "stack underflow");
@@ -1573,9 +1771,135 @@ static int vm_pop(Vm *vm, double *out)
     return 0;
 }
 
+static int vm_pop(Vm *vm, double *out)
+{
+    if (vm_pop_value(vm, out) != 0) return -1;
+    if (vm_is_text(*out)) {
+        return vm_fail(vm, "se esperaba un numero y se recibio un texto");
+    }
+    return 0;
+}
+
+/* El puntero vale hasta la siguiente instruccion (alli puede recolectarse). */
+static int vm_pop_text(Vm *vm, const char **out, size_t *out_len)
+{
+    double value;
+    if (vm_pop_value(vm, &value) != 0) return -1;
+    if (!vm_is_text(value)) {
+        return vm_fail(vm, "se esperaba un texto y se recibio un numero");
+    }
+    VmText *text = vm_text_of(vm, value);
+    if (text == NULL) return vm_fail(vm, "texto no valido");
+    *out = text->data;
+    if (out_len != NULL) *out_len = text->len;
+    return 0;
+}
+
+/* Verdad de un valor: 0 y el texto vacio son falsos. */
+static int vm_pop_truth(Vm *vm, int *out)
+{
+    double value;
+    if (vm_pop_value(vm, &value) != 0) return -1;
+    if (vm_is_text(value)) {
+        const VmText *text = vm_text_of(vm, value);
+        *out = (text != NULL && text->len > 0);
+    } else {
+        *out = (value != 0.0);
+    }
+    return 0;
+}
+
+/* Apila un texto y se queda con `data` (de malloc), tambien si falla. */
+static int vm_push_text_owned(Vm *vm, char *data, size_t len)
+{
+    if (data == NULL) return vm_fail(vm, "sin memoria para textos");
+    if (len > VM_MAX_TEXT_LEN) {
+        free(data);
+        return vm_fail(vm, "texto demasiado largo (maximo 1 MiB)");
+    }
+    size_t index;
+    if (vm->free_text >= 0) {
+        index = (size_t)vm->free_text;
+        vm->free_text = vm->texts[index].next_free;
+    } else {
+        if (vm->n_texts == vm->cap_texts) {
+            size_t cap = (vm->cap_texts == 0) ? 64 : vm->cap_texts * 2;
+            VmText *grown = (VmText *)realloc(vm->texts, cap * sizeof(VmText));
+            if (grown == NULL) {
+                free(data);
+                return vm_fail(vm, "sin memoria para textos");
+            }
+            vm->texts = grown;
+            vm->cap_texts = cap;
+        }
+        index = vm->n_texts++;
+    }
+    vm->texts[index].data = data;
+    vm->texts[index].len = len;
+    vm->texts[index].marked = 0;
+    vm->text_bytes += len + 1 + sizeof(VmText);
+    /* Si la pila esta llena queda sin referencias: lo libera el recolector. */
+    return vm_push_value(vm, vm_text_value(index));
+}
+
+static int vm_push_text(Vm *vm, const char *text, size_t len)
+{
+    char *copy = (char *)malloc(len + 1);
+    if (copy != NULL) {
+        memcpy(copy, text, len);
+        copy[len] = '\0';
+    }
+    return vm_push_text_owned(vm, copy, len);
+}
+
+static void vm_mark_texts(Vm *vm, const double *values, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        VmText *text = vm_text_of(vm, values[i]);
+        if (text != NULL) text->marked = 1;
+    }
+}
+
+/* Marcado y barrido. Solo se llama entre instrucciones, cuando todo valor
+ * vivo esta en la pila, los locales o las globales (las colecciones solo
+ * guardan numeros). Los locales de marcos ya cerrados se marcan tambien:
+ * retienen algun texto de mas, pero nunca apuntan a uno reciclado. */
+static void vm_collect_texts(Vm *vm)
+{
+    vm_mark_texts(vm, vm->stack, (size_t)vm->sp);
+    vm_mark_texts(vm, vm->locals, VM_MAX_LOCALS);
+    vm_mark_texts(vm, vm->global_values, (size_t)vm->n_globals);
+    for (size_t i = 0; i < vm->n_texts; ++i) {
+        VmText *text = &vm->texts[i];
+        if (text->data == NULL) continue;
+        if (text->marked) {
+            text->marked = 0;
+            continue;
+        }
+        vm->text_bytes -= text->len + 1 + sizeof(VmText);
+        free(text->data);
+        text->data = NULL;
+        text->next_free = vm->free_text;
+        vm->free_text = (long)i;
+    }
+    vm->text_gc_at = vm->text_bytes * 2;
+    if (vm->text_gc_at < VM_TEXT_GC_MIN) vm->text_gc_at = VM_TEXT_GC_MIN;
+    if (vm->text_gc_at > VM_MAX_TEXT_BYTES) {
+        vm->text_gc_at = VM_MAX_TEXT_BYTES;
+    }
+}
+
+const char *vm_stack_top_text(const Vm *vm)
+{
+    if (vm == NULL || vm->sp <= 0) return NULL;
+    const VmText *text = vm_text_of(vm, vm->stack[vm->sp - 1]);
+    return (text != NULL) ? text->data : NULL;
+}
+
 int vm_stack_top(const Vm *vm, double *out)
 {
-    if (vm == NULL || out == NULL || vm->sp <= 0) {
+    if (vm == NULL || out == NULL || vm->sp <= 0 ||
+        vm_is_text(vm->stack[vm->sp - 1])) {
         return -1;
     }
     *out = vm->stack[vm->sp - 1];
@@ -1682,28 +2006,73 @@ static void vm_log_recall(Vm *vm, const char *query, long limite,
     sqlite3_finalize(stmt);
 }
 
-static int vm_mem_recall(Vm *vm, const char *query, double *out)
+/* Apila el contenido del engrama `id` ("" si id < 0). */
+static int vm_push_engram_text(Vm *vm, long long id)
 {
-    char pattern[512];
-    snprintf(pattern, sizeof(pattern), "%%%s%%", query);
+    if (id < 0) return vm_push_text(vm, "", 0);
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
-        "SELECT id, saliencia FROM engrams WHERE contenido LIKE ?1 "
-        "ORDER BY id DESC LIMIT 1;",
-        -1, &stmt, NULL);
+        "SELECT contenido FROM engrams WHERE id=?1;", -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
+        return vm_fail(vm, "sqlite: prepare SELECT contenido");
+    }
+    sqlite3_bind_int64(stmt, 1, id);
+    const char *text = "";
+    if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
+        const char *found = (const char *)sqlite3_column_text(stmt, 0);
+        if (found != NULL) text = found;
+    }
+    rc = vm_push_text(vm, text, strlen(text));
+    sqlite3_finalize(stmt);
+    return rc;
+}
+
+/* Recorre, del mas reciente al mas antiguo, los engramas que contienen query
+ * sin distinguir mayusculas (LIKE solo las ignora en ASCII). Deja hasta
+ * `max` scores en `scores` e ids en `ids` (puede ser NULL) y devuelve
+ * cuantos hay, o -1 con el error puesto. */
+static long vm_find_literal(Vm *vm, const char *query, long max,
+                            double *scores, long long *ids)
+{
+    char *folded = vm_fold_case(query);
+    sqlite3_stmt *stmt = NULL;
+    if (folded == NULL) return vm_fail(vm, "sin memoria al recuperar");
+    if (sqlite3_prepare_v2(vm->db,
+            "SELECT id, saliencia, contenido FROM engrams ORDER BY id DESC;",
+            -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+        free(folded);
         return vm_fail(vm, "sqlite: prepare SELECT");
     }
-    sqlite3_bind_text(stmt, 1, pattern, -1, VM_SQLITE_TRANSIENT);
-    rc = sqlite3_step(stmt);
-    long long found_id = -1;
-    if (rc == VM_SQLITE_ROW) {
-        found_id = sqlite3_column_int64(stmt, 0);
-        *out = sqlite3_column_double(stmt, 1);
-    } else {
-        *out = -1.0; /* sin coincidencias */
+    long n = 0;
+    int rc = VM_SQLITE_DONE;
+    while (n < max && (rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
+        const char *text = sqlite3_column_text(stmt, 2);
+        int found = vm_contains_folded(text != NULL ? text : "", folded);
+        if (found < 0) {
+            n = vm_fail(vm, "sin memoria al recuperar");
+            break;
+        }
+        if (!found) continue;
+        scores[n] = sqlite3_column_double(stmt, 1);
+        if (ids != NULL) ids[n] = sqlite3_column_int64(stmt, 0);
+        n++;
+    }
+    if (n >= 0 && n < max && rc != VM_SQLITE_DONE) {
+        n = vm_fail(vm, "sqlite: leer engramas");
     }
     sqlite3_finalize(stmt);
+    free(folded);
+    return n;
+}
+
+/* Engrama mas reciente que contiene query: score (-1 si no hay) e id. */
+static int vm_mem_recall(Vm *vm, const char *query, double *out,
+                         long long *out_id)
+{
+    long long found_id = -1;
+    *out = -1.0;
+    if (vm_find_literal(vm, query, 1, out, &found_id) < 0) return -1;
+    if (out_id != NULL) *out_id = found_id;
     if (found_id >= 0) vm_touch_engram(vm, found_id);
 
     /* Log de recuperacion (procedencia, §5.5). */
@@ -1893,6 +2262,62 @@ static int vm_cand_push(long long **arr, size_t *n, size_t *cap, long long id)
     return 0;
 }
 
+/* Una fila de recalls por operacion: candidatos = todos los hits
+ * reordenados, elegidos = los n_chosen primeros. */
+static void vm_log_hits(Vm *vm, const char *query, long k,
+                        const HybridHit *hits, size_t n_hits, long n_chosen)
+{
+    size_t cap_c = (n_hits > 0 ? n_hits : 1) * 24 + 3;
+    size_t cap_e = (size_t)(n_chosen > 0 ? n_chosen : 1) * 24 + 3;
+    char *cand_json = (char *)malloc(cap_c);
+    char *eleg_json = (char *)malloc(cap_e);
+    if (cand_json != NULL && eleg_json != NULL) {
+        size_t off = 0;
+        off += (size_t)snprintf(cand_json + off, cap_c - off, "[");
+        for (size_t i = 0; i < n_hits; ++i) {
+            off += (size_t)snprintf(cand_json + off, cap_c - off,
+                                    "%s%lld", i > 0 ? "," : "",
+                                    hits[i].id);
+            if (off >= cap_c) break;
+        }
+        snprintf(cand_json + off, cap_c - off, "]");
+        off = 0;
+        off += (size_t)snprintf(eleg_json + off, cap_e - off, "[");
+        for (long i = 0; i < n_chosen; ++i) {
+            off += (size_t)snprintf(eleg_json + off, cap_e - off,
+                                    "%s%lld", i > 0 ? "," : "",
+                                    hits[i].id);
+            if (off >= cap_e) break;
+        }
+        snprintf(eleg_json + off, cap_e - off, "]");
+        vm_log_recall(vm, query, k, cand_json, eleg_json,
+                      n_chosen > 0);
+    }
+    free(cand_json);
+    free(eleg_json);
+}
+
+/* Anade los 500 vecinos del vector en vec0. -1 solo si falta memoria. */
+static int vm_cand_knn(Vm *vm, const float qv[VM_EMB_DIM], long long **cand,
+                       size_t *n_cand, size_t *cap_cand)
+{
+    sqlite3_stmt *stmt = NULL;
+    int failed = 0;
+    if (sqlite3_prepare_v2(vm->db,
+            "SELECT rowid FROM engram_vec WHERE embedding MATCH ?1"
+            " AND k=500;", -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+        return 0;
+    }
+    sqlite3_bind_blob(stmt, 1, qv, (int)(sizeof(float) * VM_EMB_DIM),
+                      VM_SQLITE_TRANSIENT);
+    while (!failed && sqlite3_step(stmt) == VM_SQLITE_ROW) {
+        failed = vm_cand_push(cand, n_cand, cap_cand,
+                              sqlite3_column_int64(stmt, 0)) != 0;
+    }
+    sqlite3_finalize(stmt);
+    return failed ? -1 : 0;
+}
+
 /* Recuperacion hibrida en dos etapas (§5.5): candidatos por indice —
  * FTS5 (terminos con prefijo) si hay coincidencias textuales; si no,
  * el indice invertido de dimensiones del embedding (engram_dims) —
@@ -1916,31 +2341,41 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         char match[512];
         size_t mlen = 0;
         match[0] = '\0';
+        char *words = vm_normalize_words(query);
+        if (words == NULL) return vm_fail(vm, "sin memoria en hibrida");
+        /* Cada palabra va entre comillas: asi FTS5 no toma por operador
+         * un NOT u OR de la consulta. */
         char tok[64];
         size_t tlen = 0;
-        size_t tok_full = 0;
-        for (const unsigned char *p = (const unsigned char *)query; ; ++p) {
-            int alnum = isalnum(*p) != 0;
-            if (alnum) {
-                if (tlen < sizeof(tok) - 1) tok[tlen++] = (char)*p;
-                tok_full++;
+        size_t tok_chars = 0;
+        int truncated = 0;
+        for (const unsigned char *p = (const unsigned char *)words; ; ++p) {
+            int is_word = vm_is_word_byte(*p);
+            int starts_char = (*p & 0xC0) != 0x80;
+            if (is_word) {
+                /* Al llenarse, cortar en un limite de caracter. */
+                if (starts_char && tlen + 4 >= sizeof(tok)) truncated = 1;
+                if (!truncated && tlen < sizeof(tok) - 1) {
+                    tok[tlen++] = (char)*p;
+                }
+                if (starts_char) tok_chars++;
             } else if (tlen > 0) {
                 tok[tlen] = '\0';
-                const char *sep = (mlen > 0) ? " OR " : "";
-                size_t need = strlen(sep) + tlen + 2;
-                if (mlen + need < sizeof(match)) {
-                    strcpy(match + mlen, sep);
-                    mlen += strlen(sep);
-                    strcpy(match + mlen, tok);
-                    mlen += tlen;
-                    if (tok_full >= 3) match[mlen++] = '*';
-                    match[mlen] = '\0';
+                int w = snprintf(match + mlen, sizeof(match) - mlen,
+                                 "%s\"%s\"%s", (mlen > 0) ? " OR " : "", tok,
+                                 (tok_chars >= 3) ? "*" : "");
+                if (w < 0 || (size_t)w >= sizeof(match) - mlen) {
+                    match[mlen] = '\0'; /* no cabe: basta con las previas */
+                    break;
                 }
+                mlen += (size_t)w;
                 tlen = 0;
-                tok_full = 0;
+                tok_chars = 0;
+                truncated = 0;
             }
             if (*p == '\0') break;
         }
+        free(words);
         if (mlen > 0) {
             sqlite3_stmt *stmt = NULL;
             int rc = sqlite3_prepare_v2(vm->db,
@@ -1968,26 +2403,10 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
     }
 
     /* --- Etapa 1b: candidatos vec0 (KNN real si la extension cargo) - */
-    if (n_cand == 0 && vm->vec0_loaded) {
-        sqlite3_stmt *stmt = NULL;
-        int rc = sqlite3_prepare_v2(vm->db,
-            "SELECT rowid FROM engram_vec WHERE embedding MATCH ?1"
-            " AND k=500;", -1, &stmt, NULL);
-        if (rc == VM_SQLITE_OK && stmt != NULL) {
-            sqlite3_bind_blob(stmt, 1, qv, (int)sizeof(qv),
-                              VM_SQLITE_TRANSIENT);
-            rc = sqlite3_step(stmt);
-            while (rc == VM_SQLITE_ROW) {
-                if (vm_cand_push(&cand, &n_cand, &cap_cand,
-                                 sqlite3_column_int64(stmt, 0)) != 0) {
-                    sqlite3_finalize(stmt);
-                    free(cand);
-                    return vm_fail(vm, "sin memoria en hibrida");
-                }
-                rc = sqlite3_step(stmt);
-            }
-            sqlite3_finalize(stmt);
-        }
+    if (n_cand == 0 && vm->vec0_loaded &&
+        vm_cand_knn(vm, qv, &cand, &n_cand, &cap_cand) != 0) {
+        free(cand);
+        return vm_fail(vm, "sin memoria en hibrida");
     }
 
     /* --- Etapa 1c: candidatos por dimensiones del embedding --------- */
@@ -2077,6 +2496,12 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         free(cand);
         return vm_fail(vm, "sqlite: prepare hibrida");
     }
+    char *folded = vm_fold_case(query);
+    if (folded == NULL) {
+        sqlite3_finalize(stmt);
+        free(cand);
+        return vm_fail(vm, "sin memoria en hibrida");
+    }
     HybridHit *hits = NULL;
     size_t n_hits = 0;
     size_t cap = 0;
@@ -2094,7 +2519,8 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
                 for (int i = 0; i < VM_EMB_DIM; ++i) dot += (double)qv[i] * vec[i];
                 cosine = dot; /* ambos normalizados en origen */
             }
-            double hit_text = (text != NULL && strstr(text, query) != NULL)
+            double hit_text = (text != NULL &&
+                               vm_contains_folded(text, folded) == 1)
                                   ? 1.0 : 0.0;
             double hybrid = 0.7 * ((cosine + 1.0) / 2.0) + 0.3 * hit_text;
             if (n_hits == cap) {
@@ -2103,6 +2529,7 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
                     hits, cap * sizeof(HybridHit));
                 if (new_hits == NULL) {
                     sqlite3_finalize(stmt);
+                    free(folded);
                     free(hits);
                     free(cand);
                     return vm_fail(vm, "sin memoria en hibrida");
@@ -2116,6 +2543,7 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         sqlite3_reset(stmt);
     }
     sqlite3_finalize(stmt);
+    free(folded);
     free(cand);
 
     if (n_hits > 1) {
@@ -2128,41 +2556,312 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         printf("%g\n", hits[i].hybrid);
         vm_touch_engram(vm, hits[i].id);
     }
-    /* Una fila de recalls por operacion: candidatos = todos los hits
-     * reordenados, elegidos = los impresos (top-k). */
-    {
-        size_t cap_c = (n_hits > 0 ? n_hits : 1) * 24 + 3;
-        size_t cap_e = (size_t)(to_print > 0 ? to_print : 1) * 24 + 3;
-        char *cand_json = (char *)malloc(cap_c);
-        char *eleg_json = (char *)malloc(cap_e);
-        if (cand_json != NULL && eleg_json != NULL) {
-            size_t off = 0;
-            off += (size_t)snprintf(cand_json + off, cap_c - off, "[");
-            for (size_t i = 0; i < n_hits; ++i) {
-                off += (size_t)snprintf(cand_json + off, cap_c - off,
-                                        "%s%lld", i > 0 ? "," : "",
-                                        hits[i].id);
-                if (off >= cap_c) break;
-            }
-            snprintf(cand_json + off, cap_c - off, "]");
-            off = 0;
-            off += (size_t)snprintf(eleg_json + off, cap_e - off, "[");
-            for (long i = 0; i < to_print; ++i) {
-                off += (size_t)snprintf(eleg_json + off, cap_e - off,
-                                        "%s%lld", i > 0 ? "," : "",
-                                        hits[i].id);
-                if (off >= cap_e) break;
-            }
-            snprintf(eleg_json + off, cap_e - off, "]");
-            vm_log_recall(vm, query, k, cand_json, eleg_json,
-                          to_print > 0);
-        }
-        free(cand_json);
-        free(eleg_json);
-    }
+    vm_log_hits(vm, query, k, hits, n_hits, to_print);
     free(hits);
     *out_found = to_print;
     return 0;
+}
+
+/* --- Recuerdo mas relacionado (MEM_RECALL_SIMILAR) -------------------- */
+
+#define VM_QUERY_WORDS 32
+#define VM_SIMILAR_MIN_COS 0.5
+
+typedef struct {
+    const char *s;
+    size_t len;
+} VmWord;
+
+/* Siguiente palabra de un texto normalizado; 0 si no quedan. */
+static int vm_next_word(const char **p, VmWord *out)
+{
+    while (**p != '\0' && !vm_is_word_byte((unsigned char)**p)) ++*p;
+    out->s = *p;
+    while (vm_is_word_byte((unsigned char)**p)) ++*p;
+    out->len = (size_t)(*p - out->s);
+    return out->len > 0;
+}
+
+/* Palabras (normalizadas) tan comunes que compartirlas no relaciona dos
+ * frases: articulos, pronombres, preposiciones, interrogativos, auxiliares. */
+static int vm_is_stopword(VmWord w)
+{
+    static const char list[] =
+        " a al algo alguien algun alguna algunas alguno algunos ante aquel"
+        " aquella aquellas aquello aquellos aqui asi aun aunque cada como con"
+        " contra cual cuales cualquier cuando cuanta cuantas cuanto cuantos"
+        " de del desde donde durante e el ella ellas ello ellos en entre era"
+        " eran eras eres es esa esas ese eso esos esta estaba estaban estan"
+        " estar estas este esto estos estoy fue fueron fui ha habia hace"
+        " hacia han has hasta hay he la las le les lo los mas me mi mia mias"
+        " mio mios mis mucha muchas mucho muchos muy nada ni no nos nosotros"
+        " nuestra nuestras nuestro nuestros o os otra otras otro otros para"
+        " pero poco por porque pues que quien quienes se sea ser si sido sin"
+        " sobre solo somos son soy su sus suya suyo tal tambien tampoco tan"
+        " tanto te tengo ti tiene tienen tienes toda todas todo todos tu tus"
+        " tuya tuyo u un una unas uno unos usted ustedes va y ya yo ";
+    char key[16];
+    if (w.len + 3 > sizeof(key)) return 0;
+    key[0] = ' ';
+    memcpy(key + 1, w.s, w.len);
+    key[w.len + 1] = ' ';
+    key[w.len + 2] = '\0';
+    return strstr(list, key) != NULL;
+}
+
+/* Parecido entre dos palabras: 1 iguales, 0.9 singular y plural, 0.7 misma
+ * raiz aparente (4 letras comunes y terminaciones de hasta 2), 0 si nada.
+ * Las que llevan cifras solo se parecen a si mismas. */
+static double vm_word_match(VmWord a, VmWord b)
+{
+    if (a.len > b.len) {
+        VmWord t = a;
+        a = b;
+        b = t;
+    }
+    size_t common = 0;
+    size_t letters = 0;
+    while (common < a.len && a.s[common] == b.s[common]) {
+        if (((unsigned char)a.s[common] & 0xC0) != 0x80) letters++;
+        common++;
+    }
+    if (common == a.len && a.len == b.len) return 1.0;
+    if (letters < 3) return 0.0;
+    for (size_t i = 0; i < b.len; ++i) {
+        if (isdigit((unsigned char)b.s[i]) ||
+            (i < a.len && isdigit((unsigned char)a.s[i]))) return 0.0;
+    }
+    size_t rest = b.len - common;
+    if (common == a.len && b.s[b.len - 1] == 's' &&
+        (rest == 1 || (rest == 2 && b.s[common] == 'e'))) {
+        return 0.9;
+    }
+    return (letters >= 4 && rest <= 2) ? 0.7 : 0.0;
+}
+
+/* Palabras distintas de la consulta que cuentan: las que tienen contenido
+ * o, si no hay ninguna ("quien soy"), todas. */
+static size_t vm_query_words(const char *normalized, VmWord *out)
+{
+    for (int keep_common = 0; keep_common <= 1; ++keep_common) {
+        size_t n = 0;
+        const char *p = normalized;
+        VmWord w;
+        while (n < VM_QUERY_WORDS && vm_next_word(&p, &w)) {
+            if (!keep_common && vm_is_stopword(w)) continue;
+            size_t i = 0;
+            while (i < n && (out[i].len != w.len ||
+                             memcmp(out[i].s, w.s, w.len) != 0)) {
+                i++;
+            }
+            if (i == n) out[n++] = w;
+        }
+        if (n > 0) return n;
+    }
+    return 0;
+}
+
+/* Consulta FTS5 con todo lo que vm_word_match puede dar por parecido (y
+ * algo mas: despues se comprueba). Memoria de malloc, o NULL. */
+static char *vm_words_fts_query(const VmWord *words, size_t n)
+{
+    size_t cap = 1;
+    for (size_t i = 0; i < n; ++i) cap += 6 * (words[i].len + 16);
+    char *out = (char *)malloc(cap);
+    if (out == NULL) return NULL;
+    size_t len = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < n; ++i) {
+        const char *s = words[i].s;
+        int wl = (int)words[i].len;
+        len += (size_t)snprintf(out + len, cap - len,
+                                "%s\"%.*s\" OR \"%.*ss\" OR \"%.*ses\"",
+                                (i > 0) ? " OR " : "", wl, s, wl, s, wl, s);
+        if (wl > 2 && s[wl - 1] == 's') {
+            len += (size_t)snprintf(out + len, cap - len, " OR \"%.*s\"",
+                                    wl - 1, s);
+            if (wl > 3 && s[wl - 2] == 'e') {
+                len += (size_t)snprintf(out + len, cap - len,
+                                        " OR \"%.*s\"", wl - 2, s);
+            }
+        }
+        /* Raiz: lo comun tiene al menos 4 letras y deja fuera hasta 2. */
+        int letters = 0;
+        int stem = 0;
+        while (stem < wl && (letters < 4 || stem < wl - 2 ||
+                             ((unsigned char)s[stem] & 0xC0) == 0x80)) {
+            if (((unsigned char)s[stem] & 0xC0) != 0x80) letters++;
+            stem++;
+        }
+        if (letters >= 4) {
+            len += (size_t)snprintf(out + len, cap - len, " OR \"%.*s\"*",
+                                    stem, s);
+        }
+    }
+    return out;
+}
+
+/* Anade los ids de una consulta SQL con un parametro de texto opcional.
+ * 0 ok, 1 si la consulta fallo, -1 sin memoria. */
+static int vm_cand_sql(Vm *vm, const char *sql, const char *arg,
+                       long long **cand, size_t *n, size_t *cap)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
+        stmt == NULL) {
+        return 1;
+    }
+    if (arg != NULL) sqlite3_bind_text(stmt, 1, arg, -1, VM_SQLITE_TRANSIENT);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
+        if (vm_cand_push(cand, n, cap, sqlite3_column_int64(stmt, 0)) != 0) {
+            sqlite3_finalize(stmt);
+            return -1;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return (rc == VM_SQLITE_DONE) ? 0 : 1;
+}
+
+/* Coseno minimo para relacionar dos textos con el embedder externo. Depende
+ * del modelo, asi que el operador puede ajustarlo con SOMA_SIMILAR_MIN. */
+static double vm_similar_min_cos(void)
+{
+    const char *env = getenv("SOMA_SIMILAR_MIN");
+    char *end = NULL;
+    if (env == NULL || *env == '\0') return VM_SIMILAR_MIN_COS;
+    double v = strtod(env, &end);
+    return (*end == '\0' && v >= -1.0 && v <= 1.0) ? v : VM_SIMILAR_MIN_COS;
+}
+
+/* Id del engrama mas relacionado con query, o -1 si ninguno lo esta. Hay
+ * relacion si comparten alguna palabra con contenido (vm_word_match) o, solo
+ * con embedder externo, si el coseno llega al minimo: el coseno del hashing
+ * interno es demasiado ruidoso para decidirlo. Gana el que cubre mas
+ * palabras de la consulta; el coseno desempata, y luego el mas reciente. */
+static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
+{
+    *best = -1;
+    float qv[VM_EMB_DIM];
+    int external = vm_embed_text(query, qv);
+    double min_cos = vm_similar_min_cos();
+    char *norm = vm_normalize_words(query);
+    if (norm == NULL) return vm_fail(vm, "sin memoria al recuperar");
+    VmWord words[VM_QUERY_WORDS];
+    size_t n_words = vm_query_words(norm, words);
+
+    long long *cand = NULL;
+    size_t n_cand = 0;
+    size_t cap_cand = 0;
+    HybridHit *hits = NULL;
+    size_t n_hits = 0;
+    sqlite3_stmt *stmt = NULL;
+    const char *error = "sin memoria al recuperar";
+
+    /* Etapa 1: candidatos por palabras y, con embedder, por vecindad. */
+    int scan = external && !vm->vec0_loaded;
+    if (n_words > 0 && !scan) {
+        char *match = vm_words_fts_query(words, n_words);
+        if (match == NULL) goto fail;
+        int rc = vm_cand_sql(vm,
+            "SELECT rowid FROM engrams_fts WHERE engrams_fts MATCH ?1"
+            " ORDER BY rank LIMIT 1000;", match, &cand, &n_cand, &cap_cand);
+        free(match);
+        if (rc < 0) goto fail;
+        if (rc > 0) scan = 1; /* BD antigua de solo lectura, sin indice */
+    }
+    if (external && !scan &&
+        vm_cand_knn(vm, qv, &cand, &n_cand, &cap_cand) != 0) {
+        goto fail;
+    }
+    if (scan) {
+        n_cand = 0;
+        int rc = vm_cand_sql(vm, "SELECT id FROM engrams;", NULL,
+                             &cand, &n_cand, &cap_cand);
+        if (rc != 0) {
+            if (rc > 0) error = "sqlite: leer engramas";
+            goto fail;
+        }
+    }
+    if (n_cand > 1) qsort(cand, n_cand, sizeof(long long), vm_cmp_ll);
+
+    /* Etapa 2: comprobar la relacion y puntuar. */
+    if (n_cand > 0) {
+        hits = (HybridHit *)malloc(n_cand * sizeof(HybridHit));
+        if (hits == NULL) goto fail;
+    }
+    if (sqlite3_prepare_v2(vm->db,
+            "SELECT e.contenido, v.vec FROM engrams e "
+            "LEFT JOIN engram_vectors v ON v.engram_id=e.id WHERE e.id=?1;",
+            -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+        error = "sqlite: prepare SELECT";
+        goto fail;
+    }
+    for (size_t ci = 0; ci < n_cand; ++ci) {
+        if (ci > 0 && cand[ci] == cand[ci - 1]) continue;
+        sqlite3_bind_int64(stmt, 1, cand[ci]);
+        if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
+            const char *text = sqlite3_column_text(stmt, 0);
+            char *doc = vm_normalize_words(text != NULL ? text : "");
+            if (doc == NULL) goto fail;
+            double per_word[VM_QUERY_WORDS] = {0.0};
+            const char *p = doc;
+            VmWord w;
+            while (vm_next_word(&p, &w)) {
+                for (size_t i = 0; i < n_words; ++i) {
+                    double m = vm_word_match(words[i], w);
+                    if (m > per_word[i]) per_word[i] = m;
+                }
+            }
+            free(doc);
+            double lexical = 0.0;
+            for (size_t i = 0; i < n_words; ++i) lexical += per_word[i];
+            if (n_words > 0) lexical /= (double)n_words;
+            double cosine = 0.0;
+            const float *vec = (const float *)sqlite3_column_blob(stmt, 1);
+            if (vec != NULL && sqlite3_column_bytes(stmt, 1) ==
+                                   (int)sizeof(float) * VM_EMB_DIM) {
+                for (int i = 0; i < VM_EMB_DIM; ++i) {
+                    cosine += (double)qv[i] * vec[i];
+                }
+            }
+            if (lexical > 0.0 || (external && cosine >= min_cos)) {
+                hits[n_hits].id = cand[ci];
+                /* 0.01: menos que la minima diferencia entre palabras. */
+                hits[n_hits].hybrid = lexical +
+                                      (external ? 1.0 : 0.01) * cosine;
+                n_hits++;
+            }
+        }
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    /* Ids en orden creciente: con >= gana el mas reciente en un empate. */
+    size_t top = 0;
+    for (size_t i = 1; i < n_hits; ++i) {
+        if (hits[i].hybrid >= hits[top].hybrid) top = i;
+    }
+    if (n_hits > 0) {
+        HybridHit first = hits[top];
+        hits[top] = hits[0];
+        hits[0] = first;
+        *best = first.id;
+        vm_touch_engram(vm, first.id);
+    }
+    vm_log_hits(vm, query, 1, hits, n_hits, n_hits > 0 ? 1 : 0);
+    free(hits);
+    free(cand);
+    free(norm);
+    return 0;
+
+fail:
+    if (stmt != NULL) sqlite3_finalize(stmt);
+    free(hits);
+    free(cand);
+    free(norm);
+    return vm_fail(vm, error);
 }
 
 static int vm_exec_count(Vm *vm, const char *sql, long *count)
@@ -2442,9 +3141,11 @@ static int vm_resolve_sandbox_binary(char *out, size_t cap)
     return -1;
 }
 
-int vm_run_script_sandboxed(const char *db_path, const char *name,
-                            double timeout_sec,
-                            char *out_buf, size_t out_cap)
+/* share_stdin: el hijo hereda la entrada estandar. Un script lanzado desde
+ * un programa no debe: le quitaria lineas al programa que lo llama. */
+static int vm_sandbox_run(const char *db_path, const char *name,
+                          double timeout_sec, int share_stdin,
+                          char *out_buf, size_t out_cap)
 {
     if (db_path == NULL || name == NULL || out_buf == NULL || out_cap == 0) {
         return -1;
@@ -2504,6 +3205,14 @@ int vm_run_script_sandboxed(const char *db_path, const char *name,
         core_limit.rlim_cur = 0;
         core_limit.rlim_max = 0;
         setrlimit(RLIMIT_CORE, &core_limit);
+        if (!share_stdin) {
+            int null_fd = open("/dev/null", O_RDONLY);
+            if (null_fd < 0) _exit(127);
+            if (null_fd != STDIN_FILENO) {
+                dup2(null_fd, STDIN_FILENO);
+                close(null_fd);
+            }
+        }
         dup2(pipefd[1], STDOUT_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
@@ -2564,6 +3273,13 @@ int vm_run_script_sandboxed(const char *db_path, const char *name,
     if (timed_out) return 1;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
     return -1;
+}
+
+int vm_run_script_sandboxed(const char *db_path, const char *name,
+                            double timeout_sec,
+                            char *out_buf, size_t out_cap)
+{
+    return vm_sandbox_run(db_path, name, timeout_sec, 1, out_buf, out_cap);
 }
 
 static int vm_exec_sql(Vm *vm, const char *sql)
@@ -3599,6 +4315,172 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
     return 0;
 }
 
+/* ADD con algun texto: une los dos del tope. */
+static int vm_concat(Vm *vm)
+{
+    if (!vm_is_text(vm->stack[vm->sp - 1]) ||
+        !vm_is_text(vm->stack[vm->sp - 2])) {
+        return vm_fail(vm, "no se puede sumar un texto y un numero "
+                           "(convierte con texto(n) o numero(t))");
+    }
+    const char *a;
+    const char *b;
+    size_t la;
+    size_t lb;
+    if (vm_pop_text(vm, &b, &lb) != 0 || vm_pop_text(vm, &a, &la) != 0) {
+        return -1;
+    }
+    char *joined = (char *)malloc(la + lb + 1);
+    if (joined != NULL) {
+        memcpy(joined, a, la);
+        memcpy(joined + la, b, lb + 1);
+    }
+    return vm_push_text_owned(vm, joined, la + lb);
+}
+
+/* Comparacion. Entre textos es byte a byte; un texto y un numero nunca son
+ * iguales, y ordenarlos es un error. */
+static int vm_compare(Vm *vm, int op, double *out)
+{
+    double vb;
+    double va;
+    if (vm_pop_value(vm, &vb) != 0 || vm_pop_value(vm, &va) != 0) return -1;
+    double x = va;
+    double y = vb;
+    if (vm_is_text(va) && vm_is_text(vb)) {
+        const VmText *ta = vm_text_of(vm, va);
+        const VmText *tb = vm_text_of(vm, vb);
+        if (ta == NULL || tb == NULL) return vm_fail(vm, "texto no valido");
+        x = (double)strcmp(ta->data, tb->data);
+        y = 0.0;
+    } else if (vm_is_text(va) || vm_is_text(vb)) {
+        if (op != VM_EQ && op != VM_NE) {
+            return vm_fail(vm, "no se puede ordenar un texto y un numero");
+        }
+        *out = (op == VM_NE) ? 1.0 : 0.0;
+        return 0;
+    }
+    switch (op) {
+    case VM_EQ: *out = (x == y) ? 1.0 : 0.0; break;
+    case VM_NE: *out = (x != y) ? 1.0 : 0.0; break;
+    case VM_LT: *out = (x < y) ? 1.0 : 0.0; break;
+    case VM_LE: *out = (x <= y) ? 1.0 : 0.0; break;
+    case VM_GT: *out = (x > y) ? 1.0 : 0.0; break;
+    default: *out = (x >= y) ? 1.0 : 0.0; break;
+    }
+    return 0;
+}
+
+/* Numero decimal completo, con espacios alrededor. Ni hexadecimal, ni
+ * "inf"/"nan", que strtod aceptaria. */
+static int vm_parse_number(const char *text, double *out)
+{
+    while (isspace((unsigned char)*text)) text++;
+    size_t len = strlen(text);
+    while (len > 0 && isspace((unsigned char)text[len - 1])) len--;
+    if (len == 0 || strspn(text, "0123456789+-.eE") < len) return -1;
+    char *end = NULL;
+    double value = strtod(text, &end);
+    if (end != text + len || !isfinite(value)) return -1;
+    *out = value;
+    return 0;
+}
+
+/* Funciones nativas sobre textos (indices 8..13 de NATIVE_CALL). */
+static int vm_native_text(Vm *vm, long fn, long argc)
+{
+    if (argc != ((fn == 12) ? 2 : 1)) {
+        return vm_fail(vm, "numero de argumentos no valido en funcion de texto");
+    }
+    const char *text;
+    size_t len;
+    if (fn <= 10) { /* texto, numero y es_numero aceptan ambos tipos */
+        double value;
+        if (vm_pop_value(vm, &value) != 0) return -1;
+        if (!vm_is_text(value)) {
+            if (fn == 9) return vm_push(vm, value);
+            if (fn == 10) return vm_push(vm, 1.0);
+            char buf[64];
+            if (fabs(value) < 1e15 && value == floor(value)) {
+                snprintf(buf, sizeof(buf), "%.0f", value + 0.0);
+            } else {
+                snprintf(buf, sizeof(buf), "%g", value);
+            }
+            return vm_push_text(vm, buf, strlen(buf));
+        }
+        if (fn == 8) return vm_push_value(vm, value);
+        const VmText *source = vm_text_of(vm, value);
+        double number = 0.0;
+        int ok = source != NULL && vm_parse_number(source->data, &number) == 0;
+        if (fn == 10) return vm_push(vm, ok ? 1.0 : 0.0);
+        if (!ok) return vm_fail(vm, "el texto no es un numero");
+        return vm_push(vm, number);
+    }
+    if (vm_pop_text(vm, &text, &len) != 0) return -1;
+    if (fn == 11) { /* longitud en caracteres UTF-8, no en bytes */
+        size_t chars = 0;
+        for (size_t i = 0; i < len; ++i) {
+            if (((unsigned char)text[i] & 0xC0) != 0x80) chars++;
+        }
+        return vm_push(vm, (double)chars);
+    }
+    if (fn == 12) { /* contiene(donde, que) */
+        const char *where;
+        if (vm_pop_text(vm, &where, NULL) != 0) return -1;
+        return vm_push(vm, strstr(where, text) != NULL ? 1.0 : 0.0);
+    }
+    char *copy = (char *)malloc(len + 1);
+    if (copy != NULL) {
+        memcpy(copy, text, len + 1);
+        vm_lowercase(copy);
+    }
+    return vm_push_text_owned(vm, copy, len);
+}
+
+/* Lee una linea de stdin sin su salto (ni el \r de Windows). Vacia antes
+ * stdout, para que la pregunta se vea aunque la salida vaya a un tubo.
+ * Devuelve memoria de malloc, o NULL con el error puesto. */
+static char *vm_read_line(Vm *vm, const char *eof_message, size_t *out_len)
+{
+    fflush(stdout);
+    size_t cap = 128;
+    size_t len = 0;
+    char *line = (char *)malloc(cap);
+    int c = EOF;
+    while (line != NULL && (c = getc(stdin)) != EOF && c != '\n') {
+        if (c == '\0' || len >= VM_MAX_TEXT_LEN) {
+            free(line);
+            vm_fail(vm, c == '\0' ? "la entrada contiene un byte nulo"
+                                  : "texto demasiado largo (maximo 1 MiB)");
+            return NULL;
+        }
+        if (len + 1 == cap) {
+            char *grown = (char *)realloc(line, cap * 2);
+            if (grown == NULL) {
+                free(line);
+                line = NULL;
+                break;
+            }
+            line = grown;
+            cap *= 2;
+        }
+        line[len++] = (char)c;
+    }
+    if (line == NULL) {
+        vm_fail(vm, "sin memoria para la entrada");
+        return NULL;
+    }
+    if (c == EOF && len == 0) {
+        free(line);
+        vm_fail(vm, eof_message);
+        return NULL;
+    }
+    if (len > 0 && line[len - 1] == '\r') len--;
+    line[len] = '\0';
+    *out_len = len;
+    return line;
+}
+
 int vm_run(Vm *vm, const VmInstr *code, size_t len)
 {
     if (vm == NULL || code == NULL) {
@@ -3611,6 +4493,12 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         const VmInstr *in = &code[pc];
         vm->error_line = in->line;
         vm->error_column = in->column;
+        if (vm->text_bytes > vm->text_gc_at) {
+            vm_collect_texts(vm);
+            if (vm->text_bytes > VM_MAX_TEXT_BYTES) {
+                return vm_fail(vm, "memoria de textos agotada (64 MiB)");
+            }
+        }
         if (vm->trace_enabled) {
             fprintf(stderr, "[trace] pc=%zu op=%d sp=%d depth=%d\n",
                     pc, in->op, vm->sp, vm->call_depth);
@@ -3624,9 +4512,19 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_push(vm, in->num) != 0) return -1;
             break;
         case VM_POP:
-            if (vm_pop(vm, &a) != 0) return -1;
+            if (vm_pop_value(vm, &a) != 0) return -1;
+            break;
+        case VM_PUSH_TEXT:
+            if (in->text == NULL) return vm_fail(vm, "PUSH_TEXT sin texto");
+            if (vm_push_text(vm, in->text, strlen(in->text)) != 0) return -1;
             break;
         case VM_ADD:
+            if (vm->sp >= 2 && (vm_is_text(vm->stack[vm->sp - 1]) ||
+                                vm_is_text(vm->stack[vm->sp - 2]))) {
+                if (vm_concat(vm) != 0) return -1;
+                break;
+            }
+            /* fallthrough */
         case VM_SUB:
         case VM_MUL:
         case VM_DIV:
@@ -3691,7 +4589,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             break;
         }
         case VM_MEM_STORE: {
-            if (in->text == NULL) return vm_fail(vm, "MEM_STORE sin texto");
+            const char *text = in->text;
+            if (text == NULL && vm_pop_text(vm, &text, NULL) != 0) return -1;
             /* Operando opcional: codigo de tipo (0..5, ver VM_ENGRAM_TIPOS). */
             long tipo_code = (long)in->num;
             if (in->num != (double)tipo_code || tipo_code < 0 ||
@@ -3699,19 +4598,43 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 return vm_fail(vm, "MEM_STORE con tipo invalido");
             }
             if (vm_pop(vm, &a) != 0) return -1;
-            if (vm_mem_store(vm, in->text, a, VM_ENGRAM_TIPOS[tipo_code]) != 0) {
+            if (vm_mem_store(vm, text, a, VM_ENGRAM_TIPOS[tipo_code]) != 0) {
                 return -1;
             }
             break;
         }
         case VM_MEM_RECALL:
-            if (in->text == NULL) return vm_fail(vm, "MEM_RECALL sin texto");
-            if (vm_mem_recall(vm, in->text, &a) != 0) return -1;
-            if (vm_push(vm, a) != 0) return -1;
+        case VM_MEM_RECALL_TEXT: {
+            const char *text = in->text;
+            if (text == NULL && vm_pop_text(vm, &text, NULL) != 0) return -1;
+            long long id = -1;
+            if (vm_mem_recall(vm, text, &a, &id) != 0) return -1;
+            if (in->op == VM_MEM_RECALL_TEXT) {
+                if (vm_push_engram_text(vm, id) != 0) return -1;
+            } else if (vm_push(vm, a) != 0) {
+                return -1;
+            }
             break;
+        }
+        case VM_MEM_RECALL_SIMILAR: {
+            const char *text = in->text;
+            if (text == NULL && vm_pop_text(vm, &text, NULL) != 0) return -1;
+            long long id = -1;
+            if (vm_mem_recall_similar(vm, text, &id) != 0 ||
+                vm_push_engram_text(vm, id) != 0) {
+                return -1;
+            }
+            break;
+        }
         case VM_PRINT:
-            if (vm_pop(vm, &a) != 0) return -1;
-            printf("%g\n", a);
+            if (vm_pop_value(vm, &a) != 0) return -1;
+            if (vm_is_text(a)) {
+                const VmText *text = vm_text_of(vm, a);
+                if (text == NULL) return vm_fail(vm, "texto no valido");
+                printf("%s\n", text->data);
+            } else {
+                printf("%g\n", a);
+            }
             break;
         case VM_MEM_FORGET: {
             if (vm_pop(vm, &a) != 0) return -1;
@@ -3751,10 +4674,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             break;
         }
         case VM_DUP:
-            if (vm_stack_top(vm, &a) != 0) {
-                return vm_fail(vm, "stack underflow");
-            }
-            if (vm_push(vm, a) != 0) return -1;
+            if (vm->sp <= 0) return vm_fail(vm, "stack underflow");
+            if (vm_push_value(vm, vm->stack[vm->sp - 1]) != 0) return -1;
             break;
         case VM_SWAP:
             if (vm->sp < 2) return vm_fail(vm, "stack underflow");
@@ -3841,8 +4762,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             continue;
         }
         case VM_JUMP_IF_FALSE: {
-            if (vm_pop(vm, &a) != 0) return -1;
-            if (a == 0.0) {
+            int truth;
+            if (vm_pop_truth(vm, &truth) != 0) return -1;
+            if (!truth) {
                 long target = (long)in->num;
                 if (target < 0 || (size_t)target >= len) {
                     return vm_fail(vm, "destino de salto fuera de rango");
@@ -3880,6 +4802,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 return vm_fail(vm, "destino de LOOP fuera de rango");
             }
             if (vm->sp <= 0) return vm_fail(vm, "stack underflow");
+            if (vm_is_text(vm->stack[vm->sp - 1])) {
+                return vm_fail(vm, "LOOP con un texto como contador");
+            }
             double counter = vm->stack[vm->sp - 1] - 1.0;
             if (counter > 0.0) {
                 vm->stack[vm->sp - 1] = counter;
@@ -3896,7 +4821,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 return vm_fail(vm, "slot local fuera de rango");
             }
             int eff = vm->call_depth * VM_LOCALS_PER_FRAME + (int)slot;
-            if (vm_push(vm, vm->locals[eff]) != 0) return -1;
+            if (vm_push_value(vm, vm->locals[eff]) != 0) return -1;
             break;
         }
         case VM_STORE: {
@@ -3905,7 +4830,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 slot >= VM_LOCALS_PER_FRAME) {
                 return vm_fail(vm, "slot local fuera de rango");
             }
-            if (vm_pop(vm, &a) != 0) return -1;
+            if (vm_pop_value(vm, &a) != 0) return -1;
             int eff = vm->call_depth * VM_LOCALS_PER_FRAME + (int)slot;
             vm->locals[eff] = a;
             break;
@@ -3933,29 +4858,18 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             break;
         }
         case VM_MEM_LIST: {
-            if (in->text == NULL) return vm_fail(vm, "MEM_LIST sin texto");
+            const char *text = in->text;
+            if (text == NULL && vm_pop_text(vm, &text, NULL) != 0) return -1;
             long k = (long)in->num;
             if (k <= 0 || k > 10000) {
                 return vm_fail(vm, "MEM_LIST con limite invalido");
             }
-            char sql[256];
-            snprintf(sql, sizeof(sql),
-                     "SELECT saliencia FROM engrams WHERE contenido LIKE ?1 "
-                     "ORDER BY id DESC LIMIT %ld;", k);
-            char pattern[512];
-            snprintf(pattern, sizeof(pattern), "%%%s%%", in->text);
-            sqlite3_stmt *stmt = NULL;
-            int rc = sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL);
-            if (rc != VM_SQLITE_OK || stmt == NULL) {
-                return vm_fail(vm, "sqlite: prepare LIST");
-            }
-            sqlite3_bind_text(stmt, 1, pattern, -1, VM_SQLITE_TRANSIENT);
-            long found = 0;
-            while ((rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
-                printf("%g\n", sqlite3_column_double(stmt, 0));
-                found++;
-            }
-            sqlite3_finalize(stmt);
+            double *scores = (double *)malloc((size_t)k * sizeof(double));
+            if (scores == NULL) return vm_fail(vm, "sin memoria en LIST");
+            long found = vm_find_literal(vm, text, k, scores, NULL);
+            for (long i = 0; i < found; ++i) printf("%g\n", scores[i]);
+            free(scores);
+            if (found < 0) return -1;
             if (vm_push(vm, (double)found) != 0) return -1;
             break;
         }
@@ -4114,8 +5028,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             size_t cap = 65536;
             char *buf = (char *)malloc(cap);
             if (buf == NULL) return vm_fail(vm, "sin memoria para sandbox");
-            int rc = vm_run_script_sandboxed(vm->db_path, in->text, 5.0,
-                                             buf, cap);
+            int rc = vm_sandbox_run(vm->db_path, in->text, 5.0, 0, buf, cap);
             fputs(buf, stdout);
             free(buf);
             if (vm_push(vm, (double)rc) != 0) return -1;
@@ -4382,33 +5295,37 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             vm->prune_w_threshold = thr_d;
             break;
         }
-        case VM_MOD:
-        case VM_POW:
         case VM_EQ:
         case VM_NE:
         case VM_LT:
         case VM_LE:
         case VM_GT:
         case VM_GE:
+            if (vm_compare(vm, in->op, &a) != 0 || vm_push(vm, a) != 0) {
+                return -1;
+            }
+            break;
         case VM_AND:
         case VM_OR: {
+            int tb;
+            int ta;
+            if (vm_pop_truth(vm, &tb) != 0 || vm_pop_truth(vm, &ta) != 0) {
+                return -1;
+            }
+            int r = (in->op == VM_AND) ? (ta && tb) : (ta || tb);
+            if (vm_push(vm, r ? 1.0 : 0.0) != 0) return -1;
+            break;
+        }
+        case VM_MOD:
+        case VM_POW: {
             double b_d, a_d;
             if (vm_pop(vm, &b_d) != 0 || vm_pop(vm, &a_d) != 0) return -1;
             double r;
-            switch (in->op) {
-            case VM_MOD:
+            if (in->op == VM_MOD) {
                 if (b_d == 0.0) return vm_fail(vm, "MOD por cero");
                 r = fmod(a_d, b_d);
-                break;
-            case VM_POW: r = pow(a_d, b_d); break;
-            case VM_EQ: r = (a_d == b_d) ? 1.0 : 0.0; break;
-            case VM_NE: r = (a_d != b_d) ? 1.0 : 0.0; break;
-            case VM_LT: r = (a_d < b_d) ? 1.0 : 0.0; break;
-            case VM_LE: r = (a_d <= b_d) ? 1.0 : 0.0; break;
-            case VM_GT: r = (a_d > b_d) ? 1.0 : 0.0; break;
-            case VM_GE: r = (a_d >= b_d) ? 1.0 : 0.0; break;
-            case VM_AND: r = (a_d != 0.0 && b_d != 0.0) ? 1.0 : 0.0; break;
-            default: r = (a_d != 0.0 || b_d != 0.0) ? 1.0 : 0.0; break;
+            } else {
+                r = pow(a_d, b_d);
             }
             if (vm_push(vm, r) != 0) return -1;
             break;
@@ -4417,10 +5334,12 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_pop(vm, &a) != 0) return -1;
             if (vm_push(vm, -a) != 0) return -1;
             break;
-        case VM_NOT:
-            if (vm_pop(vm, &a) != 0) return -1;
-            if (vm_push(vm, a == 0.0 ? 1.0 : 0.0) != 0) return -1;
+        case VM_NOT: {
+            int truth;
+            if (vm_pop_truth(vm, &truth) != 0) return -1;
+            if (vm_push(vm, truth ? 0.0 : 1.0) != 0) return -1;
             break;
+        }
         case VM_BUILD_VECTOR: {
             long n = (long)in->num;
             if (in->num != (double)n || n < 0 ||
@@ -4584,7 +5503,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (in->text == NULL) {
                 return vm_fail(vm, "STORE_GLOBAL sin nombre");
             }
-            if (vm_pop(vm, &a) != 0) return -1;
+            if (vm_pop_value(vm, &a) != 0) return -1;
             if (vm_set_global(vm, in->text, a) != 0) {
                 return vm_fail(vm, "sin espacio para globales");
             }
@@ -4596,7 +5515,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             int idx = vm_find_global(vm, in->text);
             if (idx < 0) return vm_fail(vm, "variable no definida");
-            if (vm_push(vm, vm->global_values[idx]) != 0) return -1;
+            if (vm_push_value(vm, vm->global_values[idx]) != 0) return -1;
             break;
         }
         case VM_VOLTAGE: {
@@ -4704,16 +5623,32 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             break;
         }
         case VM_INPUT: {
-            char line[256];
-            if (fgets(line, sizeof(line), stdin) == NULL) {
-                return vm_fail(vm, "INPUT sin datos (EOF)");
-            }
+            size_t line_len = 0;
+            char *line = vm_read_line(vm, "INPUT sin datos (EOF)", &line_len);
+            if (line == NULL) return -1;
             char *end = NULL;
             double v = strtod(line, &end);
-            if (end == line) {
+            int numeric = (end != line);
+            free(line);
+            if (!numeric) {
                 return vm_fail(vm, "INPUT no numerico");
             }
             if (vm_push(vm, v) != 0) return -1;
+            break;
+        }
+        case VM_INPUT_TEXT: {
+            size_t line_len = 0;
+            char *line = vm_read_line(vm, "no queda entrada que leer (EOF)",
+                                      &line_len);
+            if (line == NULL) return -1;
+            if (vm_push_text_owned(vm, line, line_len) != 0) return -1;
+            break;
+        }
+        case VM_INPUT_READY: {
+            fflush(stdout);
+            int c = getc(stdin);
+            if (c != EOF) ungetc(c, stdin);
+            if (vm_push(vm, c != EOF ? 1.0 : 0.0) != 0) return -1;
             break;
         }
         case VM_ACT: {
@@ -4743,6 +5678,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             long argc = packed % 10000;
             if (packed < 0 || argc < 0 || argc > 8) {
                 return vm_fail(vm, "NATIVE_CALL con argumentos invalidos");
+            }
+            if (fn >= 8 && fn <= 13) {
+                if (vm_native_text(vm, fn, argc) != 0) return -1;
+                break;
             }
             double args[8];
             for (long i = argc - 1; i >= 0; --i) {
@@ -4822,13 +5761,16 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             break;
         }
         case VM_MEM_RECALL_HYBRID: {
-            if (in->text == NULL) return vm_fail(vm, "MEM_RECALL_HYBRID sin texto");
+            const char *text = in->text;
+            if (text == NULL && vm_pop_text(vm, &text, NULL) != 0) return -1;
             long k = (long)in->num;
             if (k <= 0 || k > 10000) {
                 return vm_fail(vm, "MEM_RECALL_HYBRID con limite invalido");
             }
             long found = 0;
-            if (vm_mem_recall_hybrid(vm, in->text, k, &found) != 0) return -1;
+            if (vm_mem_recall_hybrid(vm, text, k, &found) != 0) {
+                return -1;
+            }
             if (vm_push(vm, (double)found) != 0) return -1;
             break;
         }
@@ -4970,6 +5912,11 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"HALT", VM_HALT},
     {"PUSH_CONST", VM_PUSH_CONST},
     {"POP", VM_POP},
+    {"PUSH_TEXT", VM_PUSH_TEXT},
+    {"INPUT_TEXT", VM_INPUT_TEXT},
+    {"INPUT_READY", VM_INPUT_READY},
+    {"MEM_RECALL_TEXT", VM_MEM_RECALL_TEXT},
+    {"MEM_RECALL_SIMILAR", VM_MEM_RECALL_SIMILAR},
     {"ADD", VM_ADD},
     {"SUB", VM_SUB},
     {"MUL", VM_MUL},
@@ -5052,6 +5999,46 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"BREAK", VM_BREAK},
 };
 
+static int vm_takes_stack_text(int op)
+{
+    return op == VM_MEM_STORE || op == VM_MEM_RECALL || op == VM_MEM_LIST ||
+           op == VM_MEM_RECALL_HYBRID || op == VM_MEM_RECALL_TEXT ||
+           op == VM_MEM_RECALL_SIMILAR;
+}
+
+/* Cadena entre comillas con escapes \n \t \r \" \\ y nada detras.
+ * Devuelve memoria de malloc, o NULL si esta mal formada. */
+static char *vm_unescape(const char *arg)
+{
+    if (*arg != '"') return NULL;
+    char *out = (char *)malloc(strlen(arg) + 1);
+    if (out == NULL) return NULL;
+    size_t len = 0;
+    const char *p = arg + 1;
+    while (*p != '\0' && *p != '"') {
+        char c = *p++;
+        if (c == '\\') {
+            switch (*p++) {
+            case 'n': c = '\n'; break;
+            case 't': c = '\t'; break;
+            case 'r': c = '\r'; break;
+            case '"': c = '"'; break;
+            case '\\': c = '\\'; break;
+            default:
+                free(out);
+                return NULL;
+            }
+        }
+        out[len++] = c;
+    }
+    if (*p != '"' || p[1] != '\0') {
+        free(out);
+        return NULL;
+    }
+    out[len] = '\0';
+    return out;
+}
+
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
 {
     if (text == NULL || out_code == NULL || out_len == NULL) {
@@ -5072,7 +6059,13 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
         /* Comentario: recortar desde el primer '#' fuera de comillas. */
         char *hash = NULL;
         int quoted = 0;
+        /* Solo PUSH_TEXT tiene escapes; en el resto la barra es literal. */
+        int escapes = strncmp(line + strspn(line, " \t"), "PUSH_TEXT", 9) == 0;
         for (char *c = line; *c != '\0' && hash == NULL; ++c) {
+            if (escapes && quoted && *c == '\\' && c[1] != '\0') {
+                ++c;
+                continue;
+            }
             if (*c == '"') quoted = !quoted;
             if (*c == '#' && !quoted) hash = c;
         }
@@ -5115,7 +6108,17 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
             instr.text = NULL;
             instr.line = src_line;
             instr.column = src_column;
-            if (op_found == VM_MEM_LIST || op_found == VM_MEM_RECALL_HYBRID) {
+            if (op_found == VM_PUSH_TEXT) {
+                instr.text = vm_unescape(arg);
+                if (instr.text == NULL) { failed = 1; break; }
+            } else if (vm_takes_stack_text(op_found) && *arg != '"') {
+                /* Sin cadena: el texto vendra de la pila. El operando
+                 * numerico (tipo o limite) es opcional, pero no basura. */
+                char *end = NULL;
+                instr.num = strtod(arg, &end);
+                if (*end != '\0') { failed = 1; break; }
+            } else if (op_found == VM_MEM_LIST ||
+                       op_found == VM_MEM_RECALL_HYBRID) {
                 /* MEM_LIST / MEM_RECALL_HYBRID "texto" k */
                 if (*arg != '"') { failed = 1; break; }
                 const char *closeq = strchr(arg + 1, '"');
@@ -5148,6 +6151,8 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
                 if (*arg == '\0') { failed = 1; break; }
                 instr.num = strtod(arg, NULL);
             } else if (op_found == VM_MEM_STORE || op_found == VM_MEM_RECALL ||
+                       op_found == VM_MEM_RECALL_TEXT ||
+                       op_found == VM_MEM_RECALL_SIMILAR ||
                        op_found == VM_SNAPSHOT_SAVE ||
                        op_found == VM_SNAPSHOT_LOAD ||
                        op_found == VM_SESSION_OPEN ||

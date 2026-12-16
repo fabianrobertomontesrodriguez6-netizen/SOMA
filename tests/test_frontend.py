@@ -3,10 +3,14 @@
 Ejecutar:  python3 tests/test_frontend.py
 """
 import os
+import shutil
+import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.soma.lexer import tokenize  # noqa: E402
 from src.soma.parser import parse_soma  # noqa: E402
+from src.soma.vm_codegen import soma_vm_text  # noqa: E402
 from src.soma.ast_nodes import NeuronType, SynapseType  # noqa: E402
 
 EXAMPLES = ROOT / "examples"
@@ -765,7 +770,7 @@ imprimir(recuperar("nada"))""", [0.7, -1], stdin="7\n")
         self.assertRejected("para i en rango(0, 5, 0) { }", "paso de rango")
         self.assertRejected("x = 3 & 2", "desconocida: &")
         self.assertRejected("si 1 { neuron LIF { } }", "dentro de si")
-        self.assertRejected('imprimir("hola")', "expresion")
+        self.assertRejected('imprimir("hola)', "texto sin cerrar")
         self.assertRejected("x = 1 +\nvar y2 = 3", "expresion")
 
     def test_truncated_program_is_a_syntax_error(self):
@@ -919,7 +924,7 @@ imprimir(guarda(0.25))""", [0, 0, 2, 1, 0.25])
             "fn pensar() { }": "nombre de funcion no valido",
             "fn 3() { }": "nombre de funcion no valido",
             "fn f(limite) { }": "reservado",
-            "fn f(a: texto) { }": "tipo de parametro no soportado",
+            "fn f(a: vector) { }": "tipo de parametro no soportado",
             "fn f(a = 1, b) { }": "necesita valor por defecto",
             "x = 1 fn f(a = x) { }": "debe ser una constante",
             "fn f(a b) { }": "se esperaba ','",
@@ -1014,6 +1019,420 @@ imprimir(f(1))""", [82])
         r, _ = run_soma_cli("vmrun", str(EXAMPLES / "vm_funciones_demo.soma"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.stdout.split(), ["300.879", "60"])
+
+
+class TestTexts(TestBodyControlBase):
+    """Textos como valores (via VM)."""
+
+    def assertOutput(self, body, lines, stdin="", db=False):
+        r = self.run_body(body, stdin=stdin, db=db)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "".join(x + "\n" for x in lines))
+
+    def assertFails(self, body, message, stdin=""):
+        r = self.run_body(body, stdin=stdin)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertRegex(r.stderr, r"error VM l\d+:c\d+: ")
+        self.assertIn(message, r.stderr)
+
+    def test_print_concat_and_variables(self):
+        self.assertOutput("""
+nombre = "Ana"
+saludo = "Hola, " + nombre + "."
+imprimir(saludo, 3, "")
+nombre = 5
+imprimir(nombre)""", ["Hola, Ana.", "3", "", "5"])
+
+    def test_escapes_and_special_characters(self):
+        self.assertOutput(
+            r'imprimir("a\"b", "c\\d", "x\ty", "dos\nlineas", "# no", "\\")'
+            "\nimprimir(\"ñ €  fin\") # comentario \"con comillas\"",
+            ['a"b', "c\\d", "x\ty", "dos", "lineas", "# no", "\\",
+             "ñ €  fin"])
+
+    def test_comparisons_and_truth(self):
+        cases = {
+            '"a" == "a"': 1, '"a" == "b"': 0, '"a" != "b"': 1,
+            '"a" < "b"': 1, '"b" <= "a"': 0, '"abc" > "ab"': 1,
+            '"5" == 5': 0, '"5" != 5': 1, '"" == 0': 0,
+            'no ""': 1, 'no "x"': 0, '"x" y 2': 1, '"" o ""': 0,
+        }
+        body = "\n".join(f"imprimir({e})" for e in cases)
+        self.assertOutput(body, [str(v) for v in cases.values()])
+        self.assertOutput(
+            'si "" { imprimir(1) } sino { imprimir(2) }\n'
+            't = "aaa" n = 0 mientras t != "" y n < 3 { n = n + 1 }\n'
+            "imprimir(n)", ["2", "3"])
+
+    def test_conversions(self):
+        self.assertOutput("""
+imprimir(texto(3) + "!", texto(2.5), texto(1234567), texto(-0), texto("a"))
+imprimir(numero("42") + 1, numero(" -1.5e2 "), numero(7))
+imprimir(es_numero("3.5"), es_numero("3x"), es_numero(""), es_numero("nan"),
+         es_numero("0x10"), es_numero("inf"), es_numero("1e999"), es_numero(3))
+""", ["3!", "2.5", "1234567", "0", "a", "43", "-150", "7",
+      "1", "0", "0", "0", "0", "0", "0", "1"])
+
+    def test_text_functions_use_characters(self):
+        self.assertOutput("""
+imprimir(longitud("ñandú"), longitud(""), longitud("€uro"))
+imprimir(minusculas("ÁRBOL Ñu ÜÉ × 3 ß"))
+imprimir(contiene("casa azul", "azul"), contiene("casa", "Casa"),
+         contiene("casa", ""))""",
+                          ["5", "0", "4", "árbol ñu üé × 3 ß", "1", "0", "1"])
+
+    def test_type_errors(self):
+        cases = {
+            '"tengo " + 3': "sumar un texto y un numero",
+            '3 + "a"': "sumar un texto y un numero",
+            '"a" - "b"': "se esperaba un numero",
+            '"a" * 2': "se esperaba un numero",
+            '-"a"': "se esperaba un numero",
+            '"a" < 1': "ordenar un texto y un numero",
+            'abs("a")': "se esperaba un numero",
+            'spikes("0")': "se esperaba un numero",
+            'longitud(5)': "se esperaba un texto",
+            'contiene("a", 1)': "se esperaba un texto",
+            'numero("tres")': "el texto no es un numero",
+            'recuperar(1 + 1)': "se esperaba un texto",
+        }
+        for expr, message in cases.items():
+            with self.subTest(expr=expr):
+                self.assertFails(f"imprimir({expr})", message)
+        for stmt in ('pensar "a"', 'excitar 0 con "a"', 'excitar "0" con 1',
+                     'recordar "a" saliencia = "b"', 'olvidar "a"'):
+            with self.subTest(stmt=stmt):
+                self.assertFails(stmt, "se esperaba un numero")
+        self.assertFails("x = 5\nrecordar x", "se esperaba un texto")
+        self.assertFails('para i en rango("a") { }', "ordenar un texto")
+
+    def test_syntax_errors(self):
+        self.assertRejected('imprimir("hola', "texto sin cerrar")
+        self.assertRejected('recordar "hola', "texto sin cerrar")
+        self.assertRejected('imprimir("dos\nlineas")', "texto sin cerrar")
+        self.assertRejected(r'imprimir("a\qb")', "escape no valido")
+        self.assertRejected("recordar 5", "se esperaba un texto")
+        self.assertRejected('guardar x', "se esperaba un texto")
+        self.assertRejected("fn texto(a) { }", "nombre de funcion no valido")
+        self.assertRejected('para i en rango(0, 5, "a") { }', "paso de rango")
+        with self.assertRaises(Exception) as ctx:
+            parse_soma('neuron LIF { }\nx = "ab\\qc"\n')
+        self.assertIn("l2:c8", str(ctx.exception))
+
+    def test_function_names_can_be_variables(self):
+        self.assertOutput("""
+texto = "a"
+numero = 4
+imprimir(texto(numero) + texto)""", ["4a"])
+
+    def test_functions_with_texts(self):
+        self.assertOutput("""
+fn repite(t: texto, n, sep = "-") {
+    si n <= 1 { retorna t }
+    retorna t + sep + repite(t, n - 1, sep)
+}
+fn nada() { }
+imprimir(repite("ab", 3), repite("x", 2, "\\n"), nada())""",
+                          ["ab-ab-ab", "x", "x", "0"])
+
+    def test_reading_texts(self):
+        self.assertOutput("""
+imprimir("nombre?")
+nombre = leer_texto()
+edad = leer_entrada()
+n = 0
+mientras hay_entrada() { linea = leer_texto() n = n + 1 imprimir("[" + linea + "]") }
+imprimir(nombre, edad, n)""",
+                          ["nombre?", "[]", "[ con espacios ]", "[ñ]",
+                           "[ultima]", "Ana María", "30", "4"],
+                          stdin="Ana María\r\n30\n\n con espacios \nñ\nultima")
+        self.assertFails("x = leer_texto()", "no queda entrada")
+        self.assertOutput("imprimir(hay_entrada())", ["0"])
+
+    def test_long_line_is_one_text(self):
+        self.assertOutput("imprimir(longitud(leer_texto()), leer_texto())",
+                          ["5000", "fin"], stdin="a" * 5000 + "\nfin\n")
+        self.assertFails("x = leer_texto()", "demasiado largo",
+                         stdin="a" * (2 ** 20 + 1))
+
+    def test_input_cannot_forge_a_text(self):
+        # strtod acepta nan(carga); esta imitaria la etiqueta de un texto.
+        self.assertOutput('t = "secreto"\nx = leer_entrada()\n'
+                          "imprimir(x == t, es_numero(x), x == x)",
+                          ["0", "1", "0"], stdin="nan(0x4000000000000)\n")
+
+    def test_memory_with_computed_texts(self):
+        self.assertOutput(r"""
+clave = "color"
+recordar clave + "=" + "azul \"marino\"" como semantica saliencia = 0.8
+recordar "linea\npartida" saliencia = 0.4
+imprimir(recuperar(clave + "="), recuperar_texto(clave), recuperar_texto("nada"))
+imprimir(recuperar_texto("\npart"))
+recuperar clave
+recuperar clave + "=" limite = 3
+si recuperar_texto("nada") == "" { imprimir("vacio") }""",
+                          ["0.8", 'color=azul "marino"', "", "linea",
+                           "partida", "0.8", "0.8", "1", "vacio"], db=True)
+
+    def test_queries_take_wildcards_literally(self):
+        self.assertOutput(r"""
+recordar "descuento del 100 por cien" saliencia = 0.5
+recordar "exacto 50% aqui" saliencia = 0.7
+recordar "ruta c:\\tmp_x" saliencia = 0.9
+imprimir(recuperar("100%cien"), recuperar("d_scuento"), recuperar("50%"))
+imprimir(recuperar("c:\\tmp_"), recuperar("DESCUENTO"))""",
+                          ["-1", "-1", "0.7", "0.9", "0.5"])
+
+    def test_similar_recall_handles_accents_and_operators(self):
+        self.assertOutput("""
+imprimir("[" + recuperar_similar("algo") + "]")
+recordar "una casa azul"
+recordar "el ñandú corre"
+recordar "pan AND queso OR vino"
+imprimir(recuperar_similar("¿y el ÑANDÚ?"))
+imprimir(recuperar_similar("NOT queso"))
+imprimir(recuperar_similar("casa \\" NEAR( *"))""",
+                          ["[]", "el ñandú corre", "pan AND queso OR vino",
+                           "una casa azul"])
+
+    def test_very_long_query(self):
+        self.assertOutput("""
+recordar "aguja"
+q = "palabra "
+para i en rango(9) { q = q + q }
+imprimir(longitud(q), recuperar(q), recuperar_similar("aguja " + q))
+para i en rango(7) { q = q + q }
+imprimir(longitud(q), recuperar(q))
+recordar q + "fin" saliencia = 0.6
+imprimir(recuperar(q + "FIN"))
+# Muchas palabras distintas: caben todas en la consulta del indice.
+v = "" para i en rango(1000) { v = v + " palabro" + texto(i) }
+imprimir(recuperar_similar("aguja" + v))""",
+                          ["4096", "-1", "aguja", "524288", "-1", "0.6",
+                           "aguja"])
+
+    def test_recall_ignores_case_with_accents(self):
+        self.assertOutput("""
+recordar "El ñandú ÁRBOL corre" saliencia = 0.4
+recordar "cumplo un año" saliencia = 0.6
+imprimir(recuperar("ÑANDÚ"), recuperar("el Ñandú árbol"),
+         recuperar_texto("Árbol"), recuperar("AÑO"))
+imprimir(recuperar("ano"), recuperar("nandu"))
+recuperar "ÑANDÚ" limite = 5""",
+                          ["0.4", "0.4", "El ñandú ÁRBOL corre", "0.6",
+                           "-1", "-1", "0.4", "1"])
+        # Misma frase con otras mayusculas y sin tildes: mismo vector.
+        self.assertOutput('recordar "El Ñandú"\n'
+                          'recuperar_hibrido "EL ÑANDÚ" limite = 1\n'
+                          'recuperar_hibrido "el nandu" limite = 1',
+                          ["1", "1", "0.7", "1"])
+
+    def test_similar_recall_only_returns_related(self):
+        frases = ["Me llamo Ana", "mi color favorito es el azul",
+                  "tengo dos gatos", "vivo en Cádiz desde 2019",
+                  "el coche es rojo", "mi canción preferida es lenta",
+                  "soy profesora"]
+        casos = {
+            "¿cómo me llamo?": "Me llamo Ana",
+            "¿Cómo se llama?": "Me llamo Ana",
+            "¿CUÁL ES MI COLOR?": "mi color favorito es el azul",
+            "¿cómo es mi gato?": "tengo dos gatos",
+            "¿qué dije de CADIZ?": "vivo en Cádiz desde 2019",
+            "¿canciones?": "mi canción preferida es lenta",
+            "¿la cancion?": "mi canción preferida es lenta",
+            "¿de qué color es el coche?": "el coche es rojo",
+            "¿«gatos»?": "tengo dos gatos",
+            "¿quién soy?": "soy profesora",
+            "¿qué tiempo hace?": "", "¿cómo es el mar?": "",
+            "¿qué pasó en 2018?": "", "¿y en 2019?":
+                "vivo en Cádiz desde 2019",
+            "": "", "¿?": "", "!!!": "", "😀": "",
+        }
+        body = "".join(f'recordar "{f}"\n' for f in frases) + "".join(
+            f'imprimir("[" + recuperar_similar("{q}") + "]")\n'
+            for q in casos)
+        r = self.run_body(body)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (q, esperado), linea in zip(casos.items(),
+                                        r.stdout.splitlines()):
+            with self.subTest(q=q):
+                self.assertEqual(linea, f"[{esperado}]")
+
+    def test_similar_recall_prefers_coverage_then_recency(self):
+        self.assertOutput("""
+recordar "mi comida favorita es la pizza"
+recordar "mi color favorito es el azul"
+recordar "mi comida es a las dos"
+imprimir(recuperar_similar("mi comida favorita"))
+recordar "el perro ladra"
+recordar "el perro ladra"
+consolidar
+recordar "gato uno" recordar "gato uno"
+imprimir(recuperar_similar("perro"), recuperar_similar("gato"))""",
+                          ["mi comida favorita es la pizza",
+                           "el perro ladra", "gato uno"])
+
+    def test_similar_recall_with_external_embedder(self):
+        # Vectores de dos ejes: felino~gato con coseno 0.8; el resto, 0.
+        script = (
+            "import sys\n"
+            "t = sys.stdin.read()\n"
+            "v = [0.0] * 64\n"
+            "if 'gato' in t: v[0] = 1.0\n"
+            "elif 'felino' in t: v[0], v[1] = 0.8, 0.6\n"
+            "else: v[2 + len(t) % 50] = 1.0\n"
+            "print(*v)\n")
+        body = ('recordar "un gato"\nrecordar "la mesa verde"\n'
+                'imprimir("[" + recuperar_similar("felino") + "]",\n'
+                '"[" + recuperar_similar("avion") + "]",\n'
+                'recuperar_similar("mesa"))')
+        with tempfile.TemporaryDirectory(prefix="soma_emb_") as tmp:
+            path = Path(tmp) / "e.py"
+            path.write_text(script)
+            base = {"SOMA_EMBED_CMD": f"{sys.executable} {path}"}
+            for extra, felino in (({}, "[un gato]"),
+                                  ({"SOMA_SIMILAR_MIN": "0.9"}, "[]")):
+                with self.subTest(extra=extra), \
+                        unittest.mock.patch.dict(os.environ,
+                                                 {**base, **extra}):
+                    self.assertOutput(body, [felino, "[]", "la mesa verde"])
+            asm = Path(tmp) / "p.txt"
+            asm.write_text(soma_vm_text("neuron LIF { }\n" + body))
+            with unittest.mock.patch.dict(os.environ, base):
+                out = self.run_without_vec0(tmp, str(asm))
+            self.assertEqual(out, "[un gato]\n[]\nla mesa verde\n")
+
+    def run_without_vec0(self, tmp, *args):
+        """Ejecuta la VM donde no encuentra extensions/vec0.so."""
+        sim = shutil.copy(ROOT / "build" / "soma_sim", tmp)
+        r = subprocess.run([sim, "vm", *args], capture_output=True,
+                           text=True, cwd=tmp, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_old_vectors_are_recomputed_once(self):
+        vec0 = ROOT / "extensions" / "vec0.so"
+
+        def vectors(db):
+            con = sqlite3.connect(db)
+            try:
+                rows = [con.execute("SELECT vec FROM engram_vectors "
+                                    "ORDER BY engram_id").fetchall()]
+                if vec0.exists():
+                    con.enable_load_extension(True)
+                    con.load_extension(str(vec0))
+                    rows.append(con.execute(
+                        "SELECT embedding FROM engram_vec "
+                        "ORDER BY rowid").fetchall())
+                return rows
+            finally:
+                con.close()
+
+        with tempfile.TemporaryDirectory(prefix="soma_mig_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            src = Path(tmp) / "p.soma"
+
+            def run(body):
+                src.write_text("neuron LIF { }\n" + body, encoding="utf-8")
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                    capture_output=True, text=True, cwd=ROOT, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+            run('recordar "el ñandú"\nrecordar "Gato"\n')
+            good = vectors(db)
+            self.assertEqual(len(set(map(str, good))), 1)
+            # Deja la base como la version anterior, con otros vectores.
+            con = sqlite3.connect(db)
+            junk = struct.pack("64f", *([1.0] + [0.0] * 63))
+            con.execute("UPDATE engram_vectors SET vec=?", (junk,))
+            con.execute("UPDATE embed_meta SET value='2'")
+            con.commit()
+            if vec0.exists():
+                con.enable_load_extension(True)
+                con.load_extension(str(vec0))
+                con.execute("UPDATE engram_vec SET embedding=?", (junk,))
+                con.commit()
+            con.close()
+            self.assertNotEqual(vectors(db), good)
+            # Primera apertura sin la extension; la segunda rehace vec0.
+            asm = Path(tmp) / "nada.txt"
+            asm.write_text("HALT\n")
+            self.run_without_vec0(tmp, str(asm), db)
+            self.assertEqual(vectors(db)[0], good[0])
+            run("imprimir(1)\n")
+            self.assertEqual(vectors(db), good)
+
+    def test_garbage_is_collected(self):
+        # ~400 MB de textos temporales: sin recolector pasa de 64 MiB.
+        self.assertOutput("""
+base = "0123456789"
+para i en rango(12) { base = base + base }
+vivo = "sigo aqui"
+fn largo(t) { u = t + t retorna longitud(u) }
+total = 0
+para i en rango(5000) { total = total + largo(base) }
+imprimir(total, vivo)""", ["4.096e+08", "sigo aqui"])
+
+    def test_text_limits(self):
+        self.assertFails('t = "ab"\nmientras 1 { t = t + t }',
+                         "texto demasiado largo")
+
+    def test_texts_survive_snapshot_and_transactions(self):
+        self.assertOutput("""
+t = "a" + "b"
+guardar "c"
+cargar "c"
+en_transaccion { recordar t + "c" saliencia = 1 }
+imprimir(recuperar_texto("abc"), t)""", ["abc", "ab"], db=True)
+
+    def test_script_does_not_take_the_program_input(self):
+        # Por un tubo y sin leer antes: nada queda en el bufer del padre,
+        # asi que un hijo que heredara la entrada se llevaria la linea.
+        with tempfile.TemporaryDirectory(prefix="soma_scr_") as tmp:
+            db = str(Path(tmp) / "s.db")
+            asm = Path(tmp) / "lee.txt"
+            asm.write_text("INPUT_TEXT\nPRINT\nHALT\n")
+            sim = str(ROOT / "build" / "soma_sim")
+            subprocess.run([sim, "script-save", db, "lee", str(asm)],
+                           check=True, capture_output=True)
+            src = Path(tmp) / "p.soma"
+            src.write_text('neuron LIF { }\nejecutar "lee"\n'
+                           'imprimir("padre " + leer_texto())\n')
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                capture_output=True, text=True, input="uno\n", cwd=ROOT,
+                timeout=60)
+            self.assertEqual(r.stdout, "padre uno\n", r.stderr)
+            # Lanzado a mano si puede leer lo que se le pase.
+            r = subprocess.run([sim, "script-run", db, "lee"], text=True,
+                               capture_output=True, input="dos\n", timeout=60)
+            self.assertEqual(r.stdout, "dos\n", r.stderr)
+
+    def test_dialogue_demo_remembers_between_runs(self):
+        demo = str(EXAMPLES / "vm_dialogo_demo.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_dlg_") as tmp:
+            def talk(text):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "m.db")],
+                    capture_output=True, text=True, input=text, cwd=ROOT,
+                    timeout=120)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                return r.stdout.splitlines()[1:]
+            self.assertEqual(
+                talk("¿hola?\nMe llamo Ana\nmi color favorito es el azul\n"
+                     "ADIOS\nno leida\n"),
+                ["No recuerdo nada sobre eso.",
+                 "Guardado con importancia 0.3.",
+                 "Guardado con importancia 0.6.", "Hasta luego."])
+            self.assertEqual(
+                talk("¿cómo me llamo?\n¿qué coche tengo?\n"
+                     "¿cuál es mi color?\n"),
+                ["Recuerdo esto: Me llamo Ana",
+                 "No recuerdo nada sobre eso.",
+                 "Recuerdo esto: mi color favorito es el azul",
+                 "Hasta luego."])
 
 
 if __name__ == "__main__":

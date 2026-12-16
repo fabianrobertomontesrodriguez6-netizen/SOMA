@@ -104,6 +104,7 @@ Unidades: ms, mV, pA, MΩ, nS (HH usa µA/cm²).
   límites de CPU/memoria y la DB en solo lectura.
 - Entorno: `SOMA_VEC0_PATH` (extensión vec0), `SOMA_EMBED_CMD` (embedder:
   texto por stdin, 64 floats por stdout; si falla, hashing interno),
+  `SOMA_SIMILAR_MIN` (coseno mínimo de `recuperar_similar` con embedder),
   `SOMA_AUTHOR` (procedencia de scripts), `SOMA_SIM_BIN` (binario del
   sandbox cuando el proceso no es `soma_sim`).
 
@@ -150,6 +151,37 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Ola: textos como valores (2026-12-16)
+
+Textos en variables, parámetros, `+`, comparaciones, `imprimir` y memoria;
+`leer_texto()`, `hay_entrada()`, `recuperar_texto()`, `recuperar_similar()` y
+funciones de texto. Solo vía VM. Tests en `TestTexts` y `test_vm_texts`;
+demo en `examples/vm_dialogo_demo.soma`.
+
+- Un valor sigue siendo un `double`: el texto es un NaN con etiqueta
+  (`VM_TEXT_TAG`) y su índice en `vm->texts`. `vm_pop` rechaza textos y
+  `vm_push` normaliza los NaN ajenos; un opcode que admita ambos tipos usa
+  `vm_pop_value`/`vm_push_value`.
+- El recolector corre solo entre instrucciones y marca pila, locales y
+  globales. Si las colecciones llegan a guardar textos, hay que marcarlas.
+- Cambios de conducta: `\` inicia un escape en los textos de `.soma`; `%` y
+  `_` ya no son comodines al recuperar.
+- Arreglado: un script lanzado con `ejecutar` heredaba la entrada estándar y
+  podía llevarse las líneas del programa (`script-run` sí la conserva).
+- Recuperar: la búsqueda literal (`vm_find_literal`) ignora mayúsculas también
+  con tilde. `vm_normalize_words` es la única normalización de palabras y la
+  comparten hashing, FTS y `vm_mem_recall_similar`.
+- `recuperar_similar` devuelve `""` si nada se relaciona: exige una palabra con
+  contenido en común o, solo con embedder externo, coseno ≥ 0.5
+  (`SOMA_SIMILAR_MIN`). El coseno del hashing es ruido: no usarlo de umbral.
+- Cambiar el hashing exige subir `VM_EMB_ALGO_VERSION` (ahora 3): al abrir la
+  DB se recalculan los vectores y se rehace `engram_vec`, porque vec0 no
+  admite `INSERT OR REPLACE` (falla en silencio). Si los vectores eran de un
+  embedder externo, esa primera apertura debe tener `SOMA_EMBED_CMD` puesto.
+- Sabido y sin tocar: un embedder externo que escriba >64 KB antes de leer se
+  bloquea.
+- Falta: subcadenas y reemplazo.
+
 ## Ola: funciones en el cuerpo (2026-12-16)
 
 `fn`/`retorna` con parámetros (por defecto y anotados), locales por llamada
@@ -179,9 +211,7 @@ comentarios `#`, solo por la vía VM y sin opcodes nuevos. Tests en
 - Cambio de conducta: una palabra desconocida en el nivel superior es un
   error (antes se saltaba, y `mientra c { … }` ejecutaba el bloque).
   Dentro de los bloques declarativos aún se ignora.
-- Falta de la gramática de la tesis: listas y diccionarios, y variables y
-  salida de texto (la VM no tiene valores de texto ni opcode para
-  imprimirlos).
+- Falta de la gramática de la tesis: listas y diccionarios.
 
 ## Ola cerrada: prototipo literal + vec0
 
@@ -241,8 +271,8 @@ diff antes de commitearlo; `make test` no lo necesita.
   **voz como interfaz** (escuchar por micrófono y hablar, vía STT/TTS
   externos como primitivas del lenguaje) en vez de que generar tokens
   sea el fin. Requiere antes que el lenguaje tenga casi todo el
-  stack: colecciones y textos en el frontend de cuerpo (bucles,
-  variables y funciones ya están), E/S de voz/texto en el lenguaje, tareas de aprendizaje con recompensa
+  stack: colecciones en el frontend de cuerpo (bucles, variables,
+  funciones, textos y E/S de texto ya están), E/S de voz, tareas de aprendizaje con recompensa
   expresables en `.soma`, y sinaptogénesis (altas estructurales).
   Un prototipo reservoir+Python se descartó por no cumplir esto.
   Nombre del objetivo: **AGI** (en el sentido funcional de arriba:
