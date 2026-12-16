@@ -1258,6 +1258,79 @@ recuperar "ÑANDÚ" limite = 5""",
             with self.subTest(q=q):
                 self.assertEqual(linea, f"[{esperado}]")
 
+    def ask(self, phrases, cases):
+        """Guarda las frases y comprueba la respuesta a cada pregunta."""
+        body = "".join(f'recordar "{p}"\n' for p in phrases) + "".join(
+            f'imprimir("[" + recuperar_similar("{q}") + "]")\n'
+            for q in cases)
+        r = self.run_body(body)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(len(lines), len(cases))
+        for (q, expected), line in zip(cases.items(), lines):
+            with self.subTest(q=q):
+                self.assertEqual(line, f"[{expected}]")
+
+    def test_similar_recall_knows_synonyms(self):
+        self.ask(["mi automóvil es rojo", "resido en Cádiz",
+                  "el doctor se apellida Ruiz", "mi felino duerme mucho",
+                  "adquirí una guitarra", "mi padre es de León",
+                  "mi celular está roto", "me encanta el chocolate"],
+                 {"¿de qué color es el coche?": "mi automóvil es rojo",
+                  "¿y los coches?": "mi automóvil es rojo",
+                  "¿dónde vivo?": "resido en Cádiz",
+                  "¿quién es mi médica?": "el doctor se apellida Ruiz",
+                  "háblame de mi gato": "mi felino duerme mucho",
+                  "¿qué me compré?": "adquirí una guitarra",
+                  "¿de dónde es papá?": "mi padre es de León",
+                  "¿y mi teléfono?": "mi celular está roto",
+                  "¿qué me gusta?": "me encanta el chocolate",
+                  "¿tengo un barco?": ""})
+
+    def test_similar_recall_tells_words_apart(self):
+        self.ask(["la entrada es libre", "mi casa es grande",
+                  "el puerto está cerrado", "pagué la cuenta",
+                  "me llamo Ana", "trabajo en un banco"],
+                 {"¿qué libro leí?": "", "¿y los libros?": "",
+                  "¿eran libres?": "la entrada es libre",
+                  "¿fue un caso raro?": "", "¿y la puerta?": "",
+                  "un cuento": "", "¿me gusta algo?": "",
+                  "¿cómo te llamas?": "me llamo Ana",
+                  "¿dónde trabajabas?": "trabajo en un banco",
+                  "¿y el barco?": ""})
+
+    def test_similar_recall_prefers_exact_over_synonym(self):
+        self.ask(["mi automóvil es azul", "mi coche es rojo",
+                  "el auto de Ana es verde"],
+                 {"¿mi coche?": "mi coche es rojo",
+                  "¿mi automóvil?": "mi automóvil es azul"})
+
+    def test_own_synonyms_file_and_missing_lexicon(self):
+        body = ('recordar "la nave zarpa"\n'
+                'imprimir("[" + recuperar_similar("cacharro") + "]",'
+                '"[" + recuperar_similar("barco") + "]",'
+                '"[" + recuperar_similar("naves") + "]")')
+        ext = ROOT / "extensions"
+        with tempfile.TemporaryDirectory(prefix="soma_lex_") as tmp:
+            lex = Path(tmp)
+            with unittest.mock.patch.dict(os.environ, SOMA_LEXICO_DIR=tmp):
+                # Sin datos: solo plurales y terminaciones.
+                self.assertOutput(body, ["[]", "[]", "[la nave zarpa]"])
+                shutil.copy(ext / "lexico_es.bin", lex)
+                shutil.copy(ext / "sinonimos_es.txt", lex)
+                self.assertOutput(body, ["[]"] + ["[la nave zarpa]"] * 2)
+                (lex / "sinonimos_extra_es.txt").write_text(
+                    "# propio\nCACHARRO nave # fin\n", encoding="utf-8")
+                self.assertOutput(body, ["[la nave zarpa]"] * 3)
+                # Danado: avisa y sigue sin el.
+                data = (ext / "lexico_es.bin").read_bytes()
+                for bad in (b"", b"basura", data[:1000],
+                            data[:12] + b"\xff" * 4 + data[16:]):
+                    (lex / "lexico_es.bin").write_bytes(bad)
+                    r = self.run_body(body)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("no es valido", r.stderr)
+
     def test_similar_recall_prefers_coverage_then_recency(self):
         self.assertOutput("""
 recordar "mi comida favorita es la pizza"
@@ -1273,17 +1346,17 @@ imprimir(recuperar_similar("perro"), recuperar_similar("gato"))""",
                            "el perro ladra", "gato uno"])
 
     def test_similar_recall_with_external_embedder(self):
-        # Vectores de dos ejes: felino~gato con coseno 0.8; el resto, 0.
+        # Vectores de dos ejes: zarpas~gato con coseno 0.8; el resto, 0.
         script = (
             "import sys\n"
             "t = sys.stdin.read()\n"
             "v = [0.0] * 64\n"
             "if 'gato' in t: v[0] = 1.0\n"
-            "elif 'felino' in t: v[0], v[1] = 0.8, 0.6\n"
+            "elif 'zarpas' in t: v[0], v[1] = 0.8, 0.6\n"
             "else: v[2 + len(t) % 50] = 1.0\n"
             "print(*v)\n")
         body = ('recordar "un gato"\nrecordar "la mesa verde"\n'
-                'imprimir("[" + recuperar_similar("felino") + "]",\n'
+                'imprimir("[" + recuperar_similar("zarpas") + "]",\n'
                 '"[" + recuperar_similar("avion") + "]",\n'
                 'recuperar_similar("mesa"))')
         with tempfile.TemporaryDirectory(prefix="soma_emb_") as tmp:

@@ -150,4 +150,6 @@ NOTAS_COMPLETAS.md Plan y notas de referencia
 
 ## Licencia
 
-Código MIT; especificación CC BY 4.0 (ver [`LICENSE`](LICENSE)).
+Código MIT; especificación CC BY 4.0 (ver [`LICENSE`](LICENSE)). El diccionario y el
+tesauro español de `extensions/` conservan sus licencias, MPL 1.1 y LGPL 2.1 (ver
+[`extensions/LEXICO.md`](extensions/LEXICO.md)).

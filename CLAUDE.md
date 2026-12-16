@@ -104,6 +104,7 @@ Unidades: ms, mV, pA, MΩ, nS (HH usa µA/cm²).
   límites de CPU/memoria y la DB en solo lectura.
 - Entorno: `SOMA_VEC0_PATH` (extensión vec0), `SOMA_EMBED_CMD` (embedder:
   texto por stdin, 64 floats por stdout; si falla, hashing interno),
+  `SOMA_LEXICO_DIR` (carpeta del léxico, sin rutas de reserva),
   `SOMA_SIMILAR_MIN` (coseno mínimo de `recuperar_similar` con embedder),
   `SOMA_AUTHOR` (procedencia de scripts), `SOMA_SIM_BIN` (binario del
   sandbox cuando el proceso no es `soma_sim`).
@@ -172,12 +173,20 @@ demo en `examples/vm_dialogo_demo.soma`.
   con tilde. `vm_normalize_words` es la única normalización de palabras y la
   comparten hashing, FTS y `vm_mem_recall_similar`.
 - `recuperar_similar` devuelve `""` si nada se relaciona: exige una palabra con
-  contenido en común o, solo con embedder externo, coseno ≥ 0.5
+  contenido en común (misma palabra en otra forma, o sinónimo) o, solo con embedder externo, coseno ≥ 0.5
   (`SOMA_SIMILAR_MIN`). El coseno del hashing es ruido: no usarlo de umbral.
 - Cambiar el hashing exige subir `VM_EMB_ALGO_VERSION` (ahora 3): al abrir la
   DB se recalculan los vectores y se rehace `engram_vec`, porque vec0 no
   admite `INSERT OR REPLACE` (falla en silencio). Si los vectores eran de un
   embedder externo, esa primera apertura debe tener `SOMA_EMBED_CMD` puesto.
+- `lexicon.c`: lemas y sinónimos, sin dependencias de la VM. Los candidatos
+  salen de recorrer el vocabulario de FTS5 (`fts5vocab`) con
+  `lex_query_match`, que es la única definición de «palabras relacionadas».
+  Si dos palabras pueden ser nombres, sus lecturas verbales no cuentan
+  (libro/libre coinciden en «librar»).
+- Datos en `extensions/` (licencias propias, ver `LEXICO.md`), generados por
+  `tools/build_lexico.py`; `sinonimos_extra_es.txt` se edita a mano. Cambiar
+  el formato del binario exige cambiar generador y cargador a la vez.
 - Sabido y sin tocar: un embedder externo que escriba >64 KB antes de leer se
   bloquea.
 - Falta: subcadenas y reemplazo.
@@ -258,8 +267,8 @@ diff antes de commitearlo; `make test` no lo necesita.
 - Desviaciones menores del Apéndice B: `engram_vectors` sigue siendo
   BLOB (+ `engram_vec` vec0 en paralelo);
   `bytecode`/`aprobado`/`recalls.session_id` según arriba.
-- Modelo semántico propio empaquetado (hoy el embedder externo hay que
-  aportarlo por `SOMA_EMBED_CMD`).
+- Modelo semántico propio empaquetado (hoy hay léxico de sinónimos, pero el
+  embedder externo hay que aportarlo por `SOMA_EMBED_CMD`).
 - **AGI nativo en Soma (futuro, no para ahora)**: una AGI construida
   *en el propio lenguaje* (programas `.soma` con cuerpos
   neuronales que aprenden en línea), no un driver de Python que maneje

@@ -10,8 +10,8 @@ SOMA_SIM := $(BUILD_DIR)/soma_sim
 TEST_NEURON := $(BUILD_DIR)/test_neuron
 TEST_SYNAPSE := $(BUILD_DIR)/test_synapse
 TEST_VM := $(BUILD_DIR)/test_vm
-RT_SRC := src/runtime/neuron.c src/runtime/synapse.c src/runtime/sim.c src/runtime/vm.c
-RT_HDR := src/runtime/neuron.h src/runtime/synapse.h src/runtime/sim.h src/runtime/vm.h
+RT_SRC := src/runtime/neuron.c src/runtime/synapse.c src/runtime/sim.c src/runtime/vm.c src/runtime/lexicon.c
+RT_HDR := src/runtime/neuron.h src/runtime/synapse.h src/runtime/sim.h src/runtime/vm.h src/runtime/lexicon.h
 
 .PHONY: all test demo bench clean
 
@@ -30,7 +30,7 @@ $(TEST_SYNAPSE): tests/test_synapse.c $(RT_SRC) $(RT_HDR) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/test_synapse.c $(RT_SRC) -o $@ $(LDLIBS)
 
 $(TEST_VM): tests/test_vm.c $(RT_SRC) $(RT_HDR) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/test_vm.c src/runtime/neuron.c src/runtime/synapse.c src/runtime/sim.c src/runtime/vm.c -o $@ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/test_vm.c $(RT_SRC) -o $@ $(LDLIBS)
 
 test: $(SOMA_SIM) $(TEST_NEURON) $(TEST_SYNAPSE) $(TEST_VM)
 	./$(TEST_NEURON)

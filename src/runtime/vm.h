@@ -27,8 +27,8 @@ extern "C" {
  *   MEM_RECALL_TEXT ["txt"]    -> push(contenido del engrama mas reciente
  *                       que contiene txt, o "" si no hay)
  *   MEM_RECALL_SIMILAR ["txt"] -> push(contenido del engrama mas
- *                       relacionado con txt, o "" si ninguno lo esta:
- *                       ver vm_mem_recall_similar)
+ *                       relacionado con txt, por lemas y sinonimos
+ *                       (lexicon.h), o "" si ninguno lo esta)
  *   MEM_RECALL, MEM_RECALL_TEXT y MEM_LIST no distinguen mayusculas,
  *   tampoco en las letras latinas con tilde
  *   MEM_STORE, MEM_RECALL*, MEM_LIST y MEM_RECALL_HYBRID sin "txt" toman

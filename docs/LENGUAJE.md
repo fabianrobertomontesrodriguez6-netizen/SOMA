@@ -421,11 +421,18 @@ imprimir(recuperar_texto("nombre="))
   comodines) sin distinguir mayúsculas, pero sí tildes: `"ano"` no encuentra «año».
 - **Buscar por relación**: `recuperar_similar` compara palabras sin mayúsculas ni tildes y
   exige que coincida alguna con contenido; las muy comunes («el», «mi», «es», «qué»...) solo
-  cuentan si no hay otras. Valen plurales y terminaciones parecidas (`gato`/`gatos`,
-  `llamo`/`llama`), lo que a veces junta palabras distintas (`libro`/`libre`). Gana el
-  recuerdo que cubre más palabras de la pregunta. No entiende sinónimos: para eso hace falta
-  un embedder externo (`SOMA_EMBED_CMD`), con el que también basta un coseno de 0.5, ajustable
-  con `SOMA_SIMILAR_MIN` según el modelo.
+  cuentan si no hay otras. Reconoce las formas de una misma palabra (`llamo`/`llamas`,
+  `gato`/`gatita`) sin confundirla con otra parecida (`libro`/`libre`), y los sinónimos
+  (`coche`/`automóvil`), que pesan menos que la palabra exacta. Gana el recuerdo que cubre
+  mejor las palabras de la pregunta.
+  - Los sinónimos salen de un tesauro y de `extensions/sinonimos_extra_es.txt`, donde puedes
+    añadir los tuyos sin recompilar.
+  - Compara palabras sueltas, no el sentido de la frase: una palabra ambigua vale en
+    cualquiera de sus usos (`vino` también es de `venir`).
+  - Con un embedder externo (`SOMA_EMBED_CMD`) basta además un coseno de 0.5, ajustable con
+    `SOMA_SIMILAR_MIN` según el modelo.
+  - El léxico se busca en `SOMA_LEXICO_DIR`, en `../extensions` junto al ejecutable y en
+    `./extensions`. Si falta, solo se reconocen plurales y terminaciones parecidas.
 - **Nombres**: las funciones internas pueden ser también variables (`texto = "a"`), porque
   una llamada se distingue por el paréntesis. Una `fn` no puede llamarse como ellas.
 - **Límites de la VM**: 1 MiB por texto y 64 MiB en total; los que ya no se usan se liberan

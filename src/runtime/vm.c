@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L /* strtok_r con -std=c11 estricto */
 
 #include "vm.h"
+#include "lexicon.h"
 
 #include "neuron.h"
 #include "synapse.h"
@@ -151,6 +152,7 @@ struct Vm {
     double global_values[VM_MAX_GLOBALS];
     int n_globals;
     int vec0_loaded;
+    Lexicon *lexicon;    /* se carga al primer MEM_RECALL_SIMILAR */
     /* Textos vivos; un valor los referencia por indice (vm_text_value). */
     VmText *texts;
     size_t n_texts;
@@ -287,7 +289,7 @@ static int vm_set_global(Vm *vm, const char *name, double value)
 }
 
 /* Embedding determinista por hashing (v3): cada palabra normalizada (ver
- * vm_normalize_words; la v2 las partia en las letras con tilde) suma +/-1 en un
+ * lex_normalize; la v2 las partia en las letras con tilde) suma +/-1 en un
  * bucket de 64 dims segun FNV-1a, y cada trigrama de caracteres del
  * token suma +/-0.5 (robustez morfologica: gato~gatos). Sin dependencias
  * externas; sigue sin ser semantica de lenguaje natural — es el
@@ -298,29 +300,14 @@ static int vm_set_global(Vm *vm, const char *name, double value)
 #define VM_EMB_DIM 64
 #define VM_EMB_ALGO_VERSION "3"
 
-/* Minusculas en ASCII y en las letras latinas con tilde, dieresis o ene
- * (U+00C0..U+00DE, dos bytes en UTF-8); el resto queda igual. */
-static void vm_lowercase(char *text)
-{
-    for (unsigned char *p = (unsigned char *)text; *p != '\0'; ++p) {
-        if (*p >= 'A' && *p <= 'Z') {
-            *p = (unsigned char)(*p + 32);
-        } else if (*p == 0xC3 && p[1] >= 0x80 && p[1] <= 0x9E &&
-                   p[1] != 0x97) { /* 0x97 es el signo de multiplicar */
-            p[1] = (unsigned char)(p[1] + 0x20);
-            ++p;
-        }
-    }
-}
-
-/* Copia sin distincion de mayusculas (ver vm_lowercase), o NULL. */
+/* Copia sin distincion de mayusculas (ver lex_lowercase), o NULL. */
 static char *vm_fold_case(const char *text)
 {
     size_t len = strlen(text);
     char *copy = (char *)malloc(len + 1);
     if (copy == NULL) return NULL;
     memcpy(copy, text, len + 1);
-    vm_lowercase(copy);
+    lex_lowercase(copy);
     return copy;
 }
 
@@ -333,70 +320,6 @@ static int vm_contains_folded(const char *text, const char *folded)
     int found = strstr(copy, folded) != NULL;
     free(copy);
     return found;
-}
-
-/* Byte que forma parte de una palabra en la salida de vm_normalize_words. */
-static int vm_is_word_byte(unsigned char c)
-{
-    return isalnum(c) || c >= 0x80;
-}
-
-/* Copia de `text` para comparar palabras: minusculas, sin tildes ni
- * dieresis (la enye pasa a n, como en el indice FTS5) y con un espacio por
- * cada signo, incluidos los de fuera de ASCII. Fuera del latin basico las
- * letras quedan como estan. Memoria de malloc, o NULL. */
-static char *vm_normalize_words(const char *text)
-{
-    /* U+00C0..U+00DF; U+00E0..U+00FF son sus minusculas. '.' = se copia. */
-    static const char base[33] = "aaaaaa.ceeeeiiii.nooooo .uuuuy..";
-    static const unsigned char latin_words[] = { /* U+0080..U+00BF */
-        0xAA, 0xB2, 0xB3, 0xB5, 0xB9, 0xBA, 0xBC, 0xBD, 0xBE, 0
-    };
-    char *out = (char *)malloc(strlen(text) + 1);
-    if (out == NULL) return NULL;
-    size_t n = 0;
-    const unsigned char *p = (const unsigned char *)text;
-    while (*p != '\0') {
-        unsigned char c = *p;
-        unsigned char next = p[1];
-        if (c < 0x80) {
-            out[n++] = isalnum(c) ? (char)tolower(c) : ' ';
-            p++;
-        } else if (c == 0xC2 && (next & 0xC0) == 0x80) {
-            if (strchr((const char *)latin_words, next) != NULL) {
-                out[n++] = (char)c;
-                out[n++] = (char)next;
-            } else {
-                out[n++] = ' ';
-            }
-            p += 2;
-        } else if (c == 0xC3 && (next & 0xC0) == 0x80) {
-            char plain = base[next & 0x1F];
-            if (next == 0xBF) plain = 'y'; /* y con dieresis */
-            if (plain == '.') {
-                out[n++] = (char)c;
-                /* 0x9F es la eszett, sin mayuscula en este bloque. */
-                out[n++] = (char)(next < 0x9F ? next + 0x20 : next);
-            } else {
-                out[n++] = plain;
-            }
-            p += 2;
-        } else if ((c == 0xCC && (next & 0xC0) == 0x80) ||
-                   (c == 0xCD && next >= 0x80 && next <= 0xAF)) {
-            p += 2; /* tilde suelta (texto descompuesto): no separa */
-        } else if ((c == 0xE2 && next >= 0x80 && next <= 0xAF) ||
-                   (c == 0xE3 && next == 0x80) ||
-                   (c == 0xF0 && next == 0x9F)) {
-            out[n++] = ' '; /* comillas, rayas, simbolos y emojis */
-            p++;
-            while ((*p & 0xC0) == 0x80) p++;
-        } else {
-            out[n++] = (char)c;
-            p++;
-        }
-    }
-    out[n] = '\0';
-    return out;
 }
 
 static unsigned long long vm_fnv1a_str(const char *text)
@@ -491,7 +414,7 @@ static int vm_embed_text(const char *text, float out[VM_EMB_DIM])
     memset(out, 0, sizeof(float) * VM_EMB_DIM);
     if (vm_embed_external(text, out) == 0) return 1;
     memset(out, 0, sizeof(float) * VM_EMB_DIM);
-    char *words = vm_normalize_words(text);
+    char *words = lex_normalize(text);
     if (words == NULL) return 0;
     unsigned long long h = 1469598103934665603ULL;
     int in_token = 0;
@@ -499,7 +422,7 @@ static int vm_embed_text(const char *text, float out[VM_EMB_DIM])
     unsigned char prev1 = 0;
     unsigned char prev2 = 0;
     for (const unsigned char *p = (const unsigned char *)words; ; ++p) {
-        if (vm_is_word_byte(*p)) {
+        if (lex_is_word_byte(*p)) {
             if (in_token && tok_len >= 2) {
                 char tri[4];
                 tri[0] = (char)prev2;
@@ -1695,6 +1618,7 @@ void vm_destroy(Vm *vm)
         free(vm->texts[i].data);
     }
     free(vm->texts);
+    lex_close(vm->lexicon);
     free(vm->session_brain);
     free(vm->db_path);
     free(vm);
@@ -2341,7 +2265,7 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         char match[512];
         size_t mlen = 0;
         match[0] = '\0';
-        char *words = vm_normalize_words(query);
+        char *words = lex_normalize(query);
         if (words == NULL) return vm_fail(vm, "sin memoria en hibrida");
         /* Cada palabra va entre comillas: asi FTS5 no toma por operador
          * un NOT u OR de la consulta. */
@@ -2350,7 +2274,7 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         size_t tok_chars = 0;
         int truncated = 0;
         for (const unsigned char *p = (const unsigned char *)words; ; ++p) {
-            int is_word = vm_is_word_byte(*p);
+            int is_word = lex_is_word_byte(*p);
             int starts_char = (*p & 0xC0) != 0x80;
             if (is_word) {
                 /* Al llenarse, cortar en un limite de caracter. */
@@ -2564,143 +2488,8 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
 
 /* --- Recuerdo mas relacionado (MEM_RECALL_SIMILAR) -------------------- */
 
-#define VM_QUERY_WORDS 32
 #define VM_SIMILAR_MIN_COS 0.5
-
-typedef struct {
-    const char *s;
-    size_t len;
-} VmWord;
-
-/* Siguiente palabra de un texto normalizado; 0 si no quedan. */
-static int vm_next_word(const char **p, VmWord *out)
-{
-    while (**p != '\0' && !vm_is_word_byte((unsigned char)**p)) ++*p;
-    out->s = *p;
-    while (vm_is_word_byte((unsigned char)**p)) ++*p;
-    out->len = (size_t)(*p - out->s);
-    return out->len > 0;
-}
-
-/* Palabras (normalizadas) tan comunes que compartirlas no relaciona dos
- * frases: articulos, pronombres, preposiciones, interrogativos, auxiliares. */
-static int vm_is_stopword(VmWord w)
-{
-    static const char list[] =
-        " a al algo alguien algun alguna algunas alguno algunos ante aquel"
-        " aquella aquellas aquello aquellos aqui asi aun aunque cada como con"
-        " contra cual cuales cualquier cuando cuanta cuantas cuanto cuantos"
-        " de del desde donde durante e el ella ellas ello ellos en entre era"
-        " eran eras eres es esa esas ese eso esos esta estaba estaban estan"
-        " estar estas este esto estos estoy fue fueron fui ha habia hace"
-        " hacia han has hasta hay he la las le les lo los mas me mi mia mias"
-        " mio mios mis mucha muchas mucho muchos muy nada ni no nos nosotros"
-        " nuestra nuestras nuestro nuestros o os otra otras otro otros para"
-        " pero poco por porque pues que quien quienes se sea ser si sido sin"
-        " sobre solo somos son soy su sus suya suyo tal tambien tampoco tan"
-        " tanto te tengo ti tiene tienen tienes toda todas todo todos tu tus"
-        " tuya tuyo u un una unas uno unos usted ustedes va y ya yo ";
-    char key[16];
-    if (w.len + 3 > sizeof(key)) return 0;
-    key[0] = ' ';
-    memcpy(key + 1, w.s, w.len);
-    key[w.len + 1] = ' ';
-    key[w.len + 2] = '\0';
-    return strstr(list, key) != NULL;
-}
-
-/* Parecido entre dos palabras: 1 iguales, 0.9 singular y plural, 0.7 misma
- * raiz aparente (4 letras comunes y terminaciones de hasta 2), 0 si nada.
- * Las que llevan cifras solo se parecen a si mismas. */
-static double vm_word_match(VmWord a, VmWord b)
-{
-    if (a.len > b.len) {
-        VmWord t = a;
-        a = b;
-        b = t;
-    }
-    size_t common = 0;
-    size_t letters = 0;
-    while (common < a.len && a.s[common] == b.s[common]) {
-        if (((unsigned char)a.s[common] & 0xC0) != 0x80) letters++;
-        common++;
-    }
-    if (common == a.len && a.len == b.len) return 1.0;
-    if (letters < 3) return 0.0;
-    for (size_t i = 0; i < b.len; ++i) {
-        if (isdigit((unsigned char)b.s[i]) ||
-            (i < a.len && isdigit((unsigned char)a.s[i]))) return 0.0;
-    }
-    size_t rest = b.len - common;
-    if (common == a.len && b.s[b.len - 1] == 's' &&
-        (rest == 1 || (rest == 2 && b.s[common] == 'e'))) {
-        return 0.9;
-    }
-    return (letters >= 4 && rest <= 2) ? 0.7 : 0.0;
-}
-
-/* Palabras distintas de la consulta que cuentan: las que tienen contenido
- * o, si no hay ninguna ("quien soy"), todas. */
-static size_t vm_query_words(const char *normalized, VmWord *out)
-{
-    for (int keep_common = 0; keep_common <= 1; ++keep_common) {
-        size_t n = 0;
-        const char *p = normalized;
-        VmWord w;
-        while (n < VM_QUERY_WORDS && vm_next_word(&p, &w)) {
-            if (!keep_common && vm_is_stopword(w)) continue;
-            size_t i = 0;
-            while (i < n && (out[i].len != w.len ||
-                             memcmp(out[i].s, w.s, w.len) != 0)) {
-                i++;
-            }
-            if (i == n) out[n++] = w;
-        }
-        if (n > 0) return n;
-    }
-    return 0;
-}
-
-/* Consulta FTS5 con todo lo que vm_word_match puede dar por parecido (y
- * algo mas: despues se comprueba). Memoria de malloc, o NULL. */
-static char *vm_words_fts_query(const VmWord *words, size_t n)
-{
-    size_t cap = 1;
-    for (size_t i = 0; i < n; ++i) cap += 6 * (words[i].len + 16);
-    char *out = (char *)malloc(cap);
-    if (out == NULL) return NULL;
-    size_t len = 0;
-    out[0] = '\0';
-    for (size_t i = 0; i < n; ++i) {
-        const char *s = words[i].s;
-        int wl = (int)words[i].len;
-        len += (size_t)snprintf(out + len, cap - len,
-                                "%s\"%.*s\" OR \"%.*ss\" OR \"%.*ses\"",
-                                (i > 0) ? " OR " : "", wl, s, wl, s, wl, s);
-        if (wl > 2 && s[wl - 1] == 's') {
-            len += (size_t)snprintf(out + len, cap - len, " OR \"%.*s\"",
-                                    wl - 1, s);
-            if (wl > 3 && s[wl - 2] == 'e') {
-                len += (size_t)snprintf(out + len, cap - len,
-                                        " OR \"%.*s\"", wl - 2, s);
-            }
-        }
-        /* Raiz: lo comun tiene al menos 4 letras y deja fuera hasta 2. */
-        int letters = 0;
-        int stem = 0;
-        while (stem < wl && (letters < 4 || stem < wl - 2 ||
-                             ((unsigned char)s[stem] & 0xC0) == 0x80)) {
-            if (((unsigned char)s[stem] & 0xC0) != 0x80) letters++;
-            stem++;
-        }
-        if (letters >= 4) {
-            len += (size_t)snprintf(out + len, cap - len, " OR \"%.*s\"*",
-                                    stem, s);
-        }
-    }
-    return out;
-}
-
+#define VM_SIMILAR_TERMS 1000 /* palabras por consulta FTS5 */
 /* Anade los ids de una consulta SQL con un parametro de texto opcional.
  * 0 ok, 1 si la consulta fallo, -1 sin memoria. */
 static int vm_cand_sql(Vm *vm, const char *sql, const char *arg,
@@ -2734,21 +2523,84 @@ static double vm_similar_min_cos(void)
     return (*end == '\0' && v >= -1.0 && v <= 1.0) ? v : VM_SIMILAR_MIN_COS;
 }
 
+/* Anade a *match (crece con realloc) una palabra del indice. */
+static int vm_match_push(char **match, size_t *len, size_t *cap,
+                         const char *term)
+{
+    size_t need = *len + strlen(term) + 8;
+    if (need > *cap) {
+        size_t grown_cap = need * 2;
+        char *grown = (char *)realloc(*match, grown_cap);
+        if (grown == NULL) return -1;
+        *match = grown;
+        *cap = grown_cap;
+    }
+    *len += (size_t)sprintf(*match + *len, "%s\"%s\"",
+                            (*len > 0) ? " OR " : "", term);
+    return 0;
+}
+
+/* Candidatos por palabras: recorre el vocabulario de FTS5, se queda con las
+ * palabras relacionadas con la consulta y busca los engramas que las
+ * contienen. Los sinonimos van en una busqueda aparte, para que el limite
+ * no deje fuera las coincidencias directas. 0 ok, 1 sin indice (BD antigua
+ * de solo lectura), -1 sin memoria. */
+static int vm_cand_related(Vm *vm, const LexQuery *query, long long **cand,
+                           size_t *n_cand, size_t *cap_cand)
+{
+    vm_exec_quiet(vm->db,
+                  "CREATE VIRTUAL TABLE IF NOT EXISTS temp.engrams_vocab"
+                  " USING fts5vocab(main, engrams_fts, row);");
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(vm->db, "SELECT term FROM temp.engrams_vocab;",
+                           -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+        return 1;
+    }
+    char *match[2] = {NULL, NULL}; /* directas y sinonimos */
+    size_t len[2] = {0, 0};
+    size_t cap[2] = {0, 0};
+    int count[2] = {0, 0};
+    int rc;
+    int result = 0;
+    while (result == 0 && (rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
+        const char *term = sqlite3_column_text(stmt, 0);
+        if (term == NULL) continue;
+        double m = lex_query_match(query, term, strlen(term), NULL);
+        int which = (m >= 0.65) ? 0 : 1;
+        if (m <= 0.0 || count[which] >= VM_SIMILAR_TERMS) continue;
+        count[which]++;
+        result = vm_match_push(&match[which], &len[which], &cap[which], term);
+    }
+    if (result == 0 && rc != VM_SQLITE_DONE) result = 1;
+    sqlite3_finalize(stmt);
+    for (int i = 0; i < 2 && result == 0; ++i) {
+        if (match[i] == NULL) continue;
+        result = vm_cand_sql(vm,
+            "SELECT rowid FROM engrams_fts WHERE engrams_fts MATCH ?1"
+            " ORDER BY rank LIMIT 1000;", match[i], cand, n_cand, cap_cand);
+    }
+    free(match[0]);
+    free(match[1]);
+    return result;
+}
+
 /* Id del engrama mas relacionado con query, o -1 si ninguno lo esta. Hay
- * relacion si comparten alguna palabra con contenido (vm_word_match) o, solo
- * con embedder externo, si el coseno llega al minimo: el coseno del hashing
- * interno es demasiado ruidoso para decidirlo. Gana el que cubre mas
- * palabras de la consulta; el coseno desempata, y luego el mas reciente. */
+ * relacion si comparten alguna palabra con contenido, en cualquiera de sus
+ * formas o por sinonimo (lexicon.h), o, solo con embedder externo, si el
+ * coseno llega al minimo: el del hashing interno es demasiado ruidoso para
+ * decidirlo. Gana el que cubre mejor las palabras de la consulta; el coseno
+ * desempata, y luego el mas reciente. */
 static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
 {
     *best = -1;
+    if (vm->lexicon == NULL) vm->lexicon = lex_open();
+    if (vm->lexicon == NULL) return vm_fail(vm, "sin memoria al recuperar");
+    LexQuery *lq = lex_query_new(vm->lexicon, query);
+    if (lq == NULL) return vm_fail(vm, "sin memoria al recuperar");
+    size_t n_words = lex_query_size(lq);
     float qv[VM_EMB_DIM];
     int external = vm_embed_text(query, qv);
     double min_cos = vm_similar_min_cos();
-    char *norm = vm_normalize_words(query);
-    if (norm == NULL) return vm_fail(vm, "sin memoria al recuperar");
-    VmWord words[VM_QUERY_WORDS];
-    size_t n_words = vm_query_words(norm, words);
 
     long long *cand = NULL;
     size_t n_cand = 0;
@@ -2761,14 +2613,9 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
     /* Etapa 1: candidatos por palabras y, con embedder, por vecindad. */
     int scan = external && !vm->vec0_loaded;
     if (n_words > 0 && !scan) {
-        char *match = vm_words_fts_query(words, n_words);
-        if (match == NULL) goto fail;
-        int rc = vm_cand_sql(vm,
-            "SELECT rowid FROM engrams_fts WHERE engrams_fts MATCH ?1"
-            " ORDER BY rank LIMIT 1000;", match, &cand, &n_cand, &cap_cand);
-        free(match);
+        int rc = vm_cand_related(vm, lq, &cand, &n_cand, &cap_cand);
         if (rc < 0) goto fail;
-        if (rc > 0) scan = 1; /* BD antigua de solo lectura, sin indice */
+        if (rc > 0) scan = 1;
     }
     if (external && !scan &&
         vm_cand_knn(vm, qv, &cand, &n_cand, &cap_cand) != 0) {
@@ -2802,16 +2649,14 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
         sqlite3_bind_int64(stmt, 1, cand[ci]);
         if (sqlite3_step(stmt) == VM_SQLITE_ROW) {
             const char *text = sqlite3_column_text(stmt, 0);
-            char *doc = vm_normalize_words(text != NULL ? text : "");
+            char *doc = lex_normalize(text != NULL ? text : "");
             if (doc == NULL) goto fail;
-            double per_word[VM_QUERY_WORDS] = {0.0};
+            double per_word[LEX_QUERY_WORDS] = {0.0};
             const char *p = doc;
-            VmWord w;
-            while (vm_next_word(&p, &w)) {
-                for (size_t i = 0; i < n_words; ++i) {
-                    double m = vm_word_match(words[i], w);
-                    if (m > per_word[i]) per_word[i] = m;
-                }
+            const char *word;
+            size_t len;
+            while (lex_next_word(&p, &word, &len)) {
+                lex_query_match(lq, word, len, per_word);
             }
             free(doc);
             double lexical = 0.0;
@@ -2827,7 +2672,7 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
             }
             if (lexical > 0.0 || (external && cosine >= min_cos)) {
                 hits[n_hits].id = cand[ci];
-                /* 0.01: menos que la minima diferencia entre palabras. */
+                /* 0.01: el coseno del hashing solo desempata. */
                 hits[n_hits].hybrid = lexical +
                                       (external ? 1.0 : 0.01) * cosine;
                 n_hits++;
@@ -2836,7 +2681,6 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
         sqlite3_reset(stmt);
     }
     sqlite3_finalize(stmt);
-    stmt = NULL;
 
     /* Ids en orden creciente: con >= gana el mas reciente en un empate. */
     size_t top = 0;
@@ -2853,14 +2697,14 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
     vm_log_hits(vm, query, 1, hits, n_hits, n_hits > 0 ? 1 : 0);
     free(hits);
     free(cand);
-    free(norm);
+    lex_query_free(lq);
     return 0;
 
 fail:
     if (stmt != NULL) sqlite3_finalize(stmt);
     free(hits);
     free(cand);
-    free(norm);
+    lex_query_free(lq);
     return vm_fail(vm, error);
 }
 
@@ -4432,7 +4276,7 @@ static int vm_native_text(Vm *vm, long fn, long argc)
     char *copy = (char *)malloc(len + 1);
     if (copy != NULL) {
         memcpy(copy, text, len + 1);
-        vm_lowercase(copy);
+        lex_lowercase(copy);
     }
     return vm_push_text_owned(vm, copy, len);
 }
