@@ -1152,4 +1152,9 @@ def parse_soma(texto: str) -> Program:
     from src.soma.lexer import tokenize
     tokens, _, _ = tokenize(texto)
     parser = Parser(tokens)
-    return parser.parse()
+    try:
+        return parser.parse()
+    except RecursionError:
+        tok = parser._peek() or parser.tokens[-1]
+        raise SyntaxError("programa demasiado anidado",
+                          tok.line, tok.column) from None

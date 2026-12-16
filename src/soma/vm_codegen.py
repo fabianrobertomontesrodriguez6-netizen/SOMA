@@ -549,7 +549,12 @@ def _emit_body(lines, statements, free=0):
     outer = lines.pos
     for stmt in statements:
         lines.pos = stmt.pos
-        _emit_statement(lines, stmt, free)
+        try:
+            _emit_statement(lines, stmt, free)
+        except RecursionError:
+            line, column = stmt.pos or (0, 0)
+            raise ValueError(f"VM l{line}:c{column}: expresion demasiado "
+                             "larga o anidada: dividela en varias") from None
     lines.pos = outer
 
 

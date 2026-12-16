@@ -170,7 +170,8 @@ partir de la Fase 3»): fiarse del código y de esa guía.
 - Los literales largos no pasan enteros por la pila (`_LITERAL_ON_STACK`).
 - Comprobado además con programas aleatorios contra Python (14 853
   resultados iguales) con el recolector forzado en cada instrucción.
-- Arreglado: un error de sintaxis al final del fichero decía `l0:c0`.
+- Arreglado: un error de sintaxis al final del fichero decía `l0:c0`, y una
+  expresión con cientos de niveles o sumandos sacaba un volcado de Python.
 - Falta: acceso con punto, colecciones en la memoria y `quitar` de un
   diccionario grande es O(n).
 

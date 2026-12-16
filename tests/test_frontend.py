@@ -1539,6 +1539,18 @@ x = anidada
 mientras longitud(texto(x)) > 1 {{ x = x[0] }}
 imprimir(x)""", ["700", "699", "700", "699", "8", "7"])
 
+    def test_huge_expressions_are_a_clear_error(self):
+        n = 5000
+        for body in ("[" * n + "]" * n, "(" * n + "1" + ")" * n,
+                     "-" + " -" * n + " 1", "+".join(["1"] * n)):
+            with self.subTest(body=body[:5]):
+                r = self.run_body("a = 1\nx = " + body)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stderr, "")
+                self.assertRegex(r.stdout, r"^Error: .*l4:c\d+: .*anidad")
+        self.assertOutput("x = " + "+".join(["1"] * 200) + "\nimprimir(x)",
+                          ["200"])
+
     def test_indexing(self):
         self.assertOutput("""
 l = [10, 20, 30] d = {"a": 1, 5: [7, 8]} i = 1
