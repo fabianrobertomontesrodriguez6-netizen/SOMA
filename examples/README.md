@@ -13,6 +13,7 @@ Ejecutar desde la raíz del repo, tras `make`.
 | `example5_network.soma` | Red de tres neuronas |
 | `vm_body_demo.soma` | Cuerpo con memoria, sesión y snapshot (solo `vmrun`) |
 | `vm_aprende_demo.soma` | Bucle que ajusta la corriente hasta lograr un objetivo de disparo (solo `vmrun`) |
+| `vm_funciones_demo.soma` | Funciones y recursión: busca la corriente que da 60 Hz (solo `vmrun`) |
 
 ```sh
 python3 -m src.soma run   examples/example1_neuron.soma     # vía C, escribe run.csv

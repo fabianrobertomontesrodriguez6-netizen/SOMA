@@ -71,6 +71,13 @@ construcciones. El parser produce `Expr` (las constantes quedan como
 después. Cada sentencia debe dejar la pila como estaba, o los bucles la
 desbordan (`test_statements_keep_stack_balanced`).
 
+**Funciones (`fn`).** El parser salta el cuerpo al encontrarlo y lo lee al
+final, con todas las globales y funciones ya conocidas; asigna a cada local
+su hueco (`slot`) y comprueba que tenga valor antes de usarse, porque la VM
+no limpia los locales entre llamadas. `_finish` emite las `fn` tras el
+`HALT` y resuelve las marcas `CALL @nombre`. Toda función deja un valor en
+la pila.
+
 Lo que una vía no soporta se rechaza con `ValueError` explícito, nunca se
 ignora en silencio; hay tests de esos rechazos.
 
@@ -143,6 +150,22 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Ola: funciones en el cuerpo (2026-12-16)
+
+`fn`/`retorna` con parámetros (por defecto y anotados), locales por llamada
+y recursión; solo vía VM y sin opcodes nuevos. Tests en `TestFunctions`;
+demo en `examples/vm_funciones_demo.soma`.
+
+- Decisión propia (la tesis no define el ámbito): asignar dentro de `fn` es
+  siempre local y las globales son de solo lectura, para que un ayudante
+  que use `i` no altere a quien lo llama.
+- `retorna` dentro de `en_transaccion` se rechaza: saltaría el `TX_COMMIT`.
+- Arreglado: la VM escribía fuera de `vm->locals` a profundidad 64 (faltaba
+  el marco principal en `VM_MAX_LOCALS`), y el CLI sacaba un volcado de
+  Python en los errores de sintaxis (capturaba el `SyntaxError` de Python).
+- Falta: argumentos por nombre, `nulo` y línea/columna en los errores de
+  ejecución de la VM (solo dan el mensaje).
+
 ## Ola: control de flujo en el cuerpo (2026-12-16)
 
 `.soma` tiene variables (`[var] x = …`), expresiones, `si`/`sino`,
@@ -153,9 +176,9 @@ comentarios `#`, solo por la vía VM y sin opcodes nuevos. Tests en
 - Cambio de conducta: una palabra desconocida en el nivel superior es un
   error (antes se saltaba, y `mientra c { … }` ejecutaba el bloque).
   Dentro de los bloques declarativos aún se ignora.
-- Falta de la gramática de la tesis: `fn`/`retorna` (la VM ya tiene
-  CALL/RETURN y locales), listas y diccionarios, y variables y salida de
-  texto (la VM no tiene valores de texto ni opcode para imprimirlos).
+- Falta de la gramática de la tesis: listas y diccionarios, y variables y
+  salida de texto (la VM no tiene valores de texto ni opcode para
+  imprimirlos).
 
 ## Ola cerrada: prototipo literal + vec0
 
@@ -215,8 +238,8 @@ diff antes de commitearlo; `make test` no lo necesita.
   **voz como interfaz** (escuchar por micrófono y hablar, vía STT/TTS
   externos como primitivas del lenguaje) en vez de que generar tokens
   sea el fin. Requiere antes que el lenguaje tenga casi todo el
-  stack: funciones y colecciones en el frontend de cuerpo (bucles y
-  variables ya están), E/S de voz/texto en el lenguaje, tareas de aprendizaje con recompensa
+  stack: colecciones y textos en el frontend de cuerpo (bucles,
+  variables y funciones ya están), E/S de voz/texto en el lenguaje, tareas de aprendizaje con recompensa
   expresables en `.soma`, y sinaptogénesis (altas estructurales).
   Un prototipo reservoir+Python se descartó por no cumplir esto.
   Nombre del objetivo: **AGI** (en el sentido funcional de arriba:

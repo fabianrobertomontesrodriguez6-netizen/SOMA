@@ -323,6 +323,9 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | `abrir_sesion "cuerpo"` | abre sesión (versión+1; conflicto si ya hay una abierta) | `SESSION_OPEN` |
 | `cerrar_sesion` | cierra (rollback si hay transacción abierta) | `SESSION_CLOSE` |
 | `ejecutar "script"` | ejecuta un script guardado en sandbox (BD readonly) e imprime su salida | `RUN_SCRIPT`, `POP` |
+| `fn nombre(params) { ... }` | define una función (solo en el nivel superior) | código tras `HALT` |
+| `retorna [expr]` | termina la función con ese valor (0 si se omite) | `RETURN` |
+| `nombre(args)` | llama a una función y descarta su valor | `CALL`, `POP` |
 | `en_transaccion { ... }` | transacción SQLite con commit al final | `TX_BEGIN` … `TX_COMMIT` |
 | `[var] x = expr` | asigna una variable numérica global | `STORE_GLOBAL` |
 | `imprimir(expr, ...)` | imprime cada valor en su línea | `PRINT` |
@@ -382,6 +385,39 @@ mientras error != 0 y intentos < 50 {
 }
 ```
 
+### Funciones
+
+```soma
+fn fact(n) {
+    si n <= 1 { retorna 1 }
+    retorna n * fact(n - 1)
+}
+
+fn escala(x, factor: decimal = 10) { retorna x * factor }
+
+imprimir(fact(6), escala(2), escala(2, 3))   # 720, 20 y 6
+```
+
+- **Orden**: se pueden llamar antes de definirlas y llamarse entre sí. Solo se definen en el
+  nivel superior, no dentro de otro bloque.
+- **Parámetros**: se pasan por posición. Los que tienen valor por defecto van al final, y
+  ese valor es una constante. Las anotaciones `entero`, `decimal` y `booleano` se admiten
+  como documentación; no se comprueban.
+- **Variables**: asignar dentro de una función, con o sin `var`, crea una variable local de
+  esa llamada. Las globales se pueden leer pero no modificar: devuelve el valor con
+  `retorna` y asígnalo fuera.
+- **Locales sin valor**: es un error usar una local que podría no tenerlo, por ejemplo si
+  solo se asigna en una rama de un `si` o dentro de un bucle.
+- **`retorna`**: su valor va en la misma línea. Sin valor, o si la función acaba sin
+  `retorna`, el resultado es 0. No se admite dentro de `en_transaccion`, porque la dejaría
+  abierta.
+- **Límites de la VM**: 64 llamadas anidadas (la recursión sin fin falla con `profundidad de
+  llamadas excedida`) y 32 huecos por función, contando parámetros, locales y 2 por cada
+  nivel de `para`.
+
+`examples/vm_funciones_demo.soma` busca por bisección recursiva la corriente que hace
+disparar a la neurona a 60 Hz; imprime `300.879` y `60`.
+
 Ejemplo completo:
 
 ```soma
@@ -410,8 +446,8 @@ guardar "demo"
 | Redes con topologías y plasticidad | ✅ | ✅ (≤64 neuronas) |
 | `launch record` | ✅ | ✅ (sin cuerpo) |
 | Sentencias del cuerpo (memoria, sesiones, scripts) | ❌ (error explícito) | ✅ |
-| Variables, expresiones, `si`/`mientras`/`para`, `leer_entrada()` | ❌ (error explícito) | ✅ |
-| Colecciones, subrutinas, TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
+| Variables, expresiones, `si`/`mientras`/`para`, `fn`, `leer_entrada()` | ❌ (error explícito) | ✅ |
+| Colecciones, TRACE/BREAK | ❌ | ✅ (ensamblador VM) |
 | Persistencia SQLite | ❌ | ✅ |
 
 La vía C es la más rápida para simular; la VM es la que implementa el *cuerpo* persistente
@@ -460,7 +496,7 @@ puede escribir memoria ni tocar el entorno del operador.
 
 La VM ejecuta texto, una instrucción por línea: `OP`, `OP numero` u `OP "texto"`;
 `#` inicia comentario. Es la superficie de bajo nivel del lenguaje (y donde viven las
-colecciones, las subrutinas y la depuración). Referencia completa de la pila
+colecciones y la depuración). Referencia completa de la pila
 en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
 
 | Grupo | Opcodes |
@@ -565,6 +601,9 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 | `launch record aun no soportado en la VM` (con cuerpo) | quita el cuerpo o el `record` |
 | `sentencia o declaracion desconocida: ...` | palabra mal escrita o carácter suelto en esa posición |
 | `variable no definida: x` | asígnala antes de usarla |
+| `la variable local x puede no tener valor aqui` | dentro de `fn`, dale un valor inicial antes del `si` o del bucle |
+| `funcion desconocida: f` / `f espera N argumento(s)` | revisa el nombre o los argumentos |
+| `profundidad de llamadas excedida` | la recursión pasó de 64 niveles; revisa el caso base |
 | `nombre de variable no valido (reservado): ...` | elige otro nombre (sección 9) |
 | `tipo de engrama no valido: ...` | usa uno de los seis tipos de la sección 9 |
 | `network VM: como maximo 1 sinapsis plantilla` | declara una sola sinapsis para la red |
@@ -579,9 +618,11 @@ Declaradas y verificadas en el repo:
 
 - El **REPL** no está implementado (`soma repl` lo dice).
 - El frontend `.soma` no emite aún todos los opcodes de la VM (colecciones,
-  subrutinas, `TRACE`...): esos se usan por el ensamblador de la VM.
-- Cuerpo: las variables son numéricas; no hay `fn`/`retorna`, listas, variables de texto ni
-  salida de texto. `para` solo recorre `rango(...)`.
+  `TRACE`...): esos se usan por el ensamblador de la VM.
+- Los errores de sintaxis llevan línea:columna; los que ocurren al ejecutar en la VM
+  (división por cero, recursión excesiva...) dan solo el mensaje.
+- Cuerpo: las variables son numéricas; no hay listas, variables de texto ni salida de
+  texto. Las funciones no admiten argumentos por nombre ni modifican globales. `para` solo recorre `rango(...)`.
 - `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
 - Memoria: los embeddings semánticos reales y la búsqueda vectorial indexada están
   pendientes; el vectorizador por defecto es determinista por hashing (o el comando
