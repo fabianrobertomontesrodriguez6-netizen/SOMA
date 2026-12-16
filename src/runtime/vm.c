@@ -64,6 +64,8 @@ double sqlite3_column_double(sqlite3_stmt *stmt, int col);
 #define VM_MAX_NEURONS 1024
 #define VM_MAX_SYNAPSES 4096
 #define VM_STACK_MAX 256
+#define VM_PLASTICITY_REWARD 3
+#define VM_INHIBITORY_REVERSAL -80.0 /* mV, como GABA-A */
 #define VM_DT_MS 0.1
 #define VM_MAX_NESTING 100 /* colecciones dentro de colecciones */
 #define VM_MAX_GLOBALS 128
@@ -142,7 +144,10 @@ struct Vm {
     char *db_path;
     double dopamine;
     double dt_ms;
-    int plasticity_mode; /* 0 pairwise, 1 triplet, 2 BCM */
+    int plasticity_mode; /* 0 pairwise, 1 triplet, 2 BCM, 3 recompensa */
+    double syn_elig[VM_MAX_SYNAPSES]; /* trazas de elegibilidad (modo 3) */
+    double elig_tau_ms;
+    unsigned long long user_rng; /* azar() del programa */
     double homeo_target_hz;
     double homeo_eta;
     double homeo_tau_ms;
@@ -197,19 +202,33 @@ static double vm_neuron_v(const Vm *vm, int idx)
 }
 
 /* xorshift64* propio (muestreo del replay): estado en la VM, sin libc rand. */
-static unsigned long long vm_rng_u64(Vm *vm)
+static double vm_random(unsigned long long *state)
 {
-    unsigned long long x = vm->replay_rng;
+    unsigned long long x = *state;
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
-    vm->replay_rng = x;
-    return x * 0x2545F4914F6CDD1DULL;
+    *state = x;
+    return (double)((x * 0x2545F4914F6CDD1DULL) >> 11) *
+           (1.0 / 9007199254740992.0);
 }
 
 static double vm_rng_uniform(Vm *vm)
 {
-    return (double)(vm_rng_u64(vm) >> 11) * (1.0 / 9007199254740992.0);
+    return vm_random(&vm->replay_rng);
+}
+
+/* Estado a partir de un numero cualquiera (splitmix64; nunca 0). */
+static void vm_seed(unsigned long long *state, double seed)
+{
+    unsigned long long x;
+    seed += 0.0; /* -0 y 0 son la misma semilla */
+    memcpy(&x, &seed, sizeof(x));
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    *state = (x != 0) ? x : 1;
 }
 
 /* Deja el slot de neurona idx listo para un modelo nuevo: contadores,
@@ -1201,6 +1220,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
     vm->homeo_tau_ms = 1000.0;
     vm->prune_w_threshold = 0.05;
     vm->replay_rng = 0x9E3779B97F4A7C15ULL;
+    vm_seed(&vm->user_rng, 1.0);
+    vm->elig_tau_ms = 500.0;
     const char *path = (db_path != NULL) ? db_path : ":memory:";
     int orc = readonly
         ? sqlite3_open_v2(path, &vm->db, VM_SQLITE_OPEN_READONLY, NULL)
@@ -3231,7 +3252,7 @@ static int vm_snapshot_register(Vm *vm, const char *brain)
     static const char *kind_names[5] = {
         "LIF", "Izhikevich", "AdEx", "Hodgkin-Huxley", "Multi2"
     };
-    static const char *mode_names[3] = {"pairwise", "triplet", "bcm"};
+    static const char *mode_names[4] = {"pairwise", "triplet", "bcm", "reward"};
     sqlite3_stmt *stmt = NULL;
     int rc;
 
@@ -3779,6 +3800,7 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
     }
     sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
     vm->n_synapses = 0;
+    memset(vm->syn_elig, 0, sizeof(vm->syn_elig));
     rc = sqlite3_step(stmt);
     while (rc == VM_SQLITE_ROW) {
         int e = vm->n_synapses;
@@ -4032,6 +4054,8 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
     double homeo_decay = (vm->homeo_target_hz > 0.0)
         ? exp(-dt / vm->homeo_tau_ms) : 1.0;
     double bcm_decay = exp(-dt / 20.0);
+    int by_reward = vm->plasticity_mode == VM_PLASTICITY_REWARD;
+    double elig_decay = by_reward ? exp(-dt / vm->elig_tau_ms) : 1.0;
 
     for (long s = 0; s < steps; ++s) {
         vm->time_ms += dt;
@@ -4071,7 +4095,7 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
             chemical_deliver(syn, t);
             vm->i_syn[post] += chemical_current_pa_peak(
                 syn, vpost, vm->syn_peak[e]);
-            if (vm->plasticity_mode != 0) {
+            if (vm->plasticity_mode == 1 || vm->plasticity_mode == 2) {
                 chemical_trace_decay(syn, dt);
             }
         }
@@ -4186,6 +4210,21 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                     continue;
                 }
                 if (!vm->syn_active[e]) continue;
+                if (by_reward) {
+                    /* Mismos pares que el pairwise, pero van a la traza:
+                     * el peso espera a la recompensa. */
+                    vm->syn_elig[e] *= elig_decay;
+                    if (vm->spiked[post]) {
+                        vm->syn_elig[e] += chemical_stdp_delta(
+                            &vm->synapses[e], vm->last_pre[pre], t);
+                    }
+                    if (vm->spiked[pre]) {
+                        vm->syn_elig[e] += chemical_stdp_delta(
+                            &vm->synapses[e], t, vm->last_post[post]);
+                        chemical_schedule(&vm->synapses[e], t);
+                    }
+                    continue;
+                }
                 if (vm->spiked[post] && vm->last_pre[pre] >= 0.0) {
                     chemical_stdp_scaled(&vm->synapses[e], vm->last_pre[pre], t,
                                          vm->dopamine);
@@ -4199,7 +4238,7 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                 }
             }
         }
-        if (vm->plasticity_mode != 0) {
+        if (vm->plasticity_mode == 1 || vm->plasticity_mode == 2) {
             /* En triplet/BCM las basic mezcladas tambien se programan. */
             for (int e = 0; e < vm->n_synapses; ++e) {
                 if (vm->syn_is_basic[e] == 1 && vm->spiked[vm->syn_pre[e]]) {
@@ -4950,6 +4989,165 @@ static int vm_contains(Vm *vm)
         if (same) return vm_push(vm, 1.0);
     }
     return vm_push(vm, 0.0);
+}
+
+/* --- Red desde el programa y aprendizaje por recompensa ---------------- */
+
+static int vm_neuron_index(Vm *vm, double value, int *out)
+{
+    if (!(value >= 0.0 && value < (double)vm->n_neurons) ||
+        value != floor(value)) {
+        return vm_fail(vm, "indice de neurona fuera de rango");
+    }
+    *out = (int)value;
+    return 0;
+}
+
+/* Sinapsis quimica viva con ese numero (el que devuelve conectar). */
+static int vm_synapse_index(Vm *vm, double value, int *out)
+{
+    if (!(value >= 0.0 && value < (double)vm->n_synapses) ||
+        value != floor(value) || !vm->syn_active[(int)value]) {
+        return vm_fail(vm, "no hay ninguna conexion con ese numero");
+    }
+    if (vm->syn_is_basic[(int)value] != 0) {
+        return vm_fail(vm, "esa conexion no tiene peso (no es quimica)");
+    }
+    *out = (int)value;
+    return 0;
+}
+
+/* Sinapsis viva de pre a post, o -1. */
+static int vm_find_synapse(const Vm *vm, int pre, int post)
+{
+    for (int e = 0; e < vm->n_synapses; ++e) {
+        if (vm->syn_active[e] && vm->syn_pre[e] == pre &&
+            vm->syn_post[e] == post) {
+            return e;
+        }
+    }
+    return -1;
+}
+
+/* Crea una sinapsis quimica: excitadora si ns > 0 e inhibidora si ns < 0.
+ * Devuelve su numero, o -1 con el error puesto. */
+static int vm_connect(Vm *vm, int pre, int post, double ns, double delay)
+{
+    if (!isfinite(ns) || ns == 0.0) {
+        return vm_fail(vm, "la conductancia de conectar no puede ser 0");
+    }
+    if (!(delay >= 0.0) || !isfinite(delay)) {
+        return vm_fail(vm, "el retardo de conectar no puede ser negativo");
+    }
+    if (vm_find_synapse(vm, pre, post) >= 0) {
+        return vm_fail(vm, "esas neuronas ya estan conectadas "
+                           "(buscala con conexion)");
+    }
+    if (vm->n_synapses >= VM_MAX_SYNAPSES) {
+        return vm_fail(vm, "demasiadas sinapsis");
+    }
+    int e = vm->n_synapses++;
+    chemical_init(&vm->synapses[e], delay, fabs(ns), 0.5, 5.0,
+                  ns > 0.0 ? 0.0 : VM_INHIBITORY_REVERSAL, post);
+    vm->syn_is_basic[e] = 0;
+    vm->syn_pre[e] = pre;
+    vm->syn_post[e] = post;
+    vm->syn_decay_g[e] = exp(-vm->dt_ms / 5.0);
+    vm->syn_decay_rise[e] = exp(-vm->dt_ms / 0.5);
+    vm->syn_peak[e] = chemical_normalization_peak(&vm->synapses[e]);
+    vm->syn_active[e] = 1;
+    vm->syn_elig[e] = 0.0;
+    return e;
+}
+
+/* Con recompensa aprenden solo las sinapsis quimicas excitadoras: premiar
+ * una inhibidora reforzaria lo que frena la respuesta premiada. */
+static int vm_learns_by_reward(const Vm *vm, int e)
+{
+    return vm->syn_active[e] && vm->syn_is_basic[e] == 0 &&
+           vm->synapses[e].reversal > -60.0;
+}
+
+/* R-STDP (§3.3): dw = r * traza. Gasta las trazas y devuelve cuanto han
+ * cambiado los pesos en total. */
+static double vm_reward(Vm *vm, double r)
+{
+    double total = 0.0;
+    for (int e = 0; e < vm->n_synapses; ++e) {
+        if (!vm_learns_by_reward(vm, e)) continue;
+        ChemicalSynapse *syn = &vm->synapses[e];
+        double before = syn->w;
+        syn->w += r * vm->syn_elig[e];
+        if (syn->w < syn->w_min) syn->w = syn->w_min;
+        if (syn->w > syn->w_max) syn->w = syn->w_max;
+        total += fabs(syn->w - before);
+        vm->syn_elig[e] = 0.0;
+    }
+    return total;
+}
+
+/* Funciones nativas sobre la red (indices 24..31 de NATIVE_CALL). */
+static int vm_native_network(Vm *vm, long fn, long argc)
+{
+    static const struct { int min; int max; } arity[] = {
+        {0, 0}, {1, 1}, {3, 4}, {2, 2}, {1, 1}, {2, 2}, {1, 1}, {1, 1}
+    };
+    if (argc < arity[fn - 24].min || argc > arity[fn - 24].max) {
+        return vm_fail(vm, "numero de argumentos no valido en funcion de red");
+    }
+    double args[4] = {0.0, 0.0, 0.0, 1.0}; /* retardo por defecto: 1 ms */
+    for (long i = argc - 1; i >= 0; --i) {
+        if (vm_pop(vm, &args[i]) != 0) return -1;
+    }
+    int a;
+    int b;
+    switch (fn) {
+    case 24: /* azar(): uniforme en [0, 1) */
+        return vm_push(vm, vm_random(&vm->user_rng));
+    case 25: /* semilla(n) */
+        if (!isfinite(args[0])) return vm_fail(vm, "semilla no valida");
+        vm_seed(&vm->user_rng, args[0]);
+        return vm_push(vm, args[0]);
+    case 26: /* conectar(pre, post, nS [, retardo]) */
+        if (vm_neuron_index(vm, args[0], &a) != 0 ||
+            vm_neuron_index(vm, args[1], &b) != 0) {
+            return -1;
+        }
+        a = vm_connect(vm, a, b, args[2], args[3]);
+        return a < 0 ? -1 : vm_push(vm, (double)a);
+    case 27: /* conexion(pre, post): su numero, o -1 */
+        if (vm_neuron_index(vm, args[0], &a) != 0 ||
+            vm_neuron_index(vm, args[1], &b) != 0) {
+            return -1;
+        }
+        return vm_push(vm, (double)vm_find_synapse(vm, a, b));
+    case 28: /* peso(conexion) */
+        if (vm_synapse_index(vm, args[0], &a) != 0) return -1;
+        return vm_push(vm, vm->synapses[a].w);
+    case 29: /* fijar_peso(conexion, w) */
+        if (vm_synapse_index(vm, args[0], &a) != 0) return -1;
+        if (!(args[1] >= 0.0 && args[1] <= vm->synapses[a].w_max)) {
+            return vm_fail(vm, "el peso debe estar entre 0 y 1");
+        }
+        if (args[1] < vm->synapses[a].w_min) args[1] = vm->synapses[a].w_min;
+        vm->synapses[a].w = args[1];
+        return vm_push(vm, args[1]);
+    case 30: /* aprender_con_recompensa(tau_ms) */
+        if (!(args[0] > 0.0) || !isfinite(args[0])) {
+            return vm_fail(vm, "el tiempo de aprender_con_recompensa debe "
+                               "ser mayor que 0");
+        }
+        vm->plasticity_mode = VM_PLASTICITY_REWARD;
+        vm->elig_tau_ms = args[0];
+        memset(vm->syn_elig, 0, sizeof(vm->syn_elig));
+        return vm_push(vm, args[0]);
+    default: /* 31: recompensar(r) */
+        if (vm->plasticity_mode != VM_PLASTICITY_REWARD) {
+            return vm_fail(vm, "llama antes a aprender_con_recompensa");
+        }
+        if (!isfinite(args[0])) return vm_fail(vm, "recompensa no valida");
+        return vm_push(vm, vm_reward(vm, args[0]));
+    }
 }
 
 /* Funciones nativas sobre colecciones (indices 14..23 de NATIVE_CALL). */
@@ -5926,7 +6124,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         }
         case VM_SET_PLASTICITY: {
             if (vm_pop(vm, &a) != 0) return -1;
-            if (a != (double)(int)a || a < 0.0 || a > 2.0) {
+            if (a != (double)(int)a || a < 0.0 || a > 3.0) {
                 return vm_fail(vm, "SET_PLASTICITY con modo invalido");
             }
             vm->plasticity_mode = (int)a;
@@ -6241,6 +6439,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             if (fn >= 14 && fn <= 23) {
                 if (vm_native_collection(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn >= 24 && fn <= 31) {
+                if (vm_native_network(vm, fn, argc) != 0) return -1;
                 break;
             }
             double args[8];

@@ -99,7 +99,8 @@ extern "C" {
  *                        v_thresh,v_rest,tau_m,i_dend,i_soma; crea el
  *                        bicompartimental (la corriente sinaptica entra
  *                        por la dendrita; EXCITE suma al soma)
- *   SET_PLASTICITY    -> pop modo (0 pairwise, 1 triplet, 2 BCM)
+ *   SET_PLASTICITY    -> pop modo (0 pairwise, 1 triplet, 2 BCM,
+ *                        3 por recompensa: ver NATIVE_CALL 30 y 31)
  *   SET_HOMEOSTASIS   -> pop tau_ms, eta, target_hz; homeostasis de
  *                        umbral LIF (target=0 la apaga)
  *   SET_PRUNING       -> pop umbral_w, periodo_pasos; poda periodica
@@ -154,7 +155,13 @@ extern "C" {
  *                        17 ordenar(l), 18 unir(l, sep),
  *                        19 dividir(t [, sep]), 20 trozo(x, ini [, fin]),
  *                        21 copiar(c), 22 obtener(d, clave, si_falta),
- *                        23 lista que recorre `para x en c`)
+ *                        23 lista que recorre `para x en c`; sobre la red:
+ *                        24 azar(), 25 semilla(n),
+ *                        26 conectar(pre, post, nS [, retardo_ms]),
+ *                        27 conexion(pre, post), 28 peso(c),
+ *                        29 fijar_peso(c, w),
+ *                        30 aprender_con_recompensa(tau_ms),
+ *                        31 recompensar(r))
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)

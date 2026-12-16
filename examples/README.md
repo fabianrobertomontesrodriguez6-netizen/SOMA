@@ -16,6 +16,7 @@ Ejecutar desde la raíz del repo, tras `make`.
 | `vm_funciones_demo.soma` | Funciones y recursión: busca la corriente que da 60 Hz (solo `vmrun`) |
 | `vm_dialogo_demo.soma` | Textos y memoria: guarda lo que le cuentas y responde preguntas (solo `vmrun`) |
 | `vm_listas_demo.soma` | Listas y diccionarios: respuesta de una neurona a varias corrientes (solo `vmrun`) |
+| `vm_recompensa_demo.soma` | Aprendizaje por recompensa: asocia señales y respuestas, y las cambia (solo `vmrun`) |
 
 ```sh
 python3 -m src.soma run   examples/example1_neuron.soma     # vía C, escribe run.csv

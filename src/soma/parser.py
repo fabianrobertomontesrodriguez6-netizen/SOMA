@@ -104,6 +104,9 @@ class Parser:
         "longitud": 1, "contiene": 2, "minusculas": 1,
         "agregar": 2, "quitar": 2, "claves": 1, "ordenar": 1, "copiar": 1,
         "obtener": 3, "unir": 2, "dividir": (1, 2), "trozo": (2, 3),
+        "azar": 0, "semilla": 1, "conectar": (3, 4), "conexion": 2,
+        "peso": 1, "fijar_peso": 2, "aprender_con_recompensa": 1,
+        "recompensar": 1,
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 

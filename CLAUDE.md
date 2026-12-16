@@ -154,6 +154,22 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Ola: aprendizaje por recompensa (2026-12-16)
+
+`aprender_con_recompensa(ms)` y `recompensar(r)` (R-STDP con traza de
+elegibilidad), más `conectar`, `conexion`, `peso`, `fijar_peso`, `azar` y
+`semilla`. Son nativas 24–31. Tests en `TestReward`; demo en
+`examples/vm_recompensa_demo.soma`.
+
+- Es el modo de plasticidad 3 de la VM; la vía C no lo tiene (no hay cuerpo
+  que recompense). Los modos 0–2 y la equivalencia C↔VM no cambian.
+- La traza usa el STDP completo, con la parte anticausal. Se probó solo con la
+  causal y aprende peor (15–16 de 20 frente a 20 de 20, 20 semillas): premia
+  también a la respuesta que no ganó.
+- Varias neuronas sin sinapsis ya se aceptan si hay cuerpo.
+- Comprobar cambios de aprendizaje con varias semillas y un control sin
+  recompensa, nunca con una sola ejecución.
+
 ## Ola: listas y diccionarios (2026-12-16)
 
 `[…]`, `{k: v}`, `x[i]`, `x[i] = v`, `para x en colección` y funciones
@@ -301,9 +317,9 @@ diff antes de commitearlo; `make test` no lo necesita.
   **voz como interfaz** (escuchar por micrófono y hablar, vía STT/TTS
   externos como primitivas del lenguaje) en vez de que generar tokens
   sea el fin. Requiere antes que el lenguaje tenga casi todo el
-  stack (bucles, variables, funciones, textos, colecciones y E/S de
-  texto ya están): E/S de voz, tareas de aprendizaje con recompensa
-  expresables en `.soma`, y sinaptogénesis (altas estructurales).
+  stack (bucles, variables, funciones, textos, colecciones, E/S de
+  texto y aprendizaje con recompensa ya están): E/S de voz y
+  sinaptogénesis (altas estructurales).
   Un prototipo reservoir+Python se descartó por no cumplir esto.
   Nombre del objetivo: **AGI** (en el sentido funcional de arriba:
   conducta que aprende y recuerda, no experiencia subjetiva).

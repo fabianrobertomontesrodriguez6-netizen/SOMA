@@ -93,6 +93,10 @@ void chemical_stdp(ChemicalSynapse *s, double t_pre, double t_post);
  * multiplica A_plus/A_minus en esta actualizacion. */
 void chemical_stdp_scaled(ChemicalSynapse *s, double t_pre, double t_post,
                           double factor);
+/* Cambio de peso del STDP pairwise para un par de spikes, sin aplicarlo:
+ * lo acumula la traza de elegibilidad del aprendizaje por recompensa. */
+double chemical_stdp_delta(const ChemicalSynapse *s, double t_pre,
+                           double t_post);
 /* Triplet STDP (simplificado, Pfister & Gerstner): las trazas se dejan
  * decaer con chemical_trace_decay y se actualizan con pre/post. */
 void chemical_trace_decay(ChemicalSynapse *s, double dt);

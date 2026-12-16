@@ -2,6 +2,7 @@
 
 Ejecutar:  python3 tests/test_frontend.py
 """
+import math
 import os
 import shutil
 import sqlite3
@@ -1774,6 +1775,126 @@ trozo = [1, 2] imprimir(total(trozo, {1: 10, 2: 20}), trozo(trozo, 1))""",
             "100 pA: 0 spikes", "150 pA: 0 spikes", "200 pA: 15 spikes",
             "250 pA: 22 spikes", "300 pA: 29 spikes",
             "Responde a partir de 200 pA", "[200, 250, 300]"])
+
+
+class TestReward(TestTextBase):
+    """Conexiones desde el cuerpo y aprendizaje por recompensa (via VM)."""
+
+    HEAD = "neuron LIF { i_ext: 0pA }\n" * 3 + "launch { dt 0.1 }\n"
+    TRIAL = """
+fn ensayo() { excitar 0 con 260 pensar 1000 excitar 0 con -260 }
+"""
+
+    def test_connect_and_weights(self):
+        self.assertOutput("""
+a = conectar(0, 1, 60) b = conectar(1, 2, -30, 2.5)
+imprimir(a, b, conexion(0, 1), conexion(1, 0), peso(a))
+fijar_peso(a, 0.8) imprimir(peso(a)) fijar_peso(a, 0) imprimir(peso(a))""",
+                          ["0", "1", "0", "-1", "0.5", "0.8", "0.001"])
+
+    def test_connection_transmits_and_inhibits(self):
+        self.assertOutput(self.TRIAL + """
+conectar(0, 1, 60) ensayo() imprimir(spikes(0) > 0, spikes(1) > 0, spikes(2))
+conectar(1, 2, -80) excitar 2 con 200 pensar 3000 libre = spikes(2)
+excitar 1 con 400 pensar 3000
+imprimir(spikes(2) - libre < libre)""", ["1", "1", "0", "1"])
+
+    def test_weights_wait_for_the_reward(self):
+        self.assertOutput(self.TRIAL + """
+c = conectar(0, 1, 60) sin_usar = conectar(0, 2, 1)
+aprender_con_recompensa(500)
+ensayo() imprimir(peso(c))
+cambio = recompensar(1)
+imprimir(cambio > 0.01, peso(c) == 0.5 + cambio, recompensar(1))
+ensayo() antes = peso(c) recompensar(-1) imprimir(peso(c) < antes)
+ensayo() antes = peso(c) recompensar(0) recompensar(1)
+imprimir(peso(c) == antes)
+para i en rango(20) { ensayo() recompensar(5) } imprimir(peso(c))
+para i en rango(20) { ensayo() recompensar(-5) }
+# Baja hasta que la conexion ya no provoca spikes, y ahi se detiene.
+imprimir(peso(c) < 0.1)
+imprimir(peso(sin_usar))""", ["0.5", "1", "1", "0", "1", "1", "1", "1", "0.5"])
+
+    def test_trace_fades_with_its_time_constant(self):
+        def change(tau, wait):
+            r = self.run_body(self.TRIAL + f"""
+c = conectar(0, 1, 60) aprender_con_recompensa({tau})
+ensayo() pensar {wait} imprimir(recompensar(1))""")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return float(r.stdout)
+        # 200 ms mas de espera, sin actividad: factor exp(-200/tau).
+        for tau in (100, 400):
+            self.assertAlmostEqual(
+                change(tau, 3000) / change(tau, 1000),
+                math.exp(-200 / tau), delta=0.002)
+
+    def test_inhibitory_connections_do_not_learn(self):
+        self.assertOutput(self.TRIAL + """
+c = conectar(0, 1, -20) aprender_con_recompensa(500)
+excitar 1 con 300 ensayo() imprimir(recompensar(1), peso(c))""",
+                          ["0", "0.5"])
+
+    def test_random_is_reproducible(self):
+        self.assertOutput("""
+semilla(7) a = [azar(), azar(), azar()] semilla(7)
+imprimir(a == [azar(), azar(), azar()], a[0] != a[1])
+semilla(8) imprimir(azar() != a[0])
+n = 0 total = 0 para i en rango(10000) {
+    x = azar() total = total + x si x < 0 o x >= 1 { n = n + 1 } }
+imprimir(n, abs(total / 10000 - 0.5) < 0.02)""", ["1", "1", "1", "0", "1"])
+
+    def test_learned_weights_survive_a_snapshot(self):
+        self.assertOutput(self.TRIAL + """
+c = conectar(0, 1, 60) aprender_con_recompensa(500)
+ensayo() recompensar(1) aprendido = peso(c)
+guardar "c" fijar_peso(c, 0.1) cargar "c"
+imprimir(peso(conexion(0, 1)) == aprendido, recompensar(1))""",
+                          ["1", "0"], db=True)
+
+    def test_errors(self):
+        for body, message in {
+            "conectar(0, 9, 10)": "fuera de rango",
+            "conectar(0.5, 1, 10)": "fuera de rango",
+            "conectar(-1, 1, 10)": "fuera de rango",
+            "conectar(0, 1, 0)": "no puede ser 0",
+            "conectar(0, 1, 5, -1)": "retardo",
+            "conectar(0, 1, 5) conectar(0, 1, 5)": "ya estan conectadas",
+            "imprimir(peso(0))": "no hay ninguna conexion",
+            "imprimir(peso(conexion(0, 1)))": "no hay ninguna conexion",
+            "conectar(0, 1, 5) fijar_peso(0, 2)": "entre 0 y 1",
+            "recompensar(1)": "aprender_con_recompensa",
+            "aprender_con_recompensa(0)": "mayor que 0",
+            'conectar(0, 1, "a")': "se esperaba un numero",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
+
+    def test_demo_learns_and_relearns(self):
+        src = (EXAMPLES / "vm_recompensa_demo.soma").read_text("utf-8")
+
+        def hits(text, seed):
+            text = text.replace("aprender_con", f"semilla({seed})\n"
+                                "aprender_con", 1)
+            r, _ = self._run(text)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [int(line.split(":")[1].split()[0])
+                    for line in r.stdout.splitlines() if "aciertos" in line]
+
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                blocks = hits(src, seed)
+                self.assertGreaterEqual(blocks[4], 19)
+                self.assertGreaterEqual(blocks[9], 19)
+        # Control: sin recompensa no mejora.
+        control = hits(src.replace("recompensar(1)", "recompensar(0)")
+                       .replace("recompensar(-1)", "recompensar(0)"), 1)
+        self.assertLess(sum(control), 130)
+
+    def _run(self, text):
+        with tempfile.TemporaryDirectory(prefix="soma_rew_") as tmp:
+            src = Path(tmp) / "r.soma"
+            src.write_text(text, encoding="utf-8")
+            return run_soma_cli("vmrun", str(src))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -93,6 +93,7 @@ La forma del programa decide qué se ejecuta:
 |---|---|---|
 | 1 neurona, sin sinapsis | neurona única | neurona única |
 | 2 neuronas + 1 sinapsis | par pre→post | par pre→post |
+| varias neuronas sin sinapsis | no | sueltas; las conecta el cuerpo con `conectar` |
 | bloque `network` | red completa | red completa (≤64 neuronas) |
 
 ---
@@ -378,6 +379,9 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `longitud(t)` `contiene(donde, que)` `minusculas(t)` | funciones de texto |
 | `trozo(x, inicio, fin)` `dividir(t, sep)` `unir(lista, sep)` | partes de un texto o una lista (ver «Listas y diccionarios») |
 | `agregar` `quitar` `ordenar` `copiar` `claves` `obtener` | funciones de listas y diccionarios |
+| `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
+| `conectar` `conexion` `peso` `fijar_peso` | conexiones entre neuronas (ver «Conexiones y recompensa») |
+| `aprender_con_recompensa(ms)` `recompensar(r)` | aprendizaje por recompensa |
 | `sin` `cos` `sqrt` `exp` `log` `abs` `min` `max` | funciones matemáticas |
 
 - `rango(fin)`, `rango(inicio, fin)` o `rango(inicio, fin, paso)`. El paso es una constante
@@ -500,6 +504,45 @@ imprimir(veces)                # {"el": 2, "gato": 1, "y": 1, "perro": 1}
   solo, aunque se contenga a sí mismo.
 
 `examples/vm_listas_demo.soma` mide así la respuesta de una neurona a varias corrientes.
+
+### Conexiones y recompensa
+
+```soma
+conectar(0, 2, 40)                # excitadora, 40 nS
+conectar(2, 3, -60)               # inhibidora
+aprender_con_recompensa(200)      # recuerda 200 ms qué conexiones participaron
+
+si responder(0) == 2 { recompensar(1) } sino { recompensar(-1) }
+```
+
+| Función | Efecto |
+|---|---|
+| `conectar(pre, post, nS)`, `conectar(pre, post, nS, retardo_ms)` | crea una conexión química y devuelve su número; con `nS` negativo, inhibidora. Retardo por defecto, 1 ms |
+| `conexion(pre, post)` | número de la conexión, o -1 si no están conectadas |
+| `peso(c)`, `fijar_peso(c, w)` | peso entre 0 y 1; empieza en 0.5, que equivale a los `nS` indicados, y 1 los dobla |
+| `aprender_con_recompensa(ms)` | los pesos dejan de cambiar solos y esperan a la recompensa |
+| `recompensar(r)` | cambia cada peso según cuánto participó y devuelve el cambio total; con `r` negativo, castiga |
+
+- **Cómo aprende**: cada coincidencia de spikes deja una traza en la conexión, con la regla
+  STDP de siempre, que se borra con la constante de tiempo indicada. `recompensar` suma
+  `r ×` traza al peso y borra las trazas. Las conexiones inhibidoras no cambian.
+- **Duración de la traza**: debe cubrir el tiempo entre la respuesta y el premio. Con un
+  premio un segundo tarde, la demo aprende con 1000 ms y no con 200.
+- **Hay que explorar**: solo se puede premiar lo que se ha probado. Si la neurona nunca da
+  otra respuesta, no puede cambiar; añade corriente con `azar()` para que varíe.
+- **Sin recompensa**: si no llamas a `aprender_con_recompensa`, las conexiones químicas
+  siguen cambiando solas con cada spike.
+- **Guardar lo aprendido**: `guardar` conserva conexiones y pesos, pero no las trazas
+  pendientes ni el modo de aprendizaje, que hay que volver a activar.
+
+`examples/vm_recompensa_demo.soma` aprende qué respuesta dar a cada señal y después la
+regla contraria. Media de 20 semillas, en aciertos de cada 20:
+
+| Bloque de 20 ensayos | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| Regla 1 | 17.4 | 20 | 20 | 20 | 20 |
+| Regla contraria | 0.3 | 6.3 | 16.4 | 19.6 | 20 |
+| Sin recompensa (control) | 9.1 | 8.9 | 9.2 | 9.8 | 9.3 |
 
 ### Funciones
 
@@ -730,6 +773,8 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 | `indice fuera de rango` | la lista o el texto es más corto; los índices empiezan en 0 |
 | `clave no encontrada en el diccionario ...` | compruébala con `contiene` o usa `obtener` |
 | `solo se pueden sumar dos listas ...` | para añadir un elemento usa `agregar` |
+| `esas neuronas ya estan conectadas ...` | solo hay una conexión de cada neurona a otra; búscala con `conexion` |
+| `llama antes a aprender_con_recompensa` | `recompensar` necesita que las trazas estén activas |
 | `variable no definida: x` | asígnala antes de usarla |
 | `la variable local x puede no tener valor aqui` | dentro de `fn`, dale un valor inicial antes del `si` o del bucle |
 | `funcion desconocida: f` / `f espera N argumento(s)` | revisa el nombre o los argumentos |

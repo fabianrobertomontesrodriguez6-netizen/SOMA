@@ -315,7 +315,10 @@ _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
             "min": 6, "max": 7, "texto": 8, "numero": 9, "es_numero": 10,
             "longitud": 11, "contiene": 12, "minusculas": 13, "agregar": 14,
             "quitar": 15, "claves": 16, "ordenar": 17, "unir": 18,
-            "dividir": 19, "trozo": 20, "copiar": 21, "obtener": 22}
+            "dividir": 19, "trozo": 20, "copiar": 21, "obtener": 22,
+            "azar": 24, "semilla": 25, "conectar": 26, "conexion": 27,
+            "peso": 28, "fijar_peso": 29, "aprender_con_recompensa": 30,
+            "recompensar": 31}
 _ITERABLE = 23  # nativa: la lista que recorre `para x en coleccion`
 # Elementos de un literal que pasan por la pila (256 huecos); los demas se
 # anaden uno a uno a la coleccion ya creada.
@@ -885,6 +888,14 @@ def soma_vm_text(soma_text: str) -> str:
             _emit_body(lines, program.body)
         return _finish(lines, program)
 
+    if len(neurons) >= 2 and not synapses and has_body:
+        # Neuronas sueltas: las conexiones las pone el cuerpo con conectar.
+        for neuron in neurons:
+            _emit_neuron(lines, neuron, program.launch.inject_pa)
+            lines.append("POP")
+        _emit_body(lines, program.body)
+        return _finish(lines, program)
+
     if len(neurons) == 2 and len(synapses) == 1:
         if program.launch.record not in (None, 0, 1):
             raise ValueError(
@@ -947,5 +958,6 @@ def soma_vm_text(soma_text: str) -> str:
 
     raise ValueError(
         "programa no soportado por el compilador VM: se espera "
-        "1 neurona LIF, un par con sinapsis chemical o una network"
+        "1 neurona LIF, un par con sinapsis chemical, una network o "
+        "varias neuronas con cuerpo"
     )
