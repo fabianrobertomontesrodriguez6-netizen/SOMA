@@ -163,8 +163,11 @@ demo en `examples/vm_funciones_demo.soma`.
 - Arreglado: la VM escribía fuera de `vm->locals` a profundidad 64 (faltaba
   el marco principal en `VM_MAX_LOCALS`), y el CLI sacaba un volcado de
   Python en los errores de sintaxis (capturaba el `SyntaxError` de Python).
-- Falta: argumentos por nombre, `nulo` y línea/columna en los errores de
-  ejecución de la VM (solo dan el mensaje).
+- Los errores de ejecución dicen línea y columna: `_Code` guarda la
+  posición de cada instrucción y la emite como marca `#@línea:columna`;
+  la VM la expone con `vm_error_position`.
+- Arreglado también: un `#` dentro de un texto cortaba la instrucción.
+- Falta: argumentos por nombre y `nulo`.
 
 ## Ola: control de flujo en el cuerpo (2026-12-16)
 

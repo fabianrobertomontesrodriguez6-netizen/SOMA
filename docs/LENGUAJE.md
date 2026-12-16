@@ -109,6 +109,8 @@ La forma del programa decide qué se ejecuta:
 - Los parámetros de un bloque se separan por comas o saltos de línea indistintamente.
 - Los errores de sintaxis llevan **línea:columna**: p. ej.
   `Sintaxis error l3:c19: tipo de engrama no valido: inventada`.
+- Los errores del cuerpo al ejecutarse también: `error VM l4:c16: division por cero`. En
+  una recursión excesiva señalan la llamada que superó el límite.
 
 - **Comentarios**: de `#` al final de la línea.
 - Una palabra desconocida en el nivel superior o dentro de un bloque del cuerpo es un
@@ -495,7 +497,8 @@ puede escribir memoria ni tocar el entorno del operador.
 ## 12. Ensamblador de la VM
 
 La VM ejecuta texto, una instrucción por línea: `OP`, `OP numero` u `OP "texto"`;
-`#` inicia comentario. Es la superficie de bajo nivel del lenguaje (y donde viven las
+`#` inicia comentario (salvo entre comillas). El compilador añade a cada instrucción del
+cuerpo la marca `#@línea:columna`, que sitúa sus errores en el `.soma`. Es la superficie de bajo nivel del lenguaje (y donde viven las
 colecciones y la depuración). Referencia completa de la pila
 en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
 
@@ -619,8 +622,6 @@ Declaradas y verificadas en el repo:
 - El **REPL** no está implementado (`soma repl` lo dice).
 - El frontend `.soma` no emite aún todos los opcodes de la VM (colecciones,
   `TRACE`...): esos se usan por el ensamblador de la VM.
-- Los errores de sintaxis llevan línea:columna; los que ocurren al ejecutar en la VM
-  (división por cero, recursión excesiva...) dan solo el mensaje.
 - Cuerpo: las variables son numéricas; no hay listas, variables de texto ni salida de
   texto. Las funciones no admiten argumentos por nombre ni modifican globales. `para` solo recorre `rango(...)`.
 - `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.

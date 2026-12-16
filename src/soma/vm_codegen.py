@@ -317,6 +317,25 @@ _VM_LOCALS = 32  # VM_LOCALS_PER_FRAME; cada `para` anidado usa dos
 _CALL_MARK = "CALL @"  # llamada a una fn pendiente de direccion
 
 
+class _Code(list):
+    """Instrucciones emitidas, cada una con la posicion (linea, columna) del
+    .soma que la origino, para situar los errores de ejecucion."""
+
+    def __init__(self):
+        super().__init__()
+        self.pos = None       # posicion de lo que se emite ahora
+        self.positions = []
+
+    def append(self, line):
+        super().append(line)
+        self.positions.append(self.pos)
+
+    def text(self):
+        return "".join(
+            line + (f" #@{pos[0]}:{pos[1]}" if pos else "") + "\n"
+            for line, pos in zip(self, self.positions))
+
+
 def _jump(lines, op):
     """Emite un salto hacia delante; devuelve su posicion para _land."""
     lines.append(op)
@@ -331,6 +350,14 @@ def _land(lines, pos):
 
 def _emit_expr(lines, expr):
     """Emite una expresion: deja exactamente un valor en la pila."""
+    outer = lines.pos
+    if isinstance(expr, Expr):
+        lines.pos = expr.pos
+    _emit_expr_code(lines, expr)
+    lines.pos = outer
+
+
+def _emit_expr_code(lines, expr):
     if not isinstance(expr, Expr):
         lines.append(f"PUSH_CONST {_num(expr)}")
         return
@@ -418,106 +445,113 @@ def _emit_body(lines, statements, free=0):
     Cada sentencia deja la pila como estaba (los bucles dependen de ello).
     free: primer hueco local libre del marco (para los `para`).
     """
+    outer = lines.pos
     for stmt in statements:
-        kind = stmt.kind
-        if kind == "pensar":
-            _emit_expr(lines, stmt.value)
-            lines.append("TICK")
-        elif kind == "excitar":
-            _emit_expr(lines, stmt.value)
-            _emit_expr(lines, stmt.value2)
-            lines.append("EXCITE")
-        elif kind == "spikes":
-            _emit_expr(lines, stmt.value)
-            lines.append("SPIKES")
-            lines.append("PRINT")
-        elif kind == "recordar":
-            _emit_expr(lines, stmt.value)
-            if stmt.tipo is None:
-                lines.append(f"MEM_STORE {_quoted(stmt.text)}")
-            else:
-                tipo_codes = {"episodica": 0, "semantica": 1,
-                              "procedimental": 2, "asociativa": 3,
-                              "identidad": 4, "emocional": 5}
-                if stmt.tipo not in tipo_codes:
-                    raise ValueError(f"tipo de engrama no valido: {stmt.tipo!r}")
-                lines.append(
-                    f"MEM_STORE {_quoted(stmt.text)} {_num(float(tipo_codes[stmt.tipo]))}")
-        elif kind == "recuperar":
-            if stmt.value2 is None:
-                lines.append(f"MEM_RECALL {_quoted(stmt.text)}")
-            else:
-                lines.append(
-                    f"MEM_LIST {_quoted(stmt.text)} {_num(stmt.value2)}")
-            lines.append("PRINT")
-        elif kind == "recuperar_hibrido":
+        lines.pos = stmt.pos
+        _emit_statement(lines, stmt, free)
+    lines.pos = outer
+
+
+def _emit_statement(lines, stmt, free):
+    kind = stmt.kind
+    if kind == "pensar":
+        _emit_expr(lines, stmt.value)
+        lines.append("TICK")
+    elif kind == "excitar":
+        _emit_expr(lines, stmt.value)
+        _emit_expr(lines, stmt.value2)
+        lines.append("EXCITE")
+    elif kind == "spikes":
+        _emit_expr(lines, stmt.value)
+        lines.append("SPIKES")
+        lines.append("PRINT")
+    elif kind == "recordar":
+        _emit_expr(lines, stmt.value)
+        if stmt.tipo is None:
+            lines.append(f"MEM_STORE {_quoted(stmt.text)}")
+        else:
+            tipo_codes = {"episodica": 0, "semantica": 1,
+                          "procedimental": 2, "asociativa": 3,
+                          "identidad": 4, "emocional": 5}
+            if stmt.tipo not in tipo_codes:
+                raise ValueError(f"tipo de engrama no valido: {stmt.tipo!r}")
             lines.append(
-                f"MEM_RECALL_HYBRID {_quoted(stmt.text)} {_num(stmt.value2)}")
+                f"MEM_STORE {_quoted(stmt.text)} {_num(float(tipo_codes[stmt.tipo]))}")
+    elif kind == "recuperar":
+        if stmt.value2 is None:
+            lines.append(f"MEM_RECALL {_quoted(stmt.text)}")
+        else:
+            lines.append(
+                f"MEM_LIST {_quoted(stmt.text)} {_num(stmt.value2)}")
+        lines.append("PRINT")
+    elif kind == "recuperar_hibrido":
+        lines.append(
+            f"MEM_RECALL_HYBRID {_quoted(stmt.text)} {_num(stmt.value2)}")
+        lines.append("PRINT")
+    elif kind == "replay":
+        if stmt.value is None:
+            lines.append("MEM_REPLAY")
+        else:
+            lines.append(f"MEM_REPLAY {_num(stmt.value)}")
+        lines.append("POP")
+    elif kind == "olvidar":
+        _emit_expr(lines, stmt.value)
+        lines.append("MEM_FORGET_ID")
+        lines.append("POP")
+    elif kind == "consolidar":
+        lines.append("MEM_CONSOLIDATE")
+        lines.append("POP")
+    elif kind == "guardar":
+        lines.append(f"SNAPSHOT_SAVE {_quoted(stmt.text)}")
+    elif kind == "cargar":
+        lines.append(f"SNAPSHOT_LOAD {_quoted(stmt.text)}")
+    elif kind == "abrir_sesion":
+        lines.append(f"SESSION_OPEN {_quoted(stmt.text)}")
+    elif kind == "cerrar_sesion":
+        lines.append("SESSION_CLOSE")
+    elif kind == "ejecutar":
+        # El opcode imprime la salida capturada del hijo y empuja rc.
+        lines.append(f"RUN_SCRIPT {_quoted(stmt.text)}")
+        lines.append("POP")
+    elif kind == "en_transaccion":
+        lines.append("TX_BEGIN")
+        _emit_body(lines, stmt.block, free)
+        lines.append("TX_COMMIT")
+    elif kind == "asignar":
+        _emit_expr(lines, stmt.value)
+        _emit_store(lines, stmt)
+    elif kind == "expresion":
+        _emit_expr(lines, stmt.value)
+        lines.append("POP")
+    elif kind == "retorna":
+        _emit_expr(lines, stmt.value)
+        lines.append("RETURN")
+    elif kind == "imprimir":
+        for arg in stmt.args:
+            _emit_expr(lines, arg)
             lines.append("PRINT")
-        elif kind == "replay":
-            if stmt.value is None:
-                lines.append("MEM_REPLAY")
-            else:
-                lines.append(f"MEM_REPLAY {_num(stmt.value)}")
-            lines.append("POP")
-        elif kind == "olvidar":
-            _emit_expr(lines, stmt.value)
-            lines.append("MEM_FORGET_ID")
-            lines.append("POP")
-        elif kind == "consolidar":
-            lines.append("MEM_CONSOLIDATE")
-            lines.append("POP")
-        elif kind == "guardar":
-            lines.append(f"SNAPSHOT_SAVE {_quoted(stmt.text)}")
-        elif kind == "cargar":
-            lines.append(f"SNAPSHOT_LOAD {_quoted(stmt.text)}")
-        elif kind == "abrir_sesion":
-            lines.append(f"SESSION_OPEN {_quoted(stmt.text)}")
-        elif kind == "cerrar_sesion":
-            lines.append("SESSION_CLOSE")
-        elif kind == "ejecutar":
-            # El opcode imprime la salida capturada del hijo y empuja rc.
-            lines.append(f"RUN_SCRIPT {_quoted(stmt.text)}")
-            lines.append("POP")
-        elif kind == "en_transaccion":
-            lines.append("TX_BEGIN")
-            _emit_body(lines, stmt.block, free)
-            lines.append("TX_COMMIT")
-        elif kind == "asignar":
-            _emit_expr(lines, stmt.value)
-            _emit_store(lines, stmt)
-        elif kind == "expresion":
-            _emit_expr(lines, stmt.value)
-            lines.append("POP")
-        elif kind == "retorna":
-            _emit_expr(lines, stmt.value)
-            lines.append("RETURN")
-        elif kind == "imprimir":
-            for arg in stmt.args:
-                _emit_expr(lines, arg)
-                lines.append("PRINT")
-        elif kind == "si":
-            _emit_expr(lines, stmt.value)
-            skip = _jump(lines, "JUMP_IF_FALSE")
-            _emit_body(lines, stmt.block, free)
-            if stmt.orelse:
-                end = _jump(lines, "JUMP")
-                _land(lines, skip)
-                _emit_body(lines, stmt.orelse, free)
-                _land(lines, end)
-            else:
-                _land(lines, skip)
-        elif kind == "mientras":
-            start = len(lines)
-            _emit_expr(lines, stmt.value)
-            end = _jump(lines, "JUMP_IF_FALSE")
-            _emit_body(lines, stmt.block, free)
-            lines.append(f"JUMP {start}")
+    elif kind == "si":
+        _emit_expr(lines, stmt.value)
+        skip = _jump(lines, "JUMP_IF_FALSE")
+        _emit_body(lines, stmt.block, free)
+        if stmt.orelse:
+            end = _jump(lines, "JUMP")
+            _land(lines, skip)
+            _emit_body(lines, stmt.orelse, free)
             _land(lines, end)
-        elif kind == "para":
-            _emit_for(lines, stmt, free)
-        else:  # pragma: no cover - el parser solo produce estos kinds
-            raise ValueError(f"VM: sentencia no soportada: {kind}")
+        else:
+            _land(lines, skip)
+    elif kind == "mientras":
+        start = len(lines)
+        _emit_expr(lines, stmt.value)
+        end = _jump(lines, "JUMP_IF_FALSE")
+        _emit_body(lines, stmt.block, free)
+        lines.append(f"JUMP {start}")
+        _land(lines, end)
+    elif kind == "para":
+        _emit_for(lines, stmt, free)
+    else:  # pragma: no cover - el parser solo produce estos kinds
+        raise ValueError(f"VM: sentencia no soportada: {kind}")
 
 
 def _finish(lines, program):
@@ -538,7 +572,7 @@ def _finish(lines, program):
     for pos, line in enumerate(lines):
         if line.startswith(_CALL_MARK):
             lines[pos] = f"CALL {entry[line[len(_CALL_MARK):]]}"
-    return "\n".join(lines) + "\n"
+    return lines.text()
 
 
 def soma_vm_text(soma_text: str) -> str:
@@ -559,7 +593,7 @@ def soma_vm_text(soma_text: str) -> str:
     neurons = program.neurons
     synapses = program.synapses
     has_body = bool(program.body)
-    lines: list[str] = []
+    lines = _Code()
     if program.launch.dt_ms != 0.1:
         # Antes de crear neuronas/sinapsis: los factores de decaimiento
         # sinaptico se precomputan con el dt de la VM al crearlas.

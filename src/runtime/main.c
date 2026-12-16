@@ -857,7 +857,14 @@ static int cmd_vm_impl(const char *prog_path, const char *db_path, int readonly)
     }
     int rc = vm_run(vm, code, len);
     if (rc != 0) {
-        fprintf(stderr, "error VM: %s\n", vm_error(vm));
+        int line = 0;
+        int column = 0;
+        if (vm_error_position(vm, &line, &column)) {
+            fprintf(stderr, "error VM l%d:c%d: %s\n", line, column,
+                    vm_error(vm));
+        } else {
+            fprintf(stderr, "error VM: %s\n", vm_error(vm));
+        }
     }
     vm_destroy(vm);
     vm_free_program(code, len);

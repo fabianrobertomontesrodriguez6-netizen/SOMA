@@ -1110,6 +1110,24 @@ static void test_vm_call_locals_builtins(void)
         }
     }
 
+    /* Marca #@linea:columna: situa el error; sin ella (o con un
+     * comentario normal) la posicion es desconocida. */
+    {
+        Vm *vm = vm_create(NULL);
+        CHECK(vm != NULL);
+        if (vm == NULL) return;
+        int line = 0;
+        int column = 0;
+        CHECK(run_text(vm,
+            "PUSH_CONST 1 #@3:5\nPUSH_CONST 0\nDIV #@7:12\nHALT\n") == -1);
+        CHECK(vm_error_position(vm, &line, &column) == 1);
+        CHECK(line == 7 && column == 12);
+        CHECK(run_text(vm,
+            "PUSH_CONST 1 #@3:5\nPUSH_CONST 0\nDIV # @7:12\nHALT\n") == -1);
+        CHECK(vm_error_position(vm, &line, &column) == 0);
+        vm_destroy(vm);
+    }
+
     /* LOOP: el cuerpo corre exactamente `contador` veces y lo consume. */
     {
         Vm *vm = vm_create(NULL);

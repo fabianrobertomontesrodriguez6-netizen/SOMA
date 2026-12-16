@@ -65,6 +65,7 @@ class Expr:
     text: Optional[str] = None
     slot: Optional[int] = None
     user: bool = False
+    pos: Optional[tuple] = field(default=None, compare=False)  # (linea, col)
 
 
 @dataclass
@@ -98,6 +99,7 @@ class BodyStatement:
     orelse: List["BodyStatement"] = field(default_factory=list)
     tipo: Optional[str] = None
     slot: Optional[int] = None
+    pos: Optional[tuple] = field(default=None, compare=False)  # (linea, col)
 
 
 @dataclass

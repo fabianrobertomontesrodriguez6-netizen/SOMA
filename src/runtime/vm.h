@@ -130,7 +130,9 @@ extern "C" {
  *   HALT             -> fin del programa (rc=0)
  *
  * Formato fuente del prototipo: texto, una instrucción por línea
- * (`OP`, `OP numero`, `OP "texto"`), comentarios con `#`. Compilar
+ * (`OP`, `OP numero`, `OP "texto"`), comentarios con `#`. Un comentario
+ * `#@linea:columna` tras la instruccion anota su posicion en el .soma
+ * para los errores de ejecucion (lo emite el compilador). Compilar
  * `.soma` a este bytecode es trabajo futuro; hoy los programas VM se
  * escriben en assembler de texto (ver examples/vm_demo.txt).
  */
@@ -225,6 +227,8 @@ typedef struct {
     int op;          /* VmOpcode */
     double num;      /* operando numerico (PUSH_CONST) */
     const char *text; /* operando de texto (MEM_*), o NULL */
+    int line;        /* posicion en el .soma de origen; 0 = desconocida */
+    int column;
 } VmInstr;
 
 typedef struct Vm Vm;
@@ -283,6 +287,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len);
 /* Último valor de la pila sin consumirlo. 0 ok, -1 si está vacía. */
 int vm_stack_top(const Vm *vm, double *out);
 const char *vm_error(const Vm *vm);
+/* Posicion en el .soma de la instruccion que fallo en la ultima vm_run:
+ * 1 si se conoce (marca #@linea:columna del ensamblador), 0 si no. */
+int vm_error_position(const Vm *vm, int *line, int *column);
 
 /* Ensambla texto a instrucciones. 0 ok (hay que vm_free_program), -1 error. */
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len);

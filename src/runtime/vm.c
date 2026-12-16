@@ -148,6 +148,8 @@ struct Vm {
     double time_ms;
     sqlite3 *db;
     char error[128];
+    int error_line; /* posicion .soma de la instruccion en curso */
+    int error_column;
 };
 
 static int vm_fail(Vm *vm, const char *message)
@@ -1543,6 +1545,14 @@ void vm_destroy(Vm *vm)
 const char *vm_error(const Vm *vm)
 {
     return (vm != NULL) ? vm->error : "vm nula";
+}
+
+int vm_error_position(const Vm *vm, int *line, int *column)
+{
+    if (vm == NULL || vm->error_line <= 0) return 0;
+    if (line != NULL) *line = vm->error_line;
+    if (column != NULL) *column = vm->error_column;
+    return 1;
 }
 
 static int vm_push(Vm *vm, double value)
@@ -3599,6 +3609,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
     size_t pc = 0;
     while (pc < len) {
         const VmInstr *in = &code[pc];
+        vm->error_line = in->line;
+        vm->error_column = in->column;
         if (vm->trace_enabled) {
             fprintf(stderr, "[trace] pc=%zu op=%d sp=%d depth=%d\n",
                     pc, in->op, vm->sp, vm->call_depth);
@@ -5057,9 +5069,22 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
     char *line = strtok_r(copy, "\n", &save);
     int failed = 0;
     while (line != NULL && !failed) {
-        /* Comentario: recortar desde '#'. */
-        char *hash = strchr(line, '#');
-        if (hash != NULL) *hash = '\0';
+        /* Comentario: recortar desde el primer '#' fuera de comillas. */
+        char *hash = NULL;
+        int quoted = 0;
+        for (char *c = line; *c != '\0' && hash == NULL; ++c) {
+            if (*c == '"') quoted = !quoted;
+            if (*c == '#' && !quoted) hash = c;
+        }
+        int src_line = 0;
+        int src_column = 0;
+        if (hash != NULL) {
+            if (sscanf(hash, "#@%d:%d", &src_line, &src_column) != 2) {
+                src_line = 0;
+                src_column = 0;
+            }
+            *hash = '\0';
+        }
         while (isspace((unsigned char)*line)) line++;
         size_t llen = strlen(line);
         while (llen > 0 && isspace((unsigned char)line[llen - 1])) {
@@ -5088,6 +5113,8 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
             instr.op = op_found;
             instr.num = 0.0;
             instr.text = NULL;
+            instr.line = src_line;
+            instr.column = src_column;
             if (op_found == VM_MEM_LIST || op_found == VM_MEM_RECALL_HYBRID) {
                 /* MEM_LIST / MEM_RECALL_HYBRID "texto" k */
                 if (*arg != '"') { failed = 1; break; }

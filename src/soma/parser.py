@@ -476,6 +476,10 @@ class Parser:
             self._consume("UNIT")
         return val
 
+    def _position(self):
+        tok = self._peek()
+        return (tok.line, tok.column) if tok is not None else None
+
     def _at_word(self, word):
         tok = self._peek()
         return tok is not None and tok.type == "IDENT" and tok.value == word
@@ -509,34 +513,39 @@ class Parser:
     def _parse_expr(self):
         left = self._parse_and()
         while self._at_word("o"):
+            at = self._position()
             self._consume("IDENT")
-            left = Expr("o", [left, self._parse_and()])
+            left = Expr("o", [left, self._parse_and()], pos=at)
         return left
 
     def _parse_and(self):
         left = self._parse_equality()
         while self._at_word("y"):
+            at = self._position()
             self._consume("IDENT")
-            left = Expr("y", [left, self._parse_equality()])
+            left = Expr("y", [left, self._parse_equality()], pos=at)
         return left
 
     def _parse_equality(self):
         left = self._parse_comparison()
         while self._at_op("==", "!="):
+            at = self._position()
             op = self._consume("OP").value
-            left = Expr(op, [left, self._parse_comparison()])
+            left = Expr(op, [left, self._parse_comparison()], pos=at)
         return left
 
     def _parse_comparison(self):
         left = self._parse_sum()
         while self._at_op("<", "<=", ">", ">="):
+            at = self._position()
             op = self._consume("OP").value
-            left = Expr(op, [left, self._parse_sum()])
+            left = Expr(op, [left, self._parse_sum()], pos=at)
         return left
 
     def _parse_sum(self):
         left = self._parse_product()
         while True:
+            at = self._position()
             if self._at_op("+"):
                 self._consume("OP")
                 op = "+"
@@ -544,26 +553,29 @@ class Parser:
                 op = "-"
             else:
                 return left
-            left = Expr(op, [left, self._parse_product()])
+            left = Expr(op, [left, self._parse_product()], pos=at)
 
     def _parse_product(self):
         left = self._parse_unary()
         while self._at_op("*", "/", "%"):
+            at = self._position()
             op = self._consume("OP").value
-            left = Expr(op, [left, self._parse_unary()])
+            left = Expr(op, [left, self._parse_unary()], pos=at)
         return left
 
     def _parse_unary(self):
+        at = self._position()
         if self._take_minus():
             arg = self._parse_unary()
-            return -arg if isinstance(arg, float) else Expr("neg", [arg])
+            return -arg if isinstance(arg, float) else Expr("neg", [arg], pos=at)
         if self._at_word("no"):
             self._consume("IDENT")
-            return Expr("no", [self._parse_unary()])
+            return Expr("no", [self._parse_unary()], pos=at)
         base = self._parse_primary()
         if self._at_op("**"):
+            at = self._position()
             self._consume("OP")
-            return Expr("**", [base, self._parse_unary()])
+            return Expr("**", [base, self._parse_unary()], pos=at)
         return base
 
     def _parse_primary(self):
@@ -585,6 +597,7 @@ class Parser:
                 tok.line, tok.column)
         self._consume("IDENT")
         name = tok.value
+        at = (tok.line, tok.column)
         if name in ("verdadero", "falso"):
             return 1.0 if name == "verdadero" else 0.0
         nxt = self._peek()
@@ -599,25 +612,27 @@ class Parser:
                     f"la variable local {name} puede no tener valor aqui "
                     "(dentro de fn, asignar una variable la hace local)",
                     tok.line, tok.column)
-            return Expr("local", name=name, slot=self._locals[name])
+            return Expr("local", name=name, slot=self._locals[name],
+                        pos=at)
         if name not in self._variables:
             raise SyntaxError(f"variable no definida: {name}",
                               tok.line, tok.column)
-        return Expr("var", name=name)
+        return Expr("var", name=name, pos=at)
 
     def _parse_call(self, tok):
         name = tok.value
+        at = (tok.line, tok.column)
         if name == "recuperar":
             self._consume("LPAREN")
             text = self._parse_string_value()
             self._expect("RPAREN", "se esperaba ')'")
-            return Expr("llamada", name=name, text=text)
+            return Expr("llamada", name=name, text=text, pos=at)
         if name in self.RESERVED and name not in self.FUNCTIONS:
             raise SyntaxError(f"se esperaba una expresion, recibido {name}",
                               tok.line, tok.column)
         args = self._parse_args()
         if name not in self.FUNCTIONS:
-            call = Expr("llamada", args, name=name, user=True)
+            call = Expr("llamada", args, name=name, user=True, pos=at)
             self._user_calls.append((call, tok))
             return call
         expected = self.FUNCTIONS[name]
@@ -625,7 +640,7 @@ class Parser:
             raise SyntaxError(
                 f"{name} espera {expected} argumento(s), recibido {len(args)}",
                 tok.line, tok.column)
-        return Expr("llamada", args, name=name)
+        return Expr("llamada", args, name=name, pos=at)
 
     def _parse_args(self):
         self._expect("LPAREN", "se esperaba '('")
@@ -860,8 +875,7 @@ class Parser:
         if self._at_word("sino"):
             self._consume("IDENT")
             if self._at_word("si"):
-                self._consume("IDENT")
-                orelse = [self._parse_if()]
+                orelse = [self._parse_body_statement()]
             else:
                 orelse = self._parse_block("sino")
         return orelse
@@ -899,6 +913,12 @@ class Parser:
                              step=step, block=block, slot=slot)
 
     def _parse_body_statement(self) -> BodyStatement:
+        at = self._position()
+        statement = self._parse_statement_at_cursor()
+        statement.pos = at
+        return statement
+
+    def _parse_statement_at_cursor(self) -> BodyStatement:
         tok = self._peek()
         if tok.value not in self.BODY_KEYWORDS:
             if self._peek_at(1).type == "LPAREN":

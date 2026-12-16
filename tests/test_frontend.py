@@ -947,6 +947,34 @@ imprimir(guarda(0.25))""", [0, 0, 2, 1, 0.25])
             parse_soma("neuron LIF { }\nfn f(a) { }\nx = 1 + f(1, 2)\n")
         self.assertIn("l3:c9", str(ctx.exception))
 
+    def test_hash_inside_text_is_not_a_comment(self):
+        self.assertPrints("""
+recordar "tarea #1" saliencia = 0.5  # comentario
+imprimir(recuperar("tarea #1"), recuperar("#2"))""", [0.5, -1])
+
+    def test_runtime_errors_have_position(self):
+        # HEAD ocupa dos lineas: el cuerpo empieza en la 3.
+        cases = {
+            "x = 0\nimprimir(1 + 6 / x)": "l4:c16: division por cero",
+            "x = 0\nimprimir(6 % x)": "l4:c12: MOD por cero",
+            "imprimir(2 *\n  spikes(9))": "l4:c3: indice de neurona",
+            "excitar 9 con 1": "l3:c1: indice de neurona",
+            "si 0 { z = 1 }\nimprimir(z)": "l4:c10: variable no definida",
+            "si 0 { } sino si sqrt(-1) { }": "l3:c18: sqrt de negativo",
+            "fn f(n) {\n  retorna 1 / n\n}\nx = 1\nf(x)\nf(x - 1)":
+                "l4:c13: division por cero",
+            "fn f(n) {\n  retorna f(n + 1)\n}\nf(0)":
+                "l4:c11: profundidad de llamadas excedida",
+            "para i en rango(3) {\n  pensar -i\n}":
+                "l4:c3: TICK con pasos negativos",
+            "cerrar_sesion": "l3:c1: ",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body):
+                r = self.run_body(body)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("error VM " + message, r.stderr)
+
     def test_cli_reports_syntax_error_without_traceback(self):
         with tempfile.TemporaryDirectory(prefix="soma_err_") as tmp:
             path = Path(tmp) / "mal.soma"
