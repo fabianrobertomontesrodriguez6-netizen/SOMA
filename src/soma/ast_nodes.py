@@ -55,13 +55,16 @@ class Launch:
 class Expr:
     """Expresion numerica del cuerpo (las constantes sueltas son float).
 
-    op: var (name) | neg | no | llamada (name, text) | y | o |
+    op: var (global, name) | local (name, slot) | neg | no | llamada (name, text) | y | o |
         + - * / % ** == != < <= > >=
+    En llamada, `user` distingue las `fn` del programa de las internas.
     """
     op: str
     args: List[Any] = field(default_factory=list)  # float | Expr
     name: Optional[str] = None
     text: Optional[str] = None
+    slot: Optional[int] = None
+    user: bool = False
 
 
 @dataclass
@@ -71,7 +74,7 @@ class BodyStatement:
     kind: pensar|excitar|spikes|recordar|recuperar|recuperar_hibrido|
           olvidar|consolidar|replay|guardar|cargar|abrir_sesion|
           cerrar_sesion|en_transaccion|ejecutar|
-          asignar|si|mientras|para|imprimir
+          asignar|si|mientras|para|imprimir|retorna|expresion
     text: cadena entre comillas (recordar/recuperar/guardar/cargar/abrir_sesion)
           o nombre de variable (asignar/para)
     value: valor principal (pasos, indice, cantidad, saliencia, id, condicion,
@@ -82,6 +85,7 @@ class BodyStatement:
     args: expresiones de imprimir
     block: sentencias hijas (en_transaccion/si/mientras/para)
     orelse: sentencias de la rama sino
+    slot: hueco local de la variable (asignar/para dentro de fn); None=global
     tipo: tipo de engrama (solo recordar: episodica/semantica/...)
     """
     kind: str
@@ -93,6 +97,19 @@ class BodyStatement:
     block: List["BodyStatement"] = field(default_factory=list)
     orelse: List["BodyStatement"] = field(default_factory=list)
     tipo: Optional[str] = None
+    slot: Optional[int] = None
+
+
+@dataclass
+class Function:
+    """fn nombre(params) { body }. Los parametros ocupan los huecos locales
+    0..len(params)-1 y las demas variables los siguientes hasta n_slots;
+    a partir de ahi van los contadores de `para`."""
+    name: str
+    params: List[str] = field(default_factory=list)
+    defaults: List[Optional[float]] = field(default_factory=list)
+    body: List[BodyStatement] = field(default_factory=list)
+    n_slots: int = 0
 
 
 @dataclass
@@ -101,4 +118,5 @@ class Program:
     synapses: List[Synapse] = field(default_factory=list)
     networks: List[Network] = field(default_factory=list)
     launch: Launch = field(default_factory=Launch)
+    functions: List[Function] = field(default_factory=list)
     body: List[BodyStatement] = field(default_factory=list)

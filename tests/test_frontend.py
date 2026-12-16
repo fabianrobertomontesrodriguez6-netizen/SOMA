@@ -626,8 +626,8 @@ class TestVmCodegen(unittest.TestCase):
         self.assertGreater(int(post_spikes), 0)
 
 
-class TestBodyControl(unittest.TestCase):
-    """Variables, expresiones y control de flujo del cuerpo (via VM)."""
+class TestBodyControlBase(unittest.TestCase):
+    """Utilidades para ejecutar cuerpos `.soma` por la via VM."""
 
     HEAD = "neuron LIF { i_ext: 250pA }\nlaunch { dt 0.1 }\n"
 
@@ -641,8 +641,12 @@ class TestBodyControl(unittest.TestCase):
             return subprocess.run(args, capture_output=True, text=True,
                                   input=stdin, cwd=ROOT, timeout=120)
 
-    def assertPrints(self, body, expected, **kw):
+    def assertPrints(self, body, expected, expect_error=None, **kw):
         r = self.run_body(body, **kw)
+        if expect_error is not None:
+            self.assertNotEqual(r.returncode, 0, body)
+            self.assertIn(expect_error, r.stdout + r.stderr)
+            return
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([float(x) for x in r.stdout.split()], expected, body)
 
@@ -651,6 +655,10 @@ class TestBodyControl(unittest.TestCase):
             parse_soma(self.HEAD + body)
         self.assertIn(message, str(ctx.exception))
         self.assertRegex(str(ctx.exception), r"l[1-9]\d*:c\d+")
+
+
+class TestBodyControl(TestBodyControlBase):
+    """Variables, expresiones y control de flujo del cuerpo (via VM)."""
 
     def test_expressions(self):
         cases = {
@@ -783,6 +791,201 @@ imprimir(recuperar("nada"))""", [0.7, -1], stdin="7\n")
         r, _ = run_soma_cli("vmrun", str(EXAMPLES / "vm_aprende_demo.soma"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.stdout.split(), ["260", "11"])
+
+
+class TestFunctions(TestBodyControlBase):
+    """fn / retorna en el cuerpo (via VM)."""
+
+    def test_call_return_and_defaults(self):
+        self.assertPrints("""
+fn resta(a, b: decimal = 1) { retorna a - b }
+fn nada() { }
+fn vacio(x) { si x { retorna } retorna 5 }
+imprimir(resta(10, 4), resta(10), nada(), vacio(1), vacio(0))
+imprimir(resta(resta(9, 2), resta(3)) * 2)""", [6, 9, 0, 0, 5, 10])
+
+    def test_declaration_order_does_not_matter(self):
+        self.assertPrints("""
+imprimir(doble(4))
+fn doble(x) { retorna suma(x, x) }
+fn suma(a, b) { retorna a + b + extra }
+extra = 100""", [], expect_error="variable no definida")
+        self.assertPrints("""
+extra = 100
+imprimir(doble(4))
+fn doble(x) { retorna suma(x, x) }
+fn suma(a, b) { retorna a + b + extra }""", [108])
+
+    def test_recursion(self):
+        self.assertPrints("""
+fn fact(n) { si n <= 1 { retorna 1 } retorna n * fact(n - 1) }
+fn fib(n) { si n < 2 { retorna n } retorna fib(n - 1) + fib(n - 2) }
+fn par(n) { si n == 0 { retorna 1 } retorna impar(n - 1) }
+fn impar(n) { si n == 0 { retorna 0 } retorna par(n - 1) }
+imprimir(fact(6), fib(12), par(9), par(10))""", [720, 144, 0, 1])
+
+    def test_recursion_limit(self):
+        fn = "fn f(n) { si n == 0 { retorna 0 } retorna 1 + f(n - 1) }\n"
+        self.assertPrints(fn + "imprimir(f(63))", [63])
+        self.assertPrints(fn + "imprimir(f(64))", [],
+                          expect_error="profundidad de llamadas excedida")
+
+    def test_locals_do_not_leak(self):
+        self.assertPrints("""
+i = 7
+fn usa(n) {
+    i = 0
+    para k en rango(n) { i = i + k }
+    n = n * 10
+    retorna i + n
+}
+n = 3
+imprimir(usa(4), i, n)
+para i en rango(2) { usa(5) imprimir(i) }""", [46, 7, 3, 0, 1])
+
+    def test_locals_survive_recursive_call(self):
+        self.assertPrints("""
+fn f(n) {
+    mio = n * 100
+    si n > 0 { f(n - 1) }
+    retorna mio
+}
+imprimir(f(3))""", [300])
+
+    def test_return_from_nested_loops(self):
+        self.assertPrints("""
+fn busca(meta) {
+    para i en rango(10) {
+        para j en rango(10) { si i * j == meta { retorna i * 100 + j } }
+    }
+    retorna -1
+}
+para v en rango(300) { busca(42) }
+imprimir(busca(42), busca(97))""", [607, -1])
+
+    def test_return_value_must_be_on_same_line(self):
+        self.assertPrints("""
+fn f(x) {
+    si x { retorna
+        imprimir(99)
+    }
+    retorna 2
+}
+imprimir(f(1), f(0))""", [0, 2])
+
+    def test_call_statement_discards_value(self):
+        self.assertPrints("""
+fn f() { imprimir(1) retorna 9 }
+para i en rango(300) { abs(i) }
+f()
+leer_entrada()
+imprimir(leer_entrada())""", [1, 6], stdin="5\n6\n")
+
+    def test_functions_with_effects_and_short_circuit(self):
+        self.assertPrints("""
+fn anota(x) { imprimir(x) retorna x }
+imprimir(anota(0) y anota(1))
+imprimir(anota(2) o anota(3))
+fn guarda(v) { en_transaccion { recordar "k" saliencia = v } retorna recuperar("k") }
+imprimir(guarda(0.25))""", [0, 0, 2, 1, 0.25])
+
+    def test_definite_assignment(self):
+        ok = [
+            "si a { x = 1 } sino { x = 2 } retorna x",
+            "si a { retorna 0 } sino { x = 2 } retorna x",
+            "si a { x = 1 } sino { retorna 0 } retorna x",
+            "si a { x = 1 } sino si a > 1 { x = 2 } sino { retorna 3 } retorna x",
+            "x = 0 para i en rango(2) { x = x + i } retorna x",
+        ]
+        for body in ok:
+            parse_soma(self.HEAD + f"fn f(a) {{ {body} }}")
+        bad = [
+            "si a { x = 1 } retorna x",
+            "si a { x = 1 } sino { b = 2 } retorna x",
+            "mientras a { x = 1 } retorna x",
+            "para i en rango(a) { x = 1 } retorna x",
+            "para i en rango(a) { } retorna i",
+            "x = x + 1",
+        ]
+        for body in bad:
+            self.assertRejected(f"x = 5 i = 5 fn f(a) {{ {body} }}",
+                                "puede no tener valor")
+
+    def test_errors_have_position(self):
+        cases = {
+            "retorna 1": "dentro de una fn",
+            "fn f(a, a) { }": "parametro repetido: a",
+            "fn f() { } fn f() { }": "funcion ya definida: f",
+            "fn pensar() { }": "nombre de funcion no valido",
+            "fn 3() { }": "nombre de funcion no valido",
+            "fn f(limite) { }": "reservado",
+            "fn f(a: texto) { }": "tipo de parametro no soportado",
+            "fn f(a = 1, b) { }": "necesita valor por defecto",
+            "x = 1 fn f(a = x) { }": "debe ser una constante",
+            "fn f(a b) { }": "se esperaba ','",
+            "fn f(a) { } f()": "f espera 1 argumento(s), recibido 0",
+            "fn f(a, b = 1) { } f(1, 2, 3)": "de 1 a 2",
+            "g(1)": "funcion desconocida: g",
+            "fn f() { retorna g() }": "funcion desconocida: g",
+            "fn f() { retorna zz }": "variable no definida: zz",
+            "fn f() { en_transaccion { retorna 1 } }": "en_transaccion",
+            "fn f() { fn g() { } }": "dentro de fn f",
+            "si 1 { fn g() { } }": "dentro de si",
+            "fn f() { si 1 { }": "falta '}'",
+            "fn f() { " + "".join(f"v{i} = 1 " for i in range(33)) + "}":
+                "necesita 33 huecos",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
+
+    def test_error_position_is_exact(self):
+        with self.assertRaises(Exception) as ctx:
+            parse_soma("neuron LIF { }\nfn f(a) {\n    retorna a + zz\n}\n")
+        self.assertIn("l3:c17", str(ctx.exception))
+        with self.assertRaises(Exception) as ctx:
+            parse_soma("neuron LIF { }\nfn f(a) { }\nx = 1 + f(1, 2)\n")
+        self.assertIn("l3:c9", str(ctx.exception))
+
+    def test_cli_reports_syntax_error_without_traceback(self):
+        with tempfile.TemporaryDirectory(prefix="soma_err_") as tmp:
+            path = Path(tmp) / "mal.soma"
+            path.write_text("neuron LIF { }\nfn f(a) { retorna b }\n",
+                            encoding="utf-8")
+            for mode in ("check", "run", "vmrun"):
+                r, _ = run_soma_cli(mode, str(path))
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(
+                    r.stdout.strip(),
+                    "Error: Sintaxis error l2:c19: variable no definida: b")
+                self.assertEqual(r.stderr, "")
+
+    def test_truncated_function_is_a_syntax_error(self):
+        from src.soma.parser import SyntaxError as SomaSyntaxError
+        text = self.HEAD + "fn f(a, b = 2) { si a { retorna b } retorna 1 }"
+        for end in range(len(self.HEAD) + 2, len(text)):
+            with self.assertRaises(SomaSyntaxError, msg=text[:end]):
+                parse_soma(text[:end])
+
+    def test_max_locals_and_for_fit_in_frame(self):
+        names = "".join(f"v{i} = {i} " for i in range(28))
+        self.assertPrints(f"""
+fn f(a) {{
+    {names}
+    para v0 en rango(3) {{ a = a + v27 }}
+    retorna a
+}}
+imprimir(f(1))""", [82])
+
+    def test_functions_only_rejected_in_c_path(self):
+        from src.soma.codegen_c import soma_code
+        with self.assertRaises(ValueError):
+            soma_code(self.HEAD + "fn f() { }", output_file=os.devnull)
+
+    def test_functions_demo(self):
+        r, _ = run_soma_cli("vmrun", str(EXAMPLES / "vm_funciones_demo.soma"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.split(), ["300.879", "60"])
 
 
 if __name__ == "__main__":

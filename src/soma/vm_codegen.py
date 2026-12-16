@@ -314,6 +314,7 @@ _BINARY_OPS = {
 _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
             "min": 6, "max": 7}
 _VM_LOCALS = 32  # VM_LOCALS_PER_FRAME; cada `para` anidado usa dos
+_CALL_MARK = "CALL @"  # llamada a una fn pendiente de direccion
 
 
 def _jump(lines, op):
@@ -335,6 +336,9 @@ def _emit_expr(lines, expr):
         return
     if expr.op == "var":
         lines.append(f"LOAD_GLOBAL {_quoted(expr.name)}")
+        return
+    if expr.op == "local":
+        lines.append(f"LOAD {expr.slot}")
         return
     if expr.op in ("y", "o"):
         # Cortocircuito (AND/OR de la VM evaluan ambos lados):
@@ -361,6 +365,9 @@ def _emit_expr(lines, expr):
         lines.append("NOT")
     elif expr.op in _BINARY_OPS:
         lines.append(_BINARY_OPS[expr.op])
+    elif expr.user:
+        # La direccion se conoce al final: la resuelve _finish.
+        lines.append(f"{_CALL_MARK}{expr.name}")
     elif expr.name == "recuperar":
         lines.append(f"MEM_RECALL {_quoted(expr.text)}")
     elif expr.name in _NATIVES:
@@ -370,10 +377,18 @@ def _emit_expr(lines, expr):
                       "leer_entrada": "INPUT"}[expr.name])
 
 
-def _emit_for(lines, stmt, depth):
-    """`para`: contador y fin viven en locales, asi que reasignar la
-    variable dentro del bloque no altera las vueltas."""
-    i, stop = 2 * depth, 2 * depth + 1
+def _emit_store(lines, stmt):
+    """Guarda el tope de la pila en la variable de la sentencia."""
+    if stmt.slot is None:
+        lines.append(f"STORE_GLOBAL {_quoted(stmt.text)}")
+    else:
+        lines.append(f"STORE {stmt.slot}")
+
+
+def _emit_for(lines, stmt, free):
+    """`para`: contador y fin viven en locales propios, asi que reasignar
+    la variable dentro del bloque no altera las vueltas."""
+    i, stop = free, free + 1
     if stop >= _VM_LOCALS:
         raise ValueError(
             f"VM: demasiados `para` anidados (maximo {_VM_LOCALS // 2})")
@@ -387,8 +402,8 @@ def _emit_for(lines, stmt, depth):
     lines.append("LT" if stmt.step > 0 else "GT")
     end = _jump(lines, "JUMP_IF_FALSE")
     lines.append(f"LOAD {i}")
-    lines.append(f"STORE_GLOBAL {_quoted(stmt.text)}")
-    _emit_body(lines, stmt.block, depth + 1)
+    _emit_store(lines, stmt)
+    _emit_body(lines, stmt.block, free + 2)
     lines.append(f"LOAD {i}")
     lines.append(f"PUSH_CONST {_num(stmt.step)}")
     lines.append("ADD")
@@ -397,11 +412,11 @@ def _emit_for(lines, stmt, depth):
     _land(lines, end)
 
 
-def _emit_body(lines, statements, depth=0):
+def _emit_body(lines, statements, free=0):
     """Emite las sentencias del cuerpo (pensar/recordar/...) tras construir.
 
     Cada sentencia deja la pila como estaba (los bucles dependen de ello).
-    depth: numero de `para` que la envuelven.
+    free: primer hueco local libre del marco (para los `para`).
     """
     for stmt in statements:
         kind = stmt.kind
@@ -466,11 +481,17 @@ def _emit_body(lines, statements, depth=0):
             lines.append("POP")
         elif kind == "en_transaccion":
             lines.append("TX_BEGIN")
-            _emit_body(lines, stmt.block, depth)
+            _emit_body(lines, stmt.block, free)
             lines.append("TX_COMMIT")
         elif kind == "asignar":
             _emit_expr(lines, stmt.value)
-            lines.append(f"STORE_GLOBAL {_quoted(stmt.text)}")
+            _emit_store(lines, stmt)
+        elif kind == "expresion":
+            _emit_expr(lines, stmt.value)
+            lines.append("POP")
+        elif kind == "retorna":
+            _emit_expr(lines, stmt.value)
+            lines.append("RETURN")
         elif kind == "imprimir":
             for arg in stmt.args:
                 _emit_expr(lines, arg)
@@ -478,11 +499,11 @@ def _emit_body(lines, statements, depth=0):
         elif kind == "si":
             _emit_expr(lines, stmt.value)
             skip = _jump(lines, "JUMP_IF_FALSE")
-            _emit_body(lines, stmt.block, depth)
+            _emit_body(lines, stmt.block, free)
             if stmt.orelse:
                 end = _jump(lines, "JUMP")
                 _land(lines, skip)
-                _emit_body(lines, stmt.orelse, depth)
+                _emit_body(lines, stmt.orelse, free)
                 _land(lines, end)
             else:
                 _land(lines, skip)
@@ -490,13 +511,34 @@ def _emit_body(lines, statements, depth=0):
             start = len(lines)
             _emit_expr(lines, stmt.value)
             end = _jump(lines, "JUMP_IF_FALSE")
-            _emit_body(lines, stmt.block, depth)
+            _emit_body(lines, stmt.block, free)
             lines.append(f"JUMP {start}")
             _land(lines, end)
         elif kind == "para":
-            _emit_for(lines, stmt, depth)
+            _emit_for(lines, stmt, free)
         else:  # pragma: no cover - el parser solo produce estos kinds
             raise ValueError(f"VM: sentencia no soportada: {kind}")
+
+
+def _finish(lines, program):
+    """Cierra el programa, anade las fn tras el HALT y enlaza las llamadas.
+
+    Convenio: el llamante apila los argumentos en orden, la fn los guarda en
+    sus locales y deja siempre un valor en la pila (0 sin `retorna`).
+    """
+    lines.append("HALT")
+    entry = {}
+    for function in program.functions:
+        entry[function.name] = len(lines)
+        for slot in reversed(range(len(function.params))):
+            lines.append(f"STORE {slot}")
+        _emit_body(lines, function.body, function.n_slots)
+        lines.append("PUSH_CONST 0.0")
+        lines.append("RETURN")
+    for pos, line in enumerate(lines):
+        if line.startswith(_CALL_MARK):
+            lines[pos] = f"CALL {entry[line[len(_CALL_MARK):]]}"
+    return "\n".join(lines) + "\n"
 
 
 def soma_vm_text(soma_text: str) -> str:
@@ -670,8 +712,7 @@ def soma_vm_text(soma_text: str) -> str:
                 lines.append("PRINT")
         else:
             _emit_body(lines, program.body)
-        lines.append("HALT")
-        return "\n".join(lines) + "\n"
+        return _finish(lines, program)
 
     if len(neurons) == 1 and not synapses:
         if program.launch.record not in (None, 0):
@@ -693,8 +734,7 @@ def soma_vm_text(soma_text: str) -> str:
             lines.append("PRINT")
         else:
             _emit_body(lines, program.body)
-        lines.append("HALT")
-        return "\n".join(lines) + "\n"
+        return _finish(lines, program)
 
     if len(neurons) == 2 and len(synapses) == 1:
         if program.launch.record not in (None, 0, 1):
@@ -754,8 +794,7 @@ def soma_vm_text(soma_text: str) -> str:
             lines.append("PRINT")
         else:
             _emit_body(lines, program.body)
-        lines.append("HALT")
-        return "\n".join(lines) + "\n"
+        return _finish(lines, program)
 
     raise ValueError(
         "programa no soportado por el compilador VM: se espera "

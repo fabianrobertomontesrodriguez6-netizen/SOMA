@@ -69,7 +69,8 @@ double sqlite3_column_double(sqlite3_stmt *stmt, int col);
 #define VM_MAX_GLOBALS 128
 #define VM_CALL_MAX_DEPTH 64
 #define VM_LOCALS_PER_FRAME 32
-#define VM_MAX_LOCALS (VM_CALL_MAX_DEPTH * VM_LOCALS_PER_FRAME)
+/* +1: el marco principal (profundidad 0) tambien tiene locales. */
+#define VM_MAX_LOCALS ((VM_CALL_MAX_DEPTH + 1) * VM_LOCALS_PER_FRAME)
 
 /* Coleccion de la VM (§4.7): vector (keys = indices 0..len-1, sin uso)
  * o diccionario (keys numericas -> vals). Los ids de coleccion viajan

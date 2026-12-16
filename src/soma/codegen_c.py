@@ -461,9 +461,9 @@ class CodegenC:
     def generate_main(self) -> str:
         program = self.program
 
-        if program.body:
+        if program.body or program.functions:
             raise ValueError(
-                "las sentencias del cuerpo (pensar/recordar/...) aun no "
+                "las sentencias del cuerpo (pensar/recordar/fn/...) aun no "
                 "estan en la via C: ejecuta con `soma vmrun` (via VM)"
             )
         if program.launch.record is not None and program.launch.record < 0:

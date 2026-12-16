@@ -1083,6 +1083,31 @@ static void test_vm_call_locals_builtins(void)
             CHECK(run_text(bad, "CALL 0\nHALT\n") == -1);
             vm_destroy(bad);
         }
+        /* Profundidad máxima exacta, con locales en todos los marcos
+         * (el último caía fuera de vm->locals; lo delata UBSan). Cada
+         * nivel suma su local 31 tras volver: 64+63+...+1 = 2080. */
+        Vm *deep = vm_create(NULL);
+        CHECK(deep != NULL);
+        if (deep != NULL) {
+            CHECK(run_text(deep,
+                "PUSH_CONST 64\n"      /* 0 */
+                "CALL 3\n"             /* 1 */
+                "HALT\n"               /* 2 */
+                "STORE 31\n"           /* 3: f(n) */
+                "LOAD 31\n"            /* 4 */
+                "PUSH_CONST 1\n"       /* 5 */
+                "SUB\n"                /* 6 */
+                "DUP\n"                /* 7 */
+                "JUMP_IF_FALSE 10\n"   /* 8 */
+                "CALL 3\n"             /* 9 */
+                "LOAD 31\n"            /* 10 */
+                "ADD\n"                /* 11 */
+                "RETURN\n") == 0);     /* 12 */
+            double sum = 0.0;
+            CHECK(vm_stack_top(deep, &sum) == 0);
+            CHECK_NEAR(sum, 2080.0, 1e-12);
+            vm_destroy(deep);
+        }
     }
 
     /* LOOP: el cuerpo corre exactamente `contador` veces y lo consume. */

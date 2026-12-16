@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 
-from src.soma.ast_nodes import Program, Neuron, Synapse, Network, Launch, NeuronType, SynapseType, BodyStatement, Expr
+from src.soma.ast_nodes import Program, Neuron, Synapse, Network, Launch, NeuronType, SynapseType, BodyStatement, Expr, Function
 
 
 class Token:
@@ -34,7 +34,16 @@ class Parser:
         self.pos = 0
         self.len = len(tokens)
         self._neuron_count = 0
-        self._variables = set()  # asignadas hasta este punto del texto
+        self._variables = set()  # globales asignadas hasta este punto
+        self._functions = {}     # nombre -> Function
+        self._pending_fns = []   # (Function, posicion de su '{')
+        self._user_calls = []    # (Expr, token) a validar al final
+        # Estado de la `fn` que se esta leyendo (None en el nivel superior):
+        self._locals = None      # nombre -> hueco
+        self._assigned = set()   # locales asignadas con seguridad aqui
+        self._for_depth = 0
+        self._max_for_depth = 0
+        self._tx_depth = 0
 
     def _peek(self):
         if self.pos < self.len:
@@ -80,7 +89,7 @@ class Parser:
         "pensar", "excitar", "spikes", "recordar", "recuperar", "olvidar",
         "consolidar", "guardar", "cargar", "abrir_sesion", "cerrar_sesion",
         "en_transaccion", "ejecutar", "recuperar_hibrido", "replay",
-        "var", "si", "mientras", "para", "imprimir",
+        "var", "si", "mientras", "para", "imprimir", "retorna",
     }
 
     # Funciones utilizables en expresiones: nombre -> numero de argumentos.
@@ -94,8 +103,14 @@ class Parser:
     # Nombres que no pueden ser variables.
     RESERVED = BODY_KEYWORDS | set(FUNCTIONS) | {
         "sino", "en", "con", "como", "saliencia", "limite", "rango",
-        "y", "o", "no", "verdadero", "falso",
+        "y", "o", "no", "verdadero", "falso", "fn", "nulo",
     }
+
+    # Anotaciones de parametro admitidas. La VM solo tiene numeros (double):
+    # documentan la intencion y no se comprueban.
+    PARAM_TYPES = {"entero", "decimal", "booleano"}
+
+    MAX_LOCALS = 32  # VM_LOCALS_PER_FRAME
 
     # Lista de keywords para neuronas
     NEURON_KEYWORDS = {"neuron", "LIF", "Izhikevich", "AdEx", "HH", "Multi"}
@@ -136,6 +151,9 @@ class Parser:
                 launch = self._parse_launch()
                 program.launch = launch
             
+            elif self._at_word("fn"):
+                self._parse_function_header()
+
             # Sentencia del cuerpo (pensar/recordar/...) tras las declaraciones
             elif self._at_body_statement():
                 program.body.append(self._parse_body_statement())
@@ -146,7 +164,13 @@ class Parser:
                 raise SyntaxError(
                     f"sentencia o declaracion desconocida: {tok.value}",
                     tok.line, tok.column)
-        
+
+        # Los cuerpos de las fn se leen al final, con todas las globales y
+        # funciones ya conocidas: el orden de declaracion no importa.
+        for function, pos in self._pending_fns:
+            self._parse_function_body(function, pos)
+        self._resolve_user_calls()
+        program.functions = list(self._functions.values())
         return program
 
     # ------------------------------------------------------------------
@@ -569,6 +593,13 @@ class Parser:
         if name in self.RESERVED:
             raise SyntaxError(f"se esperaba una expresion, recibido {name}",
                               tok.line, tok.column)
+        if self._locals is not None and name in self._locals:
+            if name not in self._assigned:
+                raise SyntaxError(
+                    f"la variable local {name} puede no tener valor aqui "
+                    "(dentro de fn, asignar una variable la hace local)",
+                    tok.line, tok.column)
+            return Expr("local", name=name, slot=self._locals[name])
         if name not in self._variables:
             raise SyntaxError(f"variable no definida: {name}",
                               tok.line, tok.column)
@@ -581,10 +612,14 @@ class Parser:
             text = self._parse_string_value()
             self._expect("RPAREN", "se esperaba ')'")
             return Expr("llamada", name=name, text=text)
-        if name not in self.FUNCTIONS:
-            raise SyntaxError(f"funcion desconocida: {name}",
+        if name in self.RESERVED and name not in self.FUNCTIONS:
+            raise SyntaxError(f"se esperaba una expresion, recibido {name}",
                               tok.line, tok.column)
         args = self._parse_args()
+        if name not in self.FUNCTIONS:
+            call = Expr("llamada", args, name=name, user=True)
+            self._user_calls.append((call, tok))
+            return call
         expected = self.FUNCTIONS[name]
         if len(args) != expected:
             raise SyntaxError(
@@ -619,7 +654,7 @@ class Parser:
             return False
         nxt = self._peek_at(1)
         return (tok.value in self.BODY_KEYWORDS
-                or (nxt is not None and nxt.type == "EQ"))
+                or (nxt is not None and nxt.type in ("EQ", "LPAREN")))
 
     def _parse_block(self, owner):
         self._expect("LBRACE", f"se esperaba '{{' en {owner}")
@@ -638,12 +673,189 @@ class Parser:
         name = self._parse_variable_name()
         self._expect("EQ", f"se esperaba '=' tras {name}")
         value = self._parse_expr()
-        self._variables.add(name)  # despues: `x = x + 1` exige x previa
-        return BodyStatement(kind="asignar", text=name, value=value)
+        # Despues de leer el valor: `x = x + 1` exige x previa.
+        slot = self._define(name)
+        return BodyStatement(kind="asignar", text=name, value=value, slot=slot)
+
+    def _define(self, name):
+        """Da por asignada la variable; devuelve su hueco (None = global)."""
+        if self._locals is None:
+            self._variables.add(name)
+            return None
+        self._assigned.add(name)
+        return self._locals[name]
+
+    # --- Funciones -----------------------------------------------------------
+
+    def _parse_function_header(self):
+        """Lee `fn nombre(params)` y salta el cuerpo, que se lee al final."""
+        self._consume("IDENT")
+        tok = self._peek() or self.tokens[-1]
+        if tok.type != "IDENT" or tok.value in self.RESERVED:
+            raise SyntaxError(f"nombre de funcion no valido: {tok.value}",
+                              tok.line, tok.column)
+        self._expect("IDENT", "se esperaba el nombre de la funcion")
+        if tok.value in self._functions:
+            raise SyntaxError(f"funcion ya definida: {tok.value}",
+                              tok.line, tok.column)
+        function = Function(name=tok.value)
+        self._expect("LPAREN", f"se esperaba '(' tras fn {tok.value}")
+        while self._peek() is not None and self._peek().type != "RPAREN":
+            if function.params:
+                self._expect("COMMA", "se esperaba ',' o ')' en los parametros")
+            self._parse_param(function)
+        self._expect("RPAREN", "se esperaba ')' en los parametros")
+
+        self._pending_fns.append((function, self.pos))
+        self._functions[function.name] = function
+        self._expect("LBRACE", f"se esperaba '{{' en fn {function.name}")
+        depth = 1
+        while depth > 0:
+            if self._peek() is None:
+                raise SyntaxError(
+                    f"falta '}}' para cerrar fn {function.name}",
+                    tok.line, tok.column)
+            kind = self._consume().type
+            depth += (kind == "LBRACE") - (kind == "RBRACE")
+
+    def _parse_param(self, function):
+        tok = self._peek()
+        name = self._parse_variable_name()
+        if name in function.params:
+            raise SyntaxError(f"parametro repetido: {name}",
+                              tok.line, tok.column)
+        if self._peek() is not None and self._peek().type == "COLON":
+            self._consume("COLON")
+            type_tok = self._expect("IDENT", "se esperaba un tipo")
+            if type_tok.value not in self.PARAM_TYPES:
+                raise SyntaxError(
+                    f"tipo de parametro no soportado: {type_tok.value}",
+                    type_tok.line, type_tok.column)
+        default = None
+        if self._peek() is not None and self._peek().type == "EQ":
+            self._consume("EQ")
+            at = self._peek() or tok
+            default = self._parse_expr()
+            if not isinstance(default, float):
+                raise SyntaxError(
+                    f"el valor por defecto de {name} debe ser una constante",
+                    at.line, at.column)
+        elif function.defaults and function.defaults[-1] is not None:
+            raise SyntaxError(
+                f"{name} necesita valor por defecto (el anterior lo tiene)",
+                tok.line, tok.column)
+        function.params.append(name)
+        function.defaults.append(default)
+
+    def _local_names(self, pos):
+        """Nombres asignados en el cuerpo que empieza en `pos`."""
+        names = []
+        depth = 0
+        while True:
+            tok = self.tokens[pos]
+            depth += (tok.type == "LBRACE") - (tok.type == "RBRACE")
+            if depth == 0:
+                return names
+            nxt = self.tokens[pos + 1]
+            if tok.type == "IDENT" and tok.value == "para":
+                candidate = nxt
+            else:
+                candidate = tok if nxt.type == "EQ" else None
+            if (candidate is not None and candidate.type == "IDENT"
+                    and candidate.value not in self.RESERVED):
+                names.append(candidate.value)
+            pos += 1
+
+    def _parse_function_body(self, function, pos):
+        self.pos = pos
+        names = dict.fromkeys(function.params + self._local_names(pos))
+        self._locals = {name: slot for slot, name in enumerate(names)}
+        self._assigned = set(function.params)
+        self._for_depth = self._max_for_depth = 0
+        function.n_slots = len(names)
+        where = self._peek()
+        function.body = self._parse_block(f"fn {function.name}")
+        self._locals = None
+        needed = len(names) + 2 * self._max_for_depth
+        if needed > self.MAX_LOCALS:
+            raise SyntaxError(
+                f"fn {function.name} necesita {needed} huecos locales "
+                f"(maximo {self.MAX_LOCALS}; cada `para` anidado usa 2)",
+                where.line, where.column)
+
+    def _resolve_user_calls(self):
+        for call, tok in self._user_calls:
+            function = self._functions.get(call.name)
+            if function is None:
+                raise SyntaxError(f"funcion desconocida: {call.name}",
+                                  tok.line, tok.column)
+            total = len(function.params)
+            required = function.defaults.count(None)
+            if not required <= len(call.args) <= total:
+                expected = (str(total) if required == total
+                            else f"de {required} a {total}")
+                raise SyntaxError(
+                    f"{call.name} espera {expected} argumento(s), "
+                    f"recibido {len(call.args)}", tok.line, tok.column)
+            call.args.extend(function.defaults[len(call.args):])
+
+    def _parse_return(self, tok):
+        if self._locals is None:
+            raise SyntaxError("retorna solo puede usarse dentro de una fn",
+                              tok.line, tok.column)
+        if self._tx_depth > 0:
+            raise SyntaxError(
+                "retorna dentro de en_transaccion la dejaria abierta: "
+                "guarda el valor y retorna despues del bloque",
+                tok.line, tok.column)
+        # Los saltos de linea no son tokens: el valor va en la misma linea.
+        nxt = self._peek()
+        value = 0.0
+        if (nxt is not None and nxt.line == tok.line
+                and nxt.type != "RBRACE"):
+            value = self._parse_expr()
+        return BodyStatement(kind="retorna", value=value)
+
+    @classmethod
+    def _always_returns(cls, block):
+        """Cierto si ninguna ejecucion del bloque llega a su final."""
+        for stmt in block:
+            if stmt.kind == "retorna":
+                return True
+            if (stmt.kind == "si" and stmt.orelse
+                    and cls._always_returns(stmt.block)
+                    and cls._always_returns(stmt.orelse)):
+                return True
+            if (stmt.kind == "mientras" and isinstance(stmt.value, float)
+                    and stmt.value != 0.0):
+                return True
+        return False
+
+    def _parse_loop_block(self, owner):
+        """Bloque que puede no ejecutarse: lo que asigna no cuenta fuera."""
+        before = set(self._assigned)
+        block = self._parse_block(owner)
+        self._assigned = before
+        return block
+
+    # --- Control de flujo ----------------------------------------------------
 
     def _parse_if(self):
         cond = self._parse_expr()
+        before = set(self._assigned)
         block = self._parse_block("si")
+        after_then = self._assigned
+        self._assigned = set(before)
+        orelse = self._parse_else()
+        # Tras el si solo es segura una local asignada en todas las ramas
+        # que continuan.
+        if self._always_returns(orelse):
+            self._assigned = after_then
+        elif not self._always_returns(block):
+            self._assigned &= after_then
+        return BodyStatement(kind="si", value=cond, block=block, orelse=orelse)
+
+    def _parse_else(self):
         orelse = []
         if self._at_word("sino"):
             self._consume("IDENT")
@@ -652,7 +864,7 @@ class Parser:
                 orelse = [self._parse_if()]
             else:
                 orelse = self._parse_block("sino")
-        return BodyStatement(kind="si", value=cond, block=block, orelse=orelse)
+        return orelse
 
     def _parse_for(self):
         name = self._parse_variable_name()
@@ -676,12 +888,23 @@ class Parser:
             raise SyntaxError(
                 "el paso de rango debe ser una constante distinta de 0",
                 tok.line, tok.column)
-        self._variables.add(name)
+        before = set(self._assigned)
+        slot = self._define(name)
+        self._for_depth += 1
+        self._max_for_depth = max(self._max_for_depth, self._for_depth)
+        block = self._parse_loop_block("para")
+        self._for_depth -= 1
+        self._assigned = before
         return BodyStatement(kind="para", text=name, value=start, value2=stop,
-                             step=step, block=self._parse_block("para"))
+                             step=step, block=block, slot=slot)
 
     def _parse_body_statement(self) -> BodyStatement:
-        if self._peek().value not in self.BODY_KEYWORDS:
+        tok = self._peek()
+        if tok.value not in self.BODY_KEYWORDS:
+            if self._peek_at(1).type == "LPAREN":
+                self._consume("IDENT")
+                return BodyStatement(kind="expresion",
+                                     value=self._parse_call(tok))
             return self._parse_assignment()
         kw = self._consume("IDENT").value
 
@@ -692,9 +915,11 @@ class Parser:
         if kw == "mientras":
             cond = self._parse_expr()
             return BodyStatement(kind=kw, value=cond,
-                                 block=self._parse_block(kw))
+                                 block=self._parse_loop_block(kw))
         if kw == "para":
             return self._parse_for()
+        if kw == "retorna":
+            return self._parse_return(tok)
         if kw == "imprimir":
             tok = self._peek()
             args = self._parse_args()
@@ -784,7 +1009,10 @@ class Parser:
         if kw == "cerrar_sesion":
             return BodyStatement(kind=kw)
         if kw == "en_transaccion":
-            return BodyStatement(kind=kw, block=self._parse_block(kw))
+            self._tx_depth += 1
+            block = self._parse_block(kw)
+            self._tx_depth -= 1
+            return BodyStatement(kind=kw, block=block)
 
         tok = self._peek()
         raise SyntaxError(
