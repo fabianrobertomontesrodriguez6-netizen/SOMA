@@ -383,6 +383,7 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `conectar` `conexion` `peso` `fijar_peso` | conexiones entre neuronas (ver «Conexiones y recompensa») |
 | `aprender_con_recompensa(ms)` `recompensar(r)` | aprendizaje por recompensa |
 | `crear_neurona` `brotar` `podar` `desconectar` `neuronas` `conexiones` | crecimiento de la red (ver «Crecimiento») |
+| `aprender_caso` `calibrar` `plasticidad` `fijar_plasticidad` | aprender casos nuevos sin olvidar (ver «Aprender sin olvidar») |
 | `sin` `cos` `sqrt` `exp` `log` `abs` `min` `max` | funciones matemáticas |
 
 - `rango(fin)`, `rango(inicio, fin)` o `rango(inicio, fin, paso)`. El paso es una constante
@@ -580,8 +581,54 @@ de 30 ensayos, media de 40 semillas no usadas para ajustarla:
 | Crece | 26.0 (entre 15 y 30) | 5 |
 | No crece (control) | 14.0 (entre 6 y 21) | 4 |
 
-El resultado depende de los valores elegidos: con un 17 % más de conductancia hacia la
-neurona nueva, esta responde a una sola señal y la red no aprende.
+Esta demo fija a mano la fuerza de las conexiones hacia la neurona nueva, y con un 17 % más ya
+no aprende. Las funciones de la sección siguiente la ajustan solas.
+
+### Aprender sin olvidar
+
+```soma
+aprender_con_recompensa(200)
+esperado = {}
+# tras presentar las señales 0 y 1 y ver la respuesta:
+nueva = aprender_caso(esperado, [0, 1], salidas, 1)      # 1 si acertó, -1 si no
+```
+
+| Función | Efecto |
+|---|---|
+| `aprender_caso(casos, entradas, salidas, r)`, `aprender_caso(casos, entradas, salidas, r, nS)` | aprende de un ensayo y, si hace falta, crea una neurona para ese caso. Devuelve su número, o -1 |
+| `calibrar(neurona)` | ajusta las conexiones excitadoras que le llegan para que responda a todas juntas, pero no si falta alguna. Devuelve los nS, o 0 si no es posible |
+| `plasticidad(c)`, `fijar_plasticidad(c, f)` | cuánto puede cambiar una conexión: 1, del todo (al crearla); 0, nada |
+
+`aprender_caso` sustituye a `recompensar` y hace tres cosas:
+
+1. **Premia la sorpresa**: recompensa `r` menos lo que esperaba de ese caso. Lo esperado se
+   apunta en el diccionario `casos`, que empieza vacío. Usa valores de `r` entre -1 y 1.
+2. **Crece** si ha fallado y el conjunto va claramente peor de lo que prometen sus partes por
+   separado. Crea una neurona calibrada y la une a las salidas. Si no indicas
+   `nS`, usa 4 veces la conexión directa más fuerte, para que pueda imponerse a ella.
+3. **Protege**: cuando un caso tiene neurona propia, practicarlo no cambia las conexiones
+   directas de sus señales. Así no estropea lo que ya sabía de ellas, que sí pueden
+   reaprender por separado.
+
+- **Calibrar** necesita que las entradas hayan disparado hace poco, para saber a qué ritmo lo
+  hacen; supone que empiezan a la vez. Prueba en una copia, sin alterar la red, y deja esas
+  conexiones fijas. Funciona con los cinco modelos, aunque Hodgkin-Huxley responde con muy
+  pocos spikes.
+- **Guardar**: `guardar` conserva la plasticidad y las neuronas de cada caso, y no las
+  duplica al continuar. El diccionario `casos` no se guarda.
+
+`examples/vm_aprendizaje_estable_demo.soma` aprende 8 señales sueltas y después 10 parejas que
+piden otra respuesta. Tarda unos 20 segundos. Aciertos, media de 40 casos al azar no usados
+para ajustarla:
+
+| | Sueltas, antes de las parejas | Sueltas, al final | Parejas |
+|---|---|---|---|
+| Con `aprender_caso` | 99.6 % | 97.4 % (mínimo 88) | 93.4 % (mínimo 80) |
+| Solo `recompensar` (control) | 99.6 % | 49.4 % (mínimo 18) | 65.5 % (mínimo 38) |
+
+- **Límites**: conviene que las conexiones directas no pasen de unos 30 nS; con 40 o más, la
+  respuesta de las partes se impone y las parejas bajan al 80 % o menos. Aprende cada caso por
+  separado: no deduce la respuesta de una combinación que no ha visto.
 
 ### Funciones
 
@@ -812,6 +859,7 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 | `indice fuera de rango` | la lista o el texto es más corto; los índices empiezan en 0 |
 | `clave no encontrada en el diccionario ...` | compruébala con `contiene` o usa `obtener` |
 | `solo se pueden sumar dos listas ...` | para añadir un elemento usa `agregar` |
+| `calibrar: estimula antes sus entradas ...` | llama a `calibrar` o `aprender_caso` justo después de presentar las señales |
 | `esas neuronas ya estan conectadas ...` | solo hay una conexión de cada neurona a otra; búscala con `conexion` |
 | `llama antes a aprender_con_recompensa` | `recompensar` necesita que las trazas estén activas |
 | `variable no definida: x` | asígnala antes de usarla |

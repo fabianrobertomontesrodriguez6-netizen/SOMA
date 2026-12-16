@@ -2048,5 +2048,178 @@ imprimir(brotar([3], [4], 1, 20))""",
                 self.assertLessEqual(hits, 21)
                 self.assertEqual(neurons, 4)
 
+
+class TestStableLearning(TestTextBase):
+    """Plasticidad por conexion, calibrar y aprender_caso (via VM)."""
+
+    HEAD = "neuron LIF { i_ext: 0pA }\n" * 4 + "launch { dt 0.1 }\n"
+    STIM = """
+fn estimula(l, pasos) {
+    para i en l { excitar i con 300 } pensar pasos
+    para i en l { excitar i con -300 }
+}
+fn prueba(n, l) { antes = spikes(n) estimula(l, 5000) pensar 2000
+    retorna spikes(n) - antes }
+"""
+
+    def test_plasticity_scales_the_change(self):
+        def change(factor, mode):
+            r = self.run_body(self.STIM + f"""
+c = conectar(0, 1, 60) {mode}
+fijar_plasticidad(c, {factor}) estimula([0], 1000)
+{"recompensar(0.1)" if mode else ""}
+imprimir(peso(c) - 0.5, plasticidad(c))""")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            delta, read = map(float, r.stdout.split())
+            self.assertEqual(read, factor)
+            return delta
+        for mode in ("aprender_con_recompensa(500)", ""):
+            with self.subTest(mode=mode):
+                full = change(1, mode)
+                self.assertNotEqual(full, 0)
+                self.assertEqual(change(0, mode), 0)
+                if mode:
+                    self.assertAlmostEqual(change(0.5, mode), full / 2,
+                                           delta=abs(full) * 0.01)
+                else:
+                    self.assertLess(abs(change(0.5, mode)), abs(full))
+
+    def test_calibrated_neuron_needs_all_its_inputs(self):
+        for n in (2, 3):
+            inputs = list(range(n))
+            for start in (0.1, 500):
+                with self.subTest(n=n, start=start):
+                    parts = "".join(
+                        f"imprimir(prueba(3, {inputs[:i] + inputs[i+1:]}))\n"
+                        for i in inputs)
+                    self.assertOutput(self.STIM + f"""
+para i en {inputs} {{ conectar(i, 3, {start}) }}
+estimula({inputs}, 1000) antes = [neuronas(), spikes(3), voltaje(3)]
+imprimir(calibrar(3) > 0, antes == [neuronas(), spikes(3), voltaje(3)])
+imprimir(peso(0), plasticidad(0)) pensar 5000
+{parts}imprimir(prueba(3, {inputs}) > 0)""",
+                        ["1", "1", "1", "0"] + ["0"] * n + ["1"])
+
+    def test_calibrate_other_models(self):
+        for decl, current in {"AdEx { i_ext: 0pA }": 300,
+                              "Multi { i_ext: 0pA }": 300,
+                              "Izhikevich { i_ext: 0 }": 300,
+                              "HH { i_ext: 0 }": 300}.items():
+            with self.subTest(decl=decl), unittest.mock.patch.object(
+                    TestStableLearning, "HEAD",
+                    "neuron LIF { i_ext: 0pA }\n" * 2 + f"neuron {decl}\n"
+                    "launch { dt 0.1 }\n"):
+                r = self.run_body(self.STIM + """
+conectar(0, 2, 1) conectar(1, 2, 1) estimula([0, 1], 1000)
+g = calibrar(2) pensar 5000
+imprimir(g, prueba(2, [0]), prueba(2, [1]), prueba(2, [0, 1]))""")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                g, one, two, both = map(float, r.stdout.split())
+                self.assertGreater(g, 0)
+                self.assertEqual((one, two), (0, 0))
+                self.assertGreater(both, 0)
+
+    def test_case_expectation_and_growth(self):
+        self.assertOutput(self.STIM + """
+conectar(0, 2, 20) conectar(1, 2, 20) conectar(0, 3, 20) conectar(1, 3, 20)
+aprender_con_recompensa(200)
+e = {}
+para i en rango(30) { para s1 en [0, 1] {
+    estimula([s1], 1000) imprimir_nada = aprender_caso(e, [s1], [2, 3], 1) } }
+imprimir(e["[0]"] > 0.9, neuronas())
+estimula([0, 1], 1000) imprimir(aprender_caso(e, [1, 0, 1], [2, 3], 1))
+estimula([0, 1], 1000) nueva = aprender_caso(e, [1, 0], [2, 3], -1)
+imprimir(nueva, neuronas(), conexion(nueva, 2) >= 0, conexion(nueva, 3) >= 0)
+pensar 3000 imprimir(prueba(nueva, [0]), prueba(nueva, [1]),
+                     prueba(nueva, [0, 1]) > 0)
+# no crea otra, y practicar el conjunto no toca lo que ya sabia
+antes = [peso(0), peso(1), peso(2), peso(3)] propio = peso(conexion(nueva, 2))
+para i en rango(5) {
+    estimula([0, 1], 1000) imprimir_nada = aprender_caso(e, [0, 1], [2, 3], -1)
+}
+imprimir(neuronas(), antes == [peso(0), peso(1), peso(2), peso(3)],
+         peso(conexion(nueva, 2)) != propio)
+# una señal suelta si puede seguir aprendiendo
+estimula([0], 1000) aprender_caso(e, [0], [2, 3], -1)
+imprimir(antes == [peso(0), peso(1), peso(2), peso(3)])""",
+                          ["1", "4", "-1", "4", "5", "1", "1", "0", "0", "1",
+                           "5", "1", "1", "0"])
+
+    def test_grown_cases_survive_a_snapshot(self):
+        self.assertOutput(self.STIM + """
+conectar(0, 2, 20) conectar(1, 2, 20)
+aprender_con_recompensa(200)
+e = {"[0]": 0.9, "[1]": 0.9}
+estimula([0, 1], 1000) n = aprender_caso(e, [0, 1], [2, 3], -1)
+guardar "c" fijar_plasticidad(conexion(0, n), 1) cargar "c"
+imprimir(n, plasticidad(conexion(0, n)), plasticidad(conexion(0, 2)))
+estimula([0, 1], 1000)
+imprimir(aprender_caso({"[0]": 0.9, "[1]": 0.9}, [0, 1], [2, 3], -1),
+         neuronas())""", ["4", "0", "1", "-1", "5"], db=True)
+
+    def test_old_snapshots_get_the_new_column(self):
+        with tempfile.TemporaryDirectory(prefix="soma_rig_") as tmp:
+            db = str(Path(tmp) / "v.db")
+            src = Path(tmp) / "p.soma"
+
+            def run(body):
+                src.write_text(self.HEAD + body, encoding="utf-8")
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                    capture_output=True, text=True, cwd=ROOT, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.split()
+            run('conectar(0, 1, 60) guardar "c"')
+            con = sqlite3.connect(db)
+            con.execute("ALTER TABLE snapshot_synapses DROP COLUMN rigidez")
+            con.commit()
+            con.close()
+            self.assertEqual(
+                run('cargar "c" imprimir(plasticidad(0)) '
+                    'fijar_plasticidad(0, 0.25) guardar "c" cargar "c" '
+                    'imprimir(plasticidad(0))'), ["1", "0.25"])
+
+    def test_errors(self):
+        for body, message in {
+            "plasticidad(0)": "no hay ninguna conexion",
+            "conectar(0, 1, 5) fijar_plasticidad(0, 2)": "entre 0 y 1",
+            "calibrar(0)": "no tiene entradas",
+            "conectar(0, 1, 5) calibrar(1)": "estimula antes",
+            "aprender_caso({}, [0], [1], 1)": "aprender_con_recompensa",
+            "aprender_con_recompensa(9) aprender_caso([], [0], [1], 1)":
+                "necesita un diccionario",
+            "aprender_con_recompensa(9) aprender_caso({}, [], [1], 1)":
+                "faltan entradas",
+            "aprender_con_recompensa(9) aprender_caso({}, [0], [8], 1)":
+                "indice de neurona",
+            "aprender_con_recompensa(9) aprender_caso({}, [0], [1], 1, 0)":
+                "mayor que 0",
+            "aprender_con_recompensa(9) aprender_caso({}, [0], [1], 1, -1)":
+                "mayor que 0",
+            'e = {"[0]": 0.9, "[1]": 0.9} aprender_con_recompensa(9) '
+            "aprender_caso(e, [0, 1], [2], -1)": "estimula antes",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
+
+    def test_demo_learns_without_forgetting(self):
+        text = (EXAMPLES / "vm_aprendizaje_estable_demo.soma").read_text(
+            "utf-8")
+        full = "n_entradas = 8 n_salidas = 4 n_parejas = 10"
+        self.assertIn(full, text)
+        # Version reducida: la completa tarda 20 s (mucho mas con ASan).
+        text = text.replace(full, "n_entradas = 4 n_salidas = 3 "
+                            "n_parejas = 4")
+        with tempfile.TemporaryDirectory(prefix="soma_est_") as tmp:
+            src = Path(tmp) / "e.soma"
+            src.write_text(text, encoding="utf-8")
+            r, _ = run_soma_cli("vmrun", str(src))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        before, after, pairs, grown = (
+            float(x.split(":")[1].replace("%", ""))
+            for x in r.stdout.splitlines())
+        self.assertGreaterEqual(min(before, after, pairs), 85)
+        self.assertLessEqual(grown, 4)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

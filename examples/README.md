@@ -18,6 +18,7 @@ Ejecutar desde la raíz del repo, tras `make`.
 | `vm_listas_demo.soma` | Listas y diccionarios: respuesta de una neurona a varias corrientes (solo `vmrun`) |
 | `vm_recompensa_demo.soma` | Aprendizaje por recompensa: asocia señales y respuestas, y las cambia (solo `vmrun`) |
 | `vm_crecimiento_demo.soma` | Una red que crea una neurona cuando no puede resolver una tarea (solo `vmrun`) |
+| `vm_aprendizaje_estable_demo.soma` | Aprende 18 casos por etapas sin olvidar los primeros (solo `vmrun`, unos 20 s) |
 
 ```sh
 python3 -m src.soma run   examples/example1_neuron.soma     # vía C, escribe run.csv

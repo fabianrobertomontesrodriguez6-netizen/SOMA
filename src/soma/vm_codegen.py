@@ -319,7 +319,9 @@ _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
             "azar": 24, "semilla": 25, "conectar": 26, "conexion": 27,
             "peso": 28, "fijar_peso": 29, "aprender_con_recompensa": 30,
             "recompensar": 31, "neuronas": 32, "conexiones": 33,
-            "crear_neurona": 34, "desconectar": 35, "podar": 36, "brotar": 37}
+            "crear_neurona": 34, "desconectar": 35, "podar": 36, "brotar": 37,
+            "plasticidad": 38, "fijar_plasticidad": 39, "calibrar": 40,
+            "aprender_caso": 41}
 _ITERABLE = 23  # nativa: la lista que recorre `para x en coleccion`
 # Elementos de un literal que pasan por la pila (256 huecos); los demas se
 # anaden uno a uno a la coleccion ya creada.

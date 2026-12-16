@@ -1,0 +1,94 @@
+# Aprende 18 casos sin olvidar los primeros: 8 señales sueltas y, despues,
+# 10 parejas que piden una respuesta distinta de la que piden sus partes.
+# aprender_caso crea una neurona para cada pareja que lo necesita y protege
+# lo que ya sabia. Ejecutar: soma vmrun examples/vm_aprendizaje_estable_demo.soma
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+n_entradas = 8 n_salidas = 4 n_parejas = 10
+
+entradas = [0]
+mientras longitud(entradas) < n_entradas { agregar(entradas, crear_neurona(0)) }
+salidas = []
+mientras longitud(salidas) < n_salidas { agregar(salidas, crear_neurona(0)) }
+
+para i en entradas {
+    para j en salidas { conectar(i, j, 20) }
+}
+para i en salidas {         # la respuesta que se adelanta frena a las demas
+    para j en salidas { si i != j { conectar(i, j, -60) } }
+}
+aprender_con_recompensa(200)
+
+# Presenta un caso y devuelve la respuesta con mas spikes, o -1 si hay empate.
+fn responder(caso, ruido) {
+    antes = [] extra = []
+    para j en salidas { agregar(antes, spikes(j)) agregar(extra, azar() * ruido) }
+    para i en caso { excitar i con 300 }
+    para k en rango(longitud(salidas)) { excitar salidas[k] con extra[k] }
+    pensar 1000
+    para i en caso { excitar i con -300 }
+    para k en rango(longitud(salidas)) { excitar salidas[k] con -extra[k] }
+    mejor = -1 maximo = 0
+    para k en rango(longitud(salidas)) {
+        n = spikes(salidas[k]) - antes[k]
+        si n == maximo { mejor = -1 }
+        si n > maximo { maximo = n mejor = salidas[k] }
+    }
+    retorna mejor
+}
+
+# Casos al azar: [señales, respuesta]. Las parejas evitan las de sus partes.
+fn al_azar(n) { x = azar() * n retorna x - x % 1 }
+
+sueltos = []
+para i en entradas { agregar(sueltos, [[i], salidas[al_azar(n_salidas)]]) }
+parejas = []
+vistas = {}
+mientras longitud(parejas) < n_parejas {
+    a = al_azar(n_entradas) b = al_azar(n_entradas) r = salidas[al_azar(n_salidas)]
+    si a < b y no contiene(vistas, texto([a, b]))
+       y r != sueltos[a][1] y r != sueltos[b][1] {
+        vistas[texto([a, b])] = 1
+        agregar(parejas, [[entradas[a], entradas[b]], r])
+    }
+}
+
+esperado = {}               # lo que aprender_caso espera de cada caso
+fallos = {}
+
+fn practicar(casos, rondas) {
+    para ronda en rango(rondas) {
+        para caso en casos {
+            clave = texto(caso[0])
+            # mas ruido cuanto mas falla: asi prueba otras respuestas
+            ruido = min(600, 200 + 100 * obtener(fallos, clave, 0))
+            si responder(caso[0], ruido) == caso[1] {
+                fallos[clave] = 0
+                aprender_caso(esperado, caso[0], salidas, 1)
+            } sino {
+                fallos[clave] = obtener(fallos, clave, 0) + 1
+                aprender_caso(esperado, caso[0], salidas, -1)
+            }
+            pensar 1000
+        }
+    }
+}
+
+fn examen(casos) {
+    bien = 0
+    para ronda en rango(5) {
+        para caso en casos {
+            bien = bien + (responder(caso[0], 60) == caso[1])
+            pensar 1000
+        }
+    }
+    retorna texto(100 * bien / (5 * longitud(casos))) + " %"
+}
+
+practicar(sueltos, 32)
+imprimir("Tras las señales sueltas: " + examen(sueltos))
+practicar(sueltos + parejas, 80)
+imprimir("Señales sueltas, al final: " + examen(sueltos))
+imprimir("Parejas: " + examen(parejas))
+imprimir("Neuronas creadas para ellas: " + texto(neuronas() - n_entradas - n_salidas))
