@@ -108,6 +108,8 @@ class Parser:
         "peso": 1, "fijar_peso": 2, "aprender_con_recompensa": 1,
         "recompensar": 1, "neuronas": 0, "conexiones": 0,
         "crear_neurona": (0, 1), "desconectar": 1, "podar": 1, "brotar": 4,
+        "plasticidad": 1, "fijar_plasticidad": 2, "calibrar": 1,
+        "aprender_caso": (4, 5),
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 

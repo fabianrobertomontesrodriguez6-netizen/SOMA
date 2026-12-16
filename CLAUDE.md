@@ -154,6 +154,26 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Ola: aprender sin olvidar (2026-12-16)
+
+`aprender_caso`, `calibrar`, `plasticidad` y `fijar_plasticidad` (nativas
+38–41). Tests en `TestStableLearning`; demo en
+`examples/vm_aprendizaje_estable_demo.soma` (el test usa una reducida).
+
+- La VM guarda la rigidez (`syn_rigid` = 1 − plasticidad) para que el valor
+  por defecto, 0, sea «aprende del todo» en cualquier sinapsis nueva. Columna
+  `rigidez` en `snapshot_synapses`.
+- La neurona de un caso se reconoce por la red (entradas excitadoras fijas
+  exactamente iguales), no por una tabla: vale tras cargar un snapshot.
+- Resultado con 40 semillas nuevas: sueltas 97.4 % y parejas 93.4 %, frente a
+  49.4 % y 65.5 % solo con `recompensar`.
+- Proteger por casos y no congelar al crecer: congelar acierta algo más, pero si cambian dos reglas se queda en 70 %
+  frente a 89 %.
+- Crecer por una sorpresa puntual no sirve: un tropiezo en algo ya sabido
+  crea neuronas de más. Por eso compara medias con las de las partes.
+- `vm_calibrate` busca de abajo arriba: HH se bloquea con mucha corriente y
+  una bisección directa lo tomaba por «no hay solución».
+
 ## Ola: crecimiento de la red (2026-12-16)
 
 `crear_neurona`, `brotar`, `podar`, `desconectar`, `neuronas` y
@@ -172,8 +192,7 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   se atascaba en «siempre la misma respuesta».
 - Es sensible a los parámetros: medir con semillas nuevas tras cualquier
   cambio de dinámica (26.0 de 30 frente a 14.0 sin crecer, 40 semillas).
-- Falta: eliminar neuronas, periodos críticos y que crecer no dependa de
-  reglas escritas en el programa.
+- Falta: eliminar neuronas.
 
 ## Ola: aprendizaje por recompensa (2026-12-16)
 
@@ -349,8 +368,9 @@ diff antes de commitearlo; `make test` no lo necesita.
   neuronas y sinapsis nuevas bajo demanda (disparadas por actividad,
   error o recompensa), podar lo inútil y consolidar lo útil, con
   periodos críticos. Las altas en caliente ya existen en la VM (ola de
-  arriba); faltan los periodos críticos y que la propia red decida
-  cuándo crecer. La vía C sigue naciendo con su tamaño fijo.
+  arriba) y `aprender_caso` decide cuándo crecer y protege lo
+  aprendido. Faltan periodos críticos por edad y generalizar a
+  combinaciones no vistas. La vía C sigue naciendo con su tamaño fijo.
   La AGI nativa de arriba sería un programa que crece así.
 - Solver: `midpoint`/`rk4` verdaderos en neurona única LIF vía C
   (`sim_run_lif_ex2`) y en par/red con la corriente sináptica
