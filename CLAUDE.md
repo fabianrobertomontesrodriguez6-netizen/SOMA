@@ -152,6 +152,28 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Ola: listas y diccionarios (2026-12-16)
+
+`[…]`, `{k: v}`, `x[i]`, `x[i] = v`, `para x en colección` y funciones
+(`agregar`, `quitar`, `ordenar`, `trozo`, `dividir`…). Solo vía VM. Tests en
+`TestCollections` y `test_vm_collections_values`; demo en
+`examples/vm_listas_demo.soma`.
+
+- Semántica de referencias, como Python: una `fn` puede modificar la lista que
+  recibe o los elementos de una global, pero no reasignar la global.
+- Una colección es un NaN con etiqueta `VM_COLL_TAG` y su índice en
+  `vm->colls`; antes era un número suelto, con un máximo de 64 que nunca se
+  liberaban. `BUILD_*` empuja esa referencia: un número ya no vale como id.
+- El recolector (`vm_collect`) es común a textos y colecciones y admite
+  ciclos. Un opcode puede tener valores fuera de la pila mientras se ejecuta,
+  porque solo se recolecta entre instrucciones.
+- Los literales largos no pasan enteros por la pila (`_LITERAL_ON_STACK`).
+- Comprobado además con programas aleatorios contra Python (14 853
+  resultados iguales) con el recolector forzado en cada instrucción.
+- Arreglado: un error de sintaxis al final del fichero decía `l0:c0`.
+- Falta: acceso con punto, colecciones en la memoria y `quitar` de un
+  diccionario grande es O(n).
+
 ## Ola: textos como valores (2026-12-16)
 
 Textos en variables, parámetros, `+`, comparaciones, `imprimir` y memoria;
@@ -163,8 +185,6 @@ demo en `examples/vm_dialogo_demo.soma`.
   (`VM_TEXT_TAG`) y su índice en `vm->texts`. `vm_pop` rechaza textos y
   `vm_push` normaliza los NaN ajenos; un opcode que admita ambos tipos usa
   `vm_pop_value`/`vm_push_value`.
-- El recolector corre solo entre instrucciones y marca pila, locales y
-  globales. Si las colecciones llegan a guardar textos, hay que marcarlas.
 - Cambios de conducta: `\` inicia un escape en los textos de `.soma`; `%` y
   `_` ya no son comodines al recuperar.
 - Arreglado: un script lanzado con `ejecutar` heredaba la entrada estándar y
@@ -189,7 +209,6 @@ demo en `examples/vm_dialogo_demo.soma`.
   el formato del binario exige cambiar generador y cargador a la vez.
 - Sabido y sin tocar: un embedder externo que escriba >64 KB antes de leer se
   bloquea.
-- Falta: subcadenas y reemplazo.
 
 ## Ola: funciones en el cuerpo (2026-12-16)
 
@@ -220,7 +239,6 @@ comentarios `#`, solo por la vía VM y sin opcodes nuevos. Tests en
 - Cambio de conducta: una palabra desconocida en el nivel superior es un
   error (antes se saltaba, y `mientra c { … }` ejecutaba el bloque).
   Dentro de los bloques declarativos aún se ignora.
-- Falta de la gramática de la tesis: listas y diccionarios.
 
 ## Ola cerrada: prototipo literal + vec0
 
@@ -280,8 +298,8 @@ diff antes de commitearlo; `make test` no lo necesita.
   **voz como interfaz** (escuchar por micrófono y hablar, vía STT/TTS
   externos como primitivas del lenguaje) en vez de que generar tokens
   sea el fin. Requiere antes que el lenguaje tenga casi todo el
-  stack: colecciones en el frontend de cuerpo (bucles, variables,
-  funciones, textos y E/S de texto ya están), E/S de voz, tareas de aprendizaje con recompensa
+  stack (bucles, variables, funciones, textos, colecciones y E/S de
+  texto ya están): E/S de voz, tareas de aprendizaje con recompensa
   expresables en `.soma`, y sinaptogénesis (altas estructurales).
   Un prototipo reservoir+Python se descartó por no cumplir esto.
   Nombre del objetivo: **AGI** (en el sentido funcional de arriba:

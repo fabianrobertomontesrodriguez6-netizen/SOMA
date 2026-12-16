@@ -56,6 +56,8 @@ TOKEN_SPEC = [
     ("EQ",        r"="),
     ("LPAREN",    r"\("),
     ("RPAREN",    r"\)"),
+    ("LBRACKET",  r"\["),
+    ("RBRACKET",  r"\]"),
     ("STRING",    r'"(?:[^"\\\n]|\\.)*"'),
     ("NEWLINE",   r"\n"),
     ("SKIP",      r"[ \t\r\ufeff]+"),

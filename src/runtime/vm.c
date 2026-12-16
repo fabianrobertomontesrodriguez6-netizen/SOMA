@@ -65,27 +65,31 @@ double sqlite3_column_double(sqlite3_stmt *stmt, int col);
 #define VM_MAX_SYNAPSES 4096
 #define VM_STACK_MAX 256
 #define VM_DT_MS 0.1
-#define VM_MAX_COLLECTIONS 64
-#define VM_MAX_COLLECTION_ELEMS 4096
+#define VM_MAX_NESTING 100 /* colecciones dentro de colecciones */
 #define VM_MAX_GLOBALS 128
-/* Textos: limite por texto y total vivo (tras recolectar). */
+/* Limite por texto, y total vivo de textos y colecciones. */
 #define VM_MAX_TEXT_LEN ((size_t)1 << 20)
-#define VM_MAX_TEXT_BYTES ((size_t)64 << 20)
-#define VM_TEXT_GC_MIN ((size_t)1 << 20)
+#define VM_MAX_HEAP_BYTES ((size_t)64 << 20)
+#define VM_HEAP_GC_MIN ((size_t)1 << 20)
 #define VM_CALL_MAX_DEPTH 64
 #define VM_LOCALS_PER_FRAME 32
 /* +1: el marco principal (profundidad 0) tambien tiene locales. */
 #define VM_MAX_LOCALS ((VM_CALL_MAX_DEPTH + 1) * VM_LOCALS_PER_FRAME)
 
-/* Coleccion de la VM (§4.7): vector (keys = indices 0..len-1, sin uso)
- * o diccionario (keys numericas -> vals). Los ids de coleccion viajan
- * por la pila como doubles, igual que los indices de neurona. */
+/* Lista o diccionario (§4.7). En un diccionario, keys[i] -> vals[i] en orden
+ * de insercion. */
 typedef struct {
-    int kind; /* 0 = vector, 1 = dict */
-    double *keys;
+    int live;        /* 0 = hueco libre */
+    int is_dict;
+    int marked;
+    long next_free;
+    long next_marked;
+    double *keys;    /* solo en diccionarios */
     double *vals;
     size_t len;
     size_t cap;
+    unsigned *slots; /* indice hash, NULL si hay pocas claves */
+    size_t n_slots;
 } VmCollection;
 
 typedef struct {
@@ -146,8 +150,10 @@ struct Vm {
     double prune_w_threshold;
     long tick_count; /* pasos desde la creacion (para la poda) */
     unsigned long long replay_rng;
-    VmCollection collections[VM_MAX_COLLECTIONS];
-    int n_collections;
+    VmCollection **colls;
+    size_t n_colls;
+    size_t cap_colls;
+    long free_coll;      /* primer hueco libre, -1 si no hay */
     char *global_names[VM_MAX_GLOBALS];
     double global_values[VM_MAX_GLOBALS];
     int n_globals;
@@ -158,8 +164,8 @@ struct Vm {
     size_t n_texts;
     size_t cap_texts;
     long free_text;      /* primer hueco libre, -1 si no hay */
-    size_t text_bytes;
-    size_t text_gc_at;   /* al pasar de aqui se recolecta */
+    size_t heap_bytes;
+    size_t heap_gc_at;   /* al pasar de aqui se recolecta */
     VmFrame call_stack[VM_CALL_MAX_DEPTH];
     int call_depth;
     double locals[VM_MAX_LOCALS];
@@ -223,44 +229,6 @@ static void vm_reset_neuron_slot(Vm *vm, int idx, int kind,
     vm->spiked[idx] = 0;
     vm->last_pre[idx] = -1.0;
     vm->last_post[idx] = -1.0;
-}
-
-static int vm_collection_reserve(VmCollection *coll, size_t needed)
-{
-    if (needed <= coll->cap) return 0;
-    size_t new_cap = (coll->cap == 0) ? 8 : coll->cap * 2;
-    while (new_cap < needed) new_cap *= 2;
-    double *new_keys = (double *)realloc(coll->keys,
-                                         new_cap * sizeof(double));
-    if (new_keys == NULL) return -1;
-    coll->keys = new_keys;
-    double *new_vals = (double *)realloc(coll->vals,
-                                         new_cap * sizeof(double));
-    if (new_vals == NULL) return -1;
-    coll->vals = new_vals;
-    coll->cap = new_cap;
-    return 0;
-}
-
-/* Devuelve el id de la coleccion nueva o -1 (llena). */
-static int vm_collection_new(Vm *vm, int kind)
-{
-    if (vm->n_collections >= VM_MAX_COLLECTIONS) return -1;
-    int id = vm->n_collections++;
-    vm->collections[id].kind = kind;
-    vm->collections[id].keys = NULL;
-    vm->collections[id].vals = NULL;
-    vm->collections[id].len = 0;
-    vm->collections[id].cap = 0;
-    return id;
-}
-
-static VmCollection *vm_get_collection(Vm *vm, double id_d)
-{
-    if (id_d != (double)(int)id_d) return NULL;
-    int id = (int)id_d;
-    if (id < 0 || id >= vm->n_collections) return NULL;
-    return &vm->collections[id];
 }
 
 static int vm_find_global(Vm *vm, const char *name)
@@ -1226,7 +1194,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
     }
     vm->dopamine = 1.0;
     vm->free_text = -1;
-    vm->text_gc_at = VM_TEXT_GC_MIN;
+    vm->free_coll = -1;
+    vm->heap_gc_at = VM_HEAP_GC_MIN;
     vm->dt_ms = VM_DT_MS;
     vm->homeo_eta = 0.1;
     vm->homeo_tau_ms = 1000.0;
@@ -1607,10 +1576,13 @@ void vm_destroy(Vm *vm)
         }
         sqlite3_close(vm->db);
     }
-    for (int i = 0; i < vm->n_collections; ++i) {
-        free(vm->collections[i].keys);
-        free(vm->collections[i].vals);
+    for (size_t i = 0; i < vm->n_colls; ++i) {
+        free(vm->colls[i]->keys);
+        free(vm->colls[i]->vals);
+        free(vm->colls[i]->slots);
+        free(vm->colls[i]);
     }
+    free(vm->colls);
     for (int i = 0; i < vm->n_globals; ++i) {
         free(vm->global_names[i]);
     }
@@ -1638,28 +1610,49 @@ int vm_error_position(const Vm *vm, int *line, int *column)
 }
 
 /* --- Valores de la pila ------------------------------------------------
- * Un valor es un double. Los textos viajan como un NaN con etiqueta propia
- * en los 16 bits altos y el indice en vm->texts en los 32 bajos; ningun
- * calculo produce esa etiqueta y vm_push normaliza los NaN que llegan de
- * fuera (strtod acepta "nan(...)"), asi que no se puede falsificar un texto.
+ * Un valor es un double. Los textos y las colecciones viajan como un NaN
+ * con etiqueta propia en los 16 bits altos y el indice en vm->texts o
+ * vm->colls en los 32 bajos; ningun calculo produce esa etiqueta y vm_push normaliza los NaN que llegan de
+ * fuera (strtod acepta "nan(...)"), asi que no se pueden falsificar.
  *
  * vm_pop solo entrega numeros: una operacion numerica que reciba un texto
  * falla con un mensaje claro. Las que aceptan ambos usan vm_pop_value. */
 #define VM_TEXT_TAG 0x7FFCULL
+#define VM_COLL_TAG 0x7FFDULL
 
-static int vm_is_text(double value)
+static unsigned long long vm_tag(double value)
 {
     unsigned long long bits;
     memcpy(&bits, &value, sizeof(bits));
-    return (bits >> 48) == VM_TEXT_TAG;
+    return bits >> 48;
 }
 
-static double vm_text_value(size_t index)
+static int vm_is_text(double value)
 {
-    unsigned long long bits = (VM_TEXT_TAG << 48) | (unsigned long long)index;
+    return vm_tag(value) == VM_TEXT_TAG;
+}
+
+static int vm_is_collection(double value)
+{
+    return vm_tag(value) == VM_COLL_TAG;
+}
+
+static double vm_tagged(unsigned long long tag, size_t index)
+{
+    unsigned long long bits = (tag << 48) | (unsigned long long)index;
     double value;
     memcpy(&value, &bits, sizeof(value));
     return value;
+}
+
+static VmCollection *vm_collection_of(const Vm *vm, double value)
+{
+    unsigned long long bits;
+    if (!vm_is_collection(value)) return NULL;
+    memcpy(&bits, &value, sizeof(bits));
+    size_t index = (size_t)(bits & 0xFFFFFFFFULL);
+    if (index >= vm->n_colls || !vm->colls[index]->live) return NULL;
+    return vm->colls[index];
 }
 
 static VmText *vm_text_of(const Vm *vm, double value)
@@ -1683,7 +1676,8 @@ static int vm_push_value(Vm *vm, double value)
 
 static int vm_push(Vm *vm, double value)
 {
-    return vm_push_value(vm, vm_is_text(value) ? (double)NAN : value);
+    return vm_push_value(vm, vm_is_text(value) || vm_is_collection(value)
+                                 ? (double)NAN : value);
 }
 
 static int vm_pop_value(Vm *vm, double *out)
@@ -1701,6 +1695,10 @@ static int vm_pop(Vm *vm, double *out)
     if (vm_is_text(*out)) {
         return vm_fail(vm, "se esperaba un numero y se recibio un texto");
     }
+    if (vm_is_collection(*out)) {
+        return vm_fail(vm, "se esperaba un numero y se recibio una lista o "
+                           "un diccionario");
+    }
     return 0;
 }
 
@@ -1710,7 +1708,9 @@ static int vm_pop_text(Vm *vm, const char **out, size_t *out_len)
     double value;
     if (vm_pop_value(vm, &value) != 0) return -1;
     if (!vm_is_text(value)) {
-        return vm_fail(vm, "se esperaba un texto y se recibio un numero");
+        return vm_fail(vm, vm_is_collection(value)
+            ? "se esperaba un texto y se recibio una lista o un diccionario"
+            : "se esperaba un texto y se recibio un numero");
     }
     VmText *text = vm_text_of(vm, value);
     if (text == NULL) return vm_fail(vm, "texto no valido");
@@ -1719,7 +1719,7 @@ static int vm_pop_text(Vm *vm, const char **out, size_t *out_len)
     return 0;
 }
 
-/* Verdad de un valor: 0 y el texto vacio son falsos. */
+/* Verdad de un valor: 0 y lo que esta vacio son falsos. */
 static int vm_pop_truth(Vm *vm, int *out)
 {
     double value;
@@ -1727,14 +1727,17 @@ static int vm_pop_truth(Vm *vm, int *out)
     if (vm_is_text(value)) {
         const VmText *text = vm_text_of(vm, value);
         *out = (text != NULL && text->len > 0);
+    } else if (vm_is_collection(value)) {
+        const VmCollection *coll = vm_collection_of(vm, value);
+        *out = (coll != NULL && coll->len > 0);
     } else {
         *out = (value != 0.0);
     }
     return 0;
 }
 
-/* Apila un texto y se queda con `data` (de malloc), tambien si falla. */
-static int vm_push_text_owned(Vm *vm, char *data, size_t len)
+/* Crea un texto y se queda con `data` (de malloc), tambien si falla. */
+static int vm_new_text_owned(Vm *vm, char *data, size_t len, double *out)
 {
     if (data == NULL) return vm_fail(vm, "sin memoria para textos");
     if (len > VM_MAX_TEXT_LEN) {
@@ -1761,38 +1764,107 @@ static int vm_push_text_owned(Vm *vm, char *data, size_t len)
     vm->texts[index].data = data;
     vm->texts[index].len = len;
     vm->texts[index].marked = 0;
-    vm->text_bytes += len + 1 + sizeof(VmText);
-    /* Si la pila esta llena queda sin referencias: lo libera el recolector. */
-    return vm_push_value(vm, vm_text_value(index));
+    vm->heap_bytes += len + 1 + sizeof(VmText);
+    *out = vm_tagged(VM_TEXT_TAG, index);
+    return 0;
 }
 
-static int vm_push_text(Vm *vm, const char *text, size_t len)
+static int vm_new_text(Vm *vm, const char *text, size_t len, double *out)
 {
     char *copy = (char *)malloc(len + 1);
     if (copy != NULL) {
         memcpy(copy, text, len);
         copy[len] = '\0';
     }
-    return vm_push_text_owned(vm, copy, len);
+    return vm_new_text_owned(vm, copy, len, out);
 }
 
-static void vm_mark_texts(Vm *vm, const double *values, size_t n)
+/* Si la pila esta llena quedan sin referencias: los libera el recolector. */
+static int vm_push_text_owned(Vm *vm, char *data, size_t len)
+{
+    double value;
+    if (vm_new_text_owned(vm, data, len, &value) != 0) return -1;
+    return vm_push_value(vm, value);
+}
+
+static int vm_push_text(Vm *vm, const char *text, size_t len)
+{
+    double value;
+    if (vm_new_text(vm, text, len, &value) != 0) return -1;
+    return vm_push_value(vm, value);
+}
+
+static int vm_collection_reserve(Vm *vm, VmCollection *coll, size_t needed)
+{
+    if (needed <= coll->cap) return 0;
+    if (needed > VM_MAX_HEAP_BYTES / sizeof(double)) {
+        return vm_fail(vm, "lista demasiado grande");
+    }
+    size_t cap = (coll->cap == 0) ? 4 : coll->cap * 2;
+    if (cap < needed) cap = needed;
+    for (int i = 0; i <= coll->is_dict; ++i) {
+        double **array = (i == 0) ? &coll->vals : &coll->keys;
+        double *grown = (double *)realloc(*array, cap * sizeof(double));
+        if (grown == NULL) return vm_fail(vm, "sin memoria para listas");
+        *array = grown;
+        vm->heap_bytes += (cap - coll->cap) * sizeof(double);
+    }
+    coll->cap = cap;
+    return 0;
+}
+
+/* Marca textos y colecciones; estas quedan en la lista `pending` para
+ * recorrerlas despues, sin recursion aunque haya ciclos. */
+static void vm_mark_values(Vm *vm, const double *values, size_t n,
+                           long *pending)
 {
     for (size_t i = 0; i < n; ++i) {
         VmText *text = vm_text_of(vm, values[i]);
+        VmCollection *coll = vm_collection_of(vm, values[i]);
         if (text != NULL) text->marked = 1;
+        if (coll != NULL && !coll->marked) {
+            unsigned long long bits;
+            memcpy(&bits, &values[i], sizeof(bits));
+            coll->marked = 1;
+            coll->next_marked = *pending;
+            *pending = (long)(bits & 0xFFFFFFFFULL);
+        }
     }
 }
 
 /* Marcado y barrido. Solo se llama entre instrucciones, cuando todo valor
- * vivo esta en la pila, los locales o las globales (las colecciones solo
- * guardan numeros). Los locales de marcos ya cerrados se marcan tambien:
- * retienen algun texto de mas, pero nunca apuntan a uno reciclado. */
-static void vm_collect_texts(Vm *vm)
+ * vivo esta en la pila, los locales, las globales o una coleccion viva. Los
+ * locales de marcos ya cerrados se marcan tambien: retienen algo de mas,
+ * pero nunca apuntan a un hueco reciclado. */
+static void vm_collect(Vm *vm)
 {
-    vm_mark_texts(vm, vm->stack, (size_t)vm->sp);
-    vm_mark_texts(vm, vm->locals, VM_MAX_LOCALS);
-    vm_mark_texts(vm, vm->global_values, (size_t)vm->n_globals);
+    long pending = -1;
+    vm_mark_values(vm, vm->stack, (size_t)vm->sp, &pending);
+    vm_mark_values(vm, vm->locals, VM_MAX_LOCALS, &pending);
+    vm_mark_values(vm, vm->global_values, (size_t)vm->n_globals, &pending);
+    while (pending >= 0) {
+        const VmCollection *coll = vm->colls[pending];
+        pending = coll->next_marked;
+        vm_mark_values(vm, coll->vals, coll->len, &pending);
+        if (coll->is_dict) vm_mark_values(vm, coll->keys, coll->len, &pending);
+    }
+    for (size_t i = 0; i < vm->n_colls; ++i) {
+        VmCollection *coll = vm->colls[i];
+        if (!coll->live) continue;
+        if (coll->marked) {
+            coll->marked = 0;
+            continue;
+        }
+        vm->heap_bytes -= sizeof(VmCollection) +
+            coll->cap * sizeof(double) * (coll->is_dict ? 2 : 1) +
+            coll->n_slots * sizeof(unsigned);
+        free(coll->keys);
+        free(coll->vals);
+        free(coll->slots);
+        memset(coll, 0, sizeof(*coll));
+        coll->next_free = vm->free_coll;
+        vm->free_coll = (long)i;
+    }
     for (size_t i = 0; i < vm->n_texts; ++i) {
         VmText *text = &vm->texts[i];
         if (text->data == NULL) continue;
@@ -1800,16 +1872,16 @@ static void vm_collect_texts(Vm *vm)
             text->marked = 0;
             continue;
         }
-        vm->text_bytes -= text->len + 1 + sizeof(VmText);
+        vm->heap_bytes -= text->len + 1 + sizeof(VmText);
         free(text->data);
         text->data = NULL;
         text->next_free = vm->free_text;
         vm->free_text = (long)i;
     }
-    vm->text_gc_at = vm->text_bytes * 2;
-    if (vm->text_gc_at < VM_TEXT_GC_MIN) vm->text_gc_at = VM_TEXT_GC_MIN;
-    if (vm->text_gc_at > VM_MAX_TEXT_BYTES) {
-        vm->text_gc_at = VM_MAX_TEXT_BYTES;
+    vm->heap_gc_at = vm->heap_bytes * 2;
+    if (vm->heap_gc_at < VM_HEAP_GC_MIN) vm->heap_gc_at = VM_HEAP_GC_MIN;
+    if (vm->heap_gc_at > VM_MAX_HEAP_BYTES) {
+        vm->heap_gc_at = VM_MAX_HEAP_BYTES;
     }
 }
 
@@ -1823,7 +1895,8 @@ const char *vm_stack_top_text(const Vm *vm)
 int vm_stack_top(const Vm *vm, double *out)
 {
     if (vm == NULL || out == NULL || vm->sp <= 0 ||
-        vm_is_text(vm->stack[vm->sp - 1])) {
+        vm_is_text(vm->stack[vm->sp - 1]) ||
+        vm_is_collection(vm->stack[vm->sp - 1])) {
         return -1;
     }
     *out = vm->stack[vm->sp - 1];
@@ -4159,6 +4232,316 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
     return 0;
 }
 
+/* --- Colecciones -------------------------------------------------------
+ * Listas y diccionarios. Un valor los referencia por indice, como a los
+ * textos, y copiar el valor no copia la coleccion. Los diccionarios guardan
+ * las claves en orden de insercion y, si pasan de unas pocas, un indice
+ * hash con las posiciones (pos + 1; 0 = hueco libre). */
+
+/* Crea una coleccion vacia con sitio para `reserve` elementos. */
+static VmCollection *vm_new_collection(Vm *vm, int is_dict, size_t reserve,
+                                       double *out)
+{
+    VmCollection *coll;
+    size_t index;
+    if (vm->free_coll >= 0) {
+        index = (size_t)vm->free_coll;
+        coll = vm->colls[index];
+        vm->free_coll = coll->next_free;
+    } else {
+        if (vm->n_colls == vm->cap_colls) {
+            size_t cap = (vm->cap_colls == 0) ? 16 : vm->cap_colls * 2;
+            VmCollection **grown = (VmCollection **)realloc(
+                vm->colls, cap * sizeof(*grown));
+            if (grown == NULL) {
+                vm_fail(vm, "sin memoria para listas");
+                return NULL;
+            }
+            vm->colls = grown;
+            vm->cap_colls = cap;
+        }
+        coll = (VmCollection *)malloc(sizeof(VmCollection));
+        if (coll == NULL) {
+            vm_fail(vm, "sin memoria para listas");
+            return NULL;
+        }
+        index = vm->n_colls;
+        vm->colls[vm->n_colls++] = coll;
+    }
+    memset(coll, 0, sizeof(*coll));
+    coll->live = 1;
+    coll->is_dict = is_dict;
+    vm->heap_bytes += sizeof(VmCollection);
+    *out = vm_tagged(VM_COLL_TAG, index);
+    /* Si falla queda sin referencias: la libera el recolector. */
+    if (vm_collection_reserve(vm, coll, reserve) != 0) return NULL;
+    return coll;
+}
+
+static int vm_key_valid(Vm *vm, double key)
+{
+    if (vm_is_collection(key) || (!vm_is_text(key) && isnan(key))) {
+        return vm_fail(vm, "una clave debe ser un numero o un texto");
+    }
+    return 0;
+}
+
+static int vm_key_equal(const Vm *vm, double a, double b)
+{
+    if (vm_is_text(a) != vm_is_text(b)) return 0;
+    if (!vm_is_text(a)) return a == b;
+    const VmText *ta = vm_text_of(vm, a);
+    const VmText *tb = vm_text_of(vm, b);
+    return ta != NULL && tb != NULL && ta->len == tb->len &&
+           memcmp(ta->data, tb->data, ta->len) == 0;
+}
+
+static size_t vm_key_hash(const Vm *vm, double key)
+{
+    const VmText *text = vm_text_of(vm, key);
+    unsigned long long h = 1469598103934665603ULL;
+    if (text != NULL) {
+        for (size_t i = 0; i < text->len; ++i) {
+            h = (h ^ (unsigned char)text->data[i]) * 1099511628211ULL;
+        }
+    } else {
+        if (key == 0.0) key = 0.0; /* -0 y 0 son la misma clave */
+        memcpy(&h, &key, sizeof(h));
+        h *= 0x9E3779B97F4A7C15ULL;
+    }
+    return (size_t)(h ^ (h >> 32));
+}
+
+/* Posicion de la clave, o -1. */
+static long vm_dict_find(const Vm *vm, const VmCollection *coll, double key)
+{
+    if (coll->slots == NULL) {
+        for (size_t i = 0; i < coll->len; ++i) {
+            if (vm_key_equal(vm, coll->keys[i], key)) return (long)i;
+        }
+        return -1;
+    }
+    size_t mask = coll->n_slots - 1;
+    for (size_t h = vm_key_hash(vm, key) & mask; coll->slots[h] != 0;
+         h = (h + 1) & mask) {
+        size_t pos = coll->slots[h] - 1;
+        if (vm_key_equal(vm, coll->keys[pos], key)) return (long)pos;
+    }
+    return -1;
+}
+
+static void vm_dict_index(const Vm *vm, VmCollection *coll, size_t pos)
+{
+    size_t mask = coll->n_slots - 1;
+    size_t h = vm_key_hash(vm, coll->keys[pos]) & mask;
+    while (coll->slots[h] != 0) h = (h + 1) & mask;
+    coll->slots[h] = (unsigned)(pos + 1);
+}
+
+/* Rehace el indice hash, con al menos el doble de huecos que de claves. */
+static int vm_dict_reindex(Vm *vm, VmCollection *coll)
+{
+    size_t n = (coll->n_slots == 0) ? 32 : coll->n_slots;
+    while (n < coll->len * 2) n *= 2;
+    if (n != coll->n_slots) {
+        unsigned *grown = (unsigned *)realloc(coll->slots,
+                                              n * sizeof(unsigned));
+        if (grown == NULL) return vm_fail(vm, "sin memoria para listas");
+        vm->heap_bytes += (n - coll->n_slots) * sizeof(unsigned);
+        coll->slots = grown;
+        coll->n_slots = n;
+    }
+    memset(coll->slots, 0, n * sizeof(unsigned));
+    for (size_t i = 0; i < coll->len; ++i) vm_dict_index(vm, coll, i);
+    return 0;
+}
+
+static int vm_list_append(Vm *vm, VmCollection *coll, double value)
+{
+    if (vm_collection_reserve(vm, coll, coll->len + 1) != 0) return -1;
+    coll->vals[coll->len++] = value;
+    return 0;
+}
+
+static int vm_dict_set(Vm *vm, VmCollection *coll, double key, double value)
+{
+    if (vm_key_valid(vm, key) != 0) return -1;
+    long pos = vm_dict_find(vm, coll, key);
+    if (pos >= 0) {
+        coll->vals[pos] = value;
+        return 0;
+    }
+    if (vm_collection_reserve(vm, coll, coll->len + 1) != 0) return -1;
+    coll->keys[coll->len] = key;
+    coll->vals[coll->len++] = value;
+    if (coll->slots != NULL && coll->len * 2 <= coll->n_slots) {
+        vm_dict_index(vm, coll, coll->len - 1);
+        return 0;
+    }
+    return (coll->len > 8) ? vm_dict_reindex(vm, coll) : 0;
+}
+
+/* Convierte un valor en posicion 0..len-1 (los negativos cuentan desde el
+ * final). Con `at_end` admite tambien len. */
+static int vm_position(Vm *vm, double index, size_t len, int at_end,
+                       size_t *out)
+{
+    if (vm_is_text(index) || vm_is_collection(index) ||
+        index != floor(index)) { /* tambien rechaza NaN */
+        return vm_fail(vm, "el indice debe ser un numero entero");
+    }
+    if (index < 0.0) index += (double)len;
+    if (index < 0.0 || index >= (double)len + (at_end ? 1.0 : 0.0)) {
+        return vm_fail(vm, "indice fuera de rango");
+    }
+    *out = (size_t)index;
+    return 0;
+}
+
+/* Bytes del caracter UTF-8 que empieza en p (sin pasar del final). */
+static size_t vm_char_len(const char *p)
+{
+    size_t n = (*p != '\0') ? 1 : 0;
+    while (n > 0 && ((unsigned char)p[n] & 0xC0) == 0x80) n++;
+    return n;
+}
+
+static size_t vm_text_chars(const VmText *text)
+{
+    size_t chars = 0;
+    const char *p = text->data;
+    for (; *p != '\0'; p += vm_char_len(p)) chars++;
+    return chars;
+}
+
+/* Igualdad de dos valores cualesquiera: las colecciones, por contenido (en
+ * los diccionarios da igual el orden). -1 con el error puesto si estan
+ * demasiado anidadas, por ejemplo una lista que se contiene a si misma. */
+static int vm_equal(Vm *vm, double a, double b, int depth, long *budget)
+{
+    if (!vm_is_collection(a) || !vm_is_collection(b)) {
+        return !vm_is_collection(a) && !vm_is_collection(b) &&
+               vm_key_equal(vm, a, b);
+    }
+    const VmCollection *ca = vm_collection_of(vm, a);
+    const VmCollection *cb = vm_collection_of(vm, b);
+    if (ca == NULL || cb == NULL) return vm_fail(vm, "lista no valida");
+    if (ca == cb) return 1;
+    if (ca->is_dict != cb->is_dict || ca->len != cb->len) return 0;
+    if (depth >= VM_MAX_NESTING) {
+        return vm_fail(vm, "listas demasiado anidadas para compararlas");
+    }
+    for (size_t i = 0; i < ca->len; ++i) {
+        if (--*budget < 0) {
+            return vm_fail(vm, "listas demasiado grandes para compararlas");
+        }
+        long j = ca->is_dict ? vm_dict_find(vm, cb, ca->keys[i]) : (long)i;
+        if (j < 0) return 0;
+        int same = vm_equal(vm, ca->vals[i], cb->vals[j], depth + 1, budget);
+        if (same != 1) return same;
+    }
+    return 1;
+}
+
+#define VM_EQUAL_BUDGET 50000000L
+
+/* --- Representacion como texto --- */
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    int failed;      /* sin memoria o mas largo que un texto */
+} VmBuffer;
+
+static void vm_buffer_add(VmBuffer *b, const char *data, size_t len)
+{
+    if (b->failed) return;
+    if (b->len + len > VM_MAX_TEXT_LEN) {
+        b->failed = 1;
+        return;
+    }
+    if (b->len + len + 1 > b->cap) {
+        size_t cap = (b->len + len + 1) * 2;
+        char *grown = (char *)realloc(b->data, cap);
+        if (grown == NULL) {
+            b->failed = 1;
+            return;
+        }
+        b->data = grown;
+        b->cap = cap;
+    }
+    memcpy(b->data + b->len, data, len);
+    b->len += len;
+    b->data[b->len] = '\0';
+}
+
+/* Los enteros salen completos; el resto, con 6 cifras como PRINT. */
+static void vm_format_number(double value, char buf[64])
+{
+    if (fabs(value) < 1e15 && value == floor(value)) {
+        snprintf(buf, 64, "%.0f", value + 0.0);
+    } else {
+        snprintf(buf, 64, "%g", value);
+    }
+}
+
+static void vm_buffer_quoted(VmBuffer *b, const char *text)
+{
+    vm_buffer_add(b, "\"", 1);
+    for (const char *p = text; *p != '\0' && !b->failed; ++p) {
+        switch (*p) {
+        case '\n': vm_buffer_add(b, "\\n", 2); break;
+        case '\t': vm_buffer_add(b, "\\t", 2); break;
+        case '"': vm_buffer_add(b, "\\\"", 2); break;
+        case '\\': vm_buffer_add(b, "\\\\", 2); break;
+        default: vm_buffer_add(b, p, 1); break;
+        }
+    }
+    vm_buffer_add(b, "\"", 1);
+}
+
+/* Escribe un valor como en el codigo fuente: [1, "a"], {"k": 2}. */
+static void vm_buffer_value(const Vm *vm, VmBuffer *b, double value, int depth)
+{
+    const VmText *text = vm_text_of(vm, value);
+    const VmCollection *coll = vm_collection_of(vm, value);
+    if (text != NULL) {
+        vm_buffer_quoted(b, text->data);
+    } else if (coll == NULL) {
+        char num[64];
+        vm_format_number(value, num);
+        vm_buffer_add(b, num, strlen(num));
+    } else if (depth >= VM_MAX_NESTING) {
+        vm_buffer_add(b, "...", 3);
+    } else {
+        vm_buffer_add(b, coll->is_dict ? "{" : "[", 1);
+        for (size_t i = 0; i < coll->len && !b->failed; ++i) {
+            if (i > 0) vm_buffer_add(b, ", ", 2);
+            if (coll->is_dict) {
+                vm_buffer_value(vm, b, coll->keys[i], depth + 1);
+                vm_buffer_add(b, ": ", 2);
+            }
+            vm_buffer_value(vm, b, coll->vals[i], depth + 1);
+        }
+        vm_buffer_add(b, coll->is_dict ? "}" : "]", 1);
+    }
+}
+
+/* Texto (de malloc) de una coleccion, o NULL con el error puesto. */
+static char *vm_collection_text(Vm *vm, double value, size_t *len)
+{
+    VmBuffer b = {NULL, 0, 0, 0};
+    vm_buffer_value(vm, &b, value, 0);
+    if (b.failed) {
+        free(b.data);
+        vm_fail(vm, "lista demasiado larga para escribirla (maximo 1 MiB)");
+        return NULL;
+    }
+    *len = b.len;
+    return b.data;
+}
+
 /* ADD con algun texto: une los dos del tope. */
 static int vm_concat(Vm *vm)
 {
@@ -4182,8 +4565,9 @@ static int vm_concat(Vm *vm)
     return vm_push_text_owned(vm, joined, la + lb);
 }
 
-/* Comparacion. Entre textos es byte a byte; un texto y un numero nunca son
- * iguales, y ordenarlos es un error. */
+/* Comparacion. Entre textos es byte a byte y entre colecciones, por
+ * contenido. Dos valores de distinto tipo nunca son iguales, y ordenarlos es
+ * un error, igual que ordenar colecciones. */
 static int vm_compare(Vm *vm, int op, double *out)
 {
     double vb;
@@ -4191,6 +4575,17 @@ static int vm_compare(Vm *vm, int op, double *out)
     if (vm_pop_value(vm, &vb) != 0 || vm_pop_value(vm, &va) != 0) return -1;
     double x = va;
     double y = vb;
+    if (vm_is_collection(va) || vm_is_collection(vb)) {
+        if (op != VM_EQ && op != VM_NE) {
+            return vm_fail(vm, "no se puede ordenar una lista o un "
+                               "diccionario con < o >");
+        }
+        long budget = VM_EQUAL_BUDGET;
+        int same = vm_equal(vm, va, vb, 0, &budget);
+        if (same < 0) return -1;
+        *out = (same == (op == VM_EQ)) ? 1.0 : 0.0;
+        return 0;
+    }
     if (vm_is_text(va) && vm_is_text(vb)) {
         const VmText *ta = vm_text_of(vm, va);
         const VmText *tb = vm_text_of(vm, vb);
@@ -4230,6 +4625,411 @@ static int vm_parse_number(const char *text, double *out)
     return 0;
 }
 
+/* --- Operaciones sobre colecciones ------------------------------------- */
+
+/* pop indice/clave, pop coleccion o texto; push(elemento). */
+static int vm_index(Vm *vm)
+{
+    double index;
+    double container;
+    if (vm_pop_value(vm, &index) != 0 || vm_pop_value(vm, &container) != 0) {
+        return -1;
+    }
+    size_t pos;
+    const VmText *text = vm_text_of(vm, container);
+    if (text != NULL) {
+        if (vm_position(vm, index, vm_text_chars(text), 0, &pos) != 0) {
+            return -1;
+        }
+        const char *p = text->data;
+        while (pos-- > 0) p += vm_char_len(p);
+        return vm_push_text(vm, p, vm_char_len(p));
+    }
+    const VmCollection *coll = vm_collection_of(vm, container);
+    if (coll == NULL) {
+        return vm_fail(vm, "solo se puede indexar una lista, un diccionario "
+                           "o un texto");
+    }
+    if (coll->is_dict) {
+        if (vm_key_valid(vm, index) != 0) return -1;
+        long found = vm_dict_find(vm, coll, index);
+        if (found < 0) {
+            return vm_fail(vm, "clave no encontrada en el diccionario "
+                               "(compruebala con contiene o usa obtener)");
+        }
+        pos = (size_t)found;
+    } else if (vm_position(vm, index, coll->len, 0, &pos) != 0) {
+        return -1;
+    }
+    return vm_push_value(vm, coll->vals[pos]);
+}
+
+/* pop valor, pop indice/clave, pop coleccion; push(1). */
+static int vm_set_index(Vm *vm)
+{
+    double value;
+    double index;
+    double container;
+    if (vm_pop_value(vm, &value) != 0 || vm_pop_value(vm, &index) != 0 ||
+        vm_pop_value(vm, &container) != 0) {
+        return -1;
+    }
+    VmCollection *coll = vm_collection_of(vm, container);
+    if (coll == NULL) {
+        return vm_fail(vm, vm_is_text(container)
+            ? "un texto no se puede modificar: crea otro"
+            : "solo se puede asignar a un elemento de una lista o de un "
+              "diccionario");
+    }
+    if (coll->is_dict) {
+        if (vm_dict_set(vm, coll, index, value) != 0) return -1;
+    } else {
+        size_t pos;
+        if (vm_position(vm, index, coll->len, 1, &pos) != 0) return -1;
+        if (pos == coll->len) {
+            if (vm_list_append(vm, coll, value) != 0) return -1;
+        } else {
+            coll->vals[pos] = value;
+        }
+    }
+    return vm_push(vm, 1.0);
+}
+
+/* Cierto si los `n` valores del tope incluyen una coleccion. */
+static int vm_top_has_collection(const Vm *vm, int n)
+{
+    for (int i = 1; i <= n && i <= vm->sp; ++i) {
+        if (vm_is_collection(vm->stack[vm->sp - i])) return 1;
+    }
+    return 0;
+}
+
+/* ADD con alguna coleccion: une dos listas en una nueva. */
+static int vm_concat_lists(Vm *vm)
+{
+    double vb;
+    double va;
+    if (vm_pop_value(vm, &vb) != 0 || vm_pop_value(vm, &va) != 0) return -1;
+    const VmCollection *a = vm_collection_of(vm, va);
+    const VmCollection *b = vm_collection_of(vm, vb);
+    if (a == NULL || b == NULL || a->is_dict || b->is_dict) {
+        return vm_fail(vm, "solo se pueden sumar dos listas (para anadir un "
+                           "elemento usa agregar)");
+    }
+    double value;
+    VmCollection *out = vm_new_collection(vm, 0, a->len + b->len, &value);
+    if (out == NULL) return -1;
+    if (a->len > 0) memcpy(out->vals, a->vals, a->len * sizeof(double));
+    if (b->len > 0) {
+        memcpy(out->vals + a->len, b->vals, b->len * sizeof(double));
+    }
+    out->len = a->len + b->len;
+    return vm_push_value(vm, value);
+}
+
+/* Inicio o fin de un trozo: negativos desde el final y recortado. */
+static int vm_slice_bound(Vm *vm, double v, size_t len, size_t *out)
+{
+    if (vm_is_text(v) || vm_is_collection(v) || v != floor(v)) {
+        return vm_fail(vm, "los limites de trozo deben ser numeros enteros");
+    }
+    if (v < 0.0) v += (double)len;
+    if (v < 0.0) v = 0.0;
+    *out = (v > (double)len) ? len : (size_t)v;
+    return 0;
+}
+
+static int vm_slice(Vm *vm, const double *args, long argc)
+{
+    const VmText *text = vm_text_of(vm, args[0]);
+    const VmCollection *coll = vm_collection_of(vm, args[0]);
+    if (text == NULL && (coll == NULL || coll->is_dict)) {
+        return vm_fail(vm, "trozo necesita una lista o un texto");
+    }
+    size_t len = (text != NULL) ? vm_text_chars(text) : coll->len;
+    size_t from;
+    size_t to = len;
+    if (vm_slice_bound(vm, args[1], len, &from) != 0 ||
+        (argc == 3 && vm_slice_bound(vm, args[2], len, &to) != 0)) {
+        return -1;
+    }
+    if (to < from) to = from;
+    if (text != NULL) {
+        const char *start = text->data;
+        for (size_t i = 0; i < from; ++i) start += vm_char_len(start);
+        const char *end = start;
+        for (size_t i = from; i < to; ++i) end += vm_char_len(end);
+        return vm_push_text(vm, start, (size_t)(end - start));
+    }
+    double value;
+    VmCollection *out = vm_new_collection(vm, 0, to - from, &value);
+    if (out == NULL) return -1;
+    if (to > from) {
+        memcpy(out->vals, coll->vals + from, (to - from) * sizeof(double));
+    }
+    out->len = to - from;
+    return vm_push_value(vm, value);
+}
+
+static int vm_copy_collection(Vm *vm, const VmCollection *coll)
+{
+    double value;
+    VmCollection *out = vm_new_collection(vm, coll->is_dict, coll->len,
+                                          &value);
+    if (out == NULL) return -1;
+    for (size_t i = 0; i < coll->len; ++i) {
+        if ((coll->is_dict
+                 ? vm_dict_set(vm, out, coll->keys[i], coll->vals[i])
+                 : vm_list_append(vm, out, coll->vals[i])) != 0) {
+            return -1;
+        }
+    }
+    return vm_push_value(vm, value);
+}
+
+/* quitar(lista, i) o quitar(dic, clave): saca el elemento y lo devuelve. */
+static int vm_remove(Vm *vm, VmCollection *coll, double index)
+{
+    size_t pos;
+    if (coll->is_dict) {
+        if (vm_key_valid(vm, index) != 0) return -1;
+        long found = vm_dict_find(vm, coll, index);
+        if (found < 0) {
+            return vm_fail(vm, "clave no encontrada en el diccionario");
+        }
+        pos = (size_t)found;
+    } else if (vm_position(vm, index, coll->len, 0, &pos) != 0) {
+        return -1;
+    }
+    double value = coll->vals[pos];
+    size_t after = (coll->len - pos - 1) * sizeof(double);
+    memmove(coll->vals + pos, coll->vals + pos + 1, after);
+    if (coll->is_dict) memmove(coll->keys + pos, coll->keys + pos + 1, after);
+    coll->len--;
+    if (coll->slots != NULL && vm_dict_reindex(vm, coll) != 0) return -1;
+    return vm_push_value(vm, value);
+}
+
+typedef struct {
+    double value;
+    const char *text;
+} VmSortItem;
+
+static int vm_sort_cmp(const void *pa, const void *pb)
+{
+    const VmSortItem *a = (const VmSortItem *)pa;
+    const VmSortItem *b = (const VmSortItem *)pb;
+    if (a->text != NULL) return strcmp(a->text, b->text);
+    if (isnan(a->value) || isnan(b->value)) { /* los NaN, al final */
+        return (isnan(a->value) != 0) - (isnan(b->value) != 0);
+    }
+    return (a->value > b->value) - (a->value < b->value);
+}
+
+static int vm_sorted(Vm *vm, const VmCollection *coll)
+{
+    VmSortItem *items = (VmSortItem *)malloc(
+        (coll->len + 1) * sizeof(VmSortItem));
+    if (items == NULL) return vm_fail(vm, "sin memoria para ordenar");
+    for (size_t i = 0; i < coll->len; ++i) {
+        const VmText *text = vm_text_of(vm, coll->vals[i]);
+        items[i].value = coll->vals[i];
+        items[i].text = (text != NULL) ? text->data : NULL;
+        if (vm_is_collection(coll->vals[i]) ||
+            (items[i].text == NULL) != (items[0].text == NULL)) {
+            free(items);
+            return vm_fail(vm, "ordenar necesita una lista solo de numeros "
+                               "o solo de textos");
+        }
+    }
+    qsort(items, coll->len, sizeof(VmSortItem), vm_sort_cmp);
+    double value;
+    VmCollection *out = vm_new_collection(vm, 0, coll->len, &value);
+    if (out == NULL) {
+        free(items);
+        return -1;
+    }
+    for (size_t i = 0; i < coll->len; ++i) out->vals[i] = items[i].value;
+    out->len = coll->len;
+    free(items);
+    return vm_push_value(vm, value);
+}
+
+static int vm_join(Vm *vm, const VmCollection *coll, const VmText *sep)
+{
+    VmBuffer b = {NULL, 0, 0, 0};
+    vm_buffer_add(&b, "", 0);
+    for (size_t i = 0; i < coll->len; ++i) {
+        const VmText *text = vm_text_of(vm, coll->vals[i]);
+        if (text == NULL) {
+            free(b.data);
+            return vm_fail(vm, "unir necesita una lista de textos "
+                               "(convierte los numeros con texto)");
+        }
+        if (i > 0) vm_buffer_add(&b, sep->data, sep->len);
+        vm_buffer_add(&b, text->data, text->len);
+    }
+    if (b.failed) {
+        free(b.data);
+        return vm_fail(vm, "texto demasiado largo (maximo 1 MiB)");
+    }
+    return vm_push_text_owned(vm, b.data, b.len);
+}
+
+static int vm_append_piece(Vm *vm, VmCollection *out, const char *s, size_t n)
+{
+    double piece;
+    return vm_new_text(vm, s, n, &piece) != 0 ||
+                   vm_list_append(vm, out, piece) != 0
+               ? -1 : 0;
+}
+
+/* Parte un texto: por `sep`, por espacios si es NULL, o en caracteres. */
+static int vm_split(Vm *vm, const VmText *text, const VmText *sep, int chars)
+{
+    double value;
+    VmCollection *out = vm_new_collection(vm, 0, 0, &value);
+    if (out == NULL) return -1;
+    const char *p = text->data;
+    if (chars) {
+        for (size_t n; (n = vm_char_len(p)) > 0; p += n) {
+            if (vm_append_piece(vm, out, p, n) != 0) return -1;
+        }
+    } else if (sep == NULL) {
+        static const char blanks[] = " \t\n\r\f\v";
+        while (*(p += strspn(p, blanks)) != '\0') {
+            size_t n = strcspn(p, blanks);
+            if (vm_append_piece(vm, out, p, n) != 0) return -1;
+            p += n;
+        }
+    } else {
+        const char *end;
+        while ((end = strstr(p, sep->data)) != NULL) {
+            if (vm_append_piece(vm, out, p, (size_t)(end - p)) != 0) return -1;
+            p = end + sep->len;
+        }
+        if (vm_append_piece(vm, out, p, strlen(p)) != 0) return -1;
+    }
+    return vm_push_value(vm, value);
+}
+
+/* Lista con las claves de un diccionario. */
+static int vm_keys(Vm *vm, const VmCollection *coll)
+{
+    double value;
+    VmCollection *out = vm_new_collection(vm, 0, coll->len, &value);
+    if (out == NULL) return -1;
+    if (coll->len > 0) {
+        memcpy(out->vals, coll->keys, coll->len * sizeof(double));
+    }
+    out->len = coll->len;
+    return vm_push_value(vm, value);
+}
+
+/* contiene(coleccion, x): elemento de una lista o clave de un diccionario. */
+static int vm_contains(Vm *vm)
+{
+    double item;
+    double container;
+    if (vm_pop_value(vm, &item) != 0 || vm_pop_value(vm, &container) != 0) {
+        return -1;
+    }
+    const VmCollection *coll = vm_collection_of(vm, container);
+    if (coll == NULL) {
+        return vm_fail(vm, "contiene necesita una lista, un diccionario o "
+                           "dos textos");
+    }
+    if (coll->is_dict) {
+        if (vm_key_valid(vm, item) != 0) return -1;
+        return vm_push(vm, vm_dict_find(vm, coll, item) >= 0 ? 1.0 : 0.0);
+    }
+    long budget = VM_EQUAL_BUDGET;
+    for (size_t i = 0; i < coll->len; ++i) {
+        int same = vm_equal(vm, coll->vals[i], item, 0, &budget);
+        if (same < 0) return -1;
+        if (same) return vm_push(vm, 1.0);
+    }
+    return vm_push(vm, 0.0);
+}
+
+/* Funciones nativas sobre colecciones (indices 14..23 de NATIVE_CALL). */
+static int vm_native_collection(Vm *vm, long fn, long argc)
+{
+    static const struct { int min; int max; } arity[] = {
+        {2, 2}, {2, 2}, {1, 1}, {1, 1}, {2, 2},
+        {1, 2}, {2, 3}, {1, 1}, {3, 3}, {1, 1}
+    };
+    if (argc < arity[fn - 14].min || argc > arity[fn - 14].max) {
+        return vm_fail(vm, "numero de argumentos no valido en funcion de "
+                           "listas");
+    }
+    double args[3] = {0.0, 0.0, 0.0};
+    for (long i = argc - 1; i >= 0; --i) {
+        if (vm_pop_value(vm, &args[i]) != 0) return -1;
+    }
+    VmCollection *coll = vm_collection_of(vm, args[0]);
+    const VmText *text = vm_text_of(vm, args[0]);
+    int is_list = coll != NULL && !coll->is_dict;
+    switch (fn) {
+    case 14: /* agregar(lista, x): devuelve la misma lista */
+        if (!is_list) return vm_fail(vm, "agregar necesita una lista");
+        if (vm_list_append(vm, coll, args[1]) != 0) return -1;
+        return vm_push_value(vm, args[0]);
+    case 15:
+        if (coll == NULL) {
+            return vm_fail(vm, "quitar necesita una lista o un diccionario");
+        }
+        return vm_remove(vm, coll, args[1]);
+    case 16:
+        if (coll == NULL || is_list) {
+            return vm_fail(vm, "claves necesita un diccionario");
+        }
+        return vm_keys(vm, coll);
+    case 17:
+        if (!is_list) return vm_fail(vm, "ordenar necesita una lista");
+        return vm_sorted(vm, coll);
+    case 18: {
+        const VmText *sep = vm_text_of(vm, args[1]);
+        if (!is_list || sep == NULL) {
+            return vm_fail(vm, "unir necesita una lista y un texto");
+        }
+        return vm_join(vm, coll, sep);
+    }
+    case 19: {
+        const VmText *sep = vm_text_of(vm, args[1]);
+        if (text == NULL || (argc == 2 && sep == NULL)) {
+            return vm_fail(vm, "dividir necesita un texto y, si se indica, "
+                               "un separador de texto");
+        }
+        if (sep != NULL && sep->len == 0) {
+            return vm_fail(vm, "el separador de dividir no puede estar vacio");
+        }
+        return vm_split(vm, text, sep, 0);
+    }
+    case 20:
+        return vm_slice(vm, args, argc);
+    case 21:
+        if (coll == NULL) {
+            return vm_fail(vm, "copiar necesita una lista o un diccionario");
+        }
+        return vm_copy_collection(vm, coll);
+    case 22: { /* obtener(dic, clave, si_falta) */
+        if (coll == NULL || is_list) {
+            return vm_fail(vm, "obtener necesita un diccionario");
+        }
+        if (vm_key_valid(vm, args[1]) != 0) return -1;
+        long pos = vm_dict_find(vm, coll, args[1]);
+        return vm_push_value(vm, pos >= 0 ? coll->vals[pos] : args[2]);
+    }
+    default: /* 23: lo que recorre `para x en ...`, siempre una lista */
+        if (is_list) return vm_push_value(vm, args[0]);
+        if (coll != NULL) return vm_keys(vm, coll);
+        if (text != NULL) return vm_split(vm, text, NULL, 1);
+        return vm_fail(vm, "para necesita rango(...), una lista, un "
+                           "diccionario o un texto");
+    }
+}
+
 /* Funciones nativas sobre textos (indices 8..13 de NATIVE_CALL). */
 static int vm_native_text(Vm *vm, long fn, long argc)
 {
@@ -4238,6 +5038,20 @@ static int vm_native_text(Vm *vm, long fn, long argc)
     }
     const char *text;
     size_t len;
+    if (fn != 13 && vm_top_has_collection(vm, (int)argc)) {
+        double value;
+        if (fn == 12) return vm_contains(vm);
+        if (vm_pop_value(vm, &value) != 0) return -1;
+        if (fn == 8) {
+            char *written = vm_collection_text(vm, value, &len);
+            return written != NULL ? vm_push_text_owned(vm, written, len) : -1;
+        }
+        if (fn == 10) return vm_push(vm, 0.0);
+        if (fn == 11) {
+            return vm_push(vm, (double)vm_collection_of(vm, value)->len);
+        }
+        return vm_fail(vm, "una lista o un diccionario no es un numero");
+    }
     if (fn <= 10) { /* texto, numero y es_numero aceptan ambos tipos */
         double value;
         if (vm_pop_value(vm, &value) != 0) return -1;
@@ -4245,11 +5059,7 @@ static int vm_native_text(Vm *vm, long fn, long argc)
             if (fn == 9) return vm_push(vm, value);
             if (fn == 10) return vm_push(vm, 1.0);
             char buf[64];
-            if (fabs(value) < 1e15 && value == floor(value)) {
-                snprintf(buf, sizeof(buf), "%.0f", value + 0.0);
-            } else {
-                snprintf(buf, sizeof(buf), "%g", value);
-            }
+            vm_format_number(value, buf);
             return vm_push_text(vm, buf, strlen(buf));
         }
         if (fn == 8) return vm_push_value(vm, value);
@@ -4337,10 +5147,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         const VmInstr *in = &code[pc];
         vm->error_line = in->line;
         vm->error_column = in->column;
-        if (vm->text_bytes > vm->text_gc_at) {
-            vm_collect_texts(vm);
-            if (vm->text_bytes > VM_MAX_TEXT_BYTES) {
-                return vm_fail(vm, "memoria de textos agotada (64 MiB)");
+        if (vm->heap_bytes > vm->heap_gc_at) {
+            vm_collect(vm);
+            if (vm->heap_bytes > VM_MAX_HEAP_BYTES) {
+                return vm_fail(vm, "memoria de textos y listas agotada (64 MiB)");
             }
         }
         if (vm->trace_enabled) {
@@ -4363,6 +5173,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_push_text(vm, in->text, strlen(in->text)) != 0) return -1;
             break;
         case VM_ADD:
+            if (vm->sp >= 2 && vm_top_has_collection(vm, 2)) {
+                if (vm_concat_lists(vm) != 0) return -1;
+                break;
+            }
             if (vm->sp >= 2 && (vm_is_text(vm->stack[vm->sp - 1]) ||
                                 vm_is_text(vm->stack[vm->sp - 2]))) {
                 if (vm_concat(vm) != 0) return -1;
@@ -4476,6 +5290,12 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 const VmText *text = vm_text_of(vm, a);
                 if (text == NULL) return vm_fail(vm, "texto no valido");
                 printf("%s\n", text->data);
+            } else if (vm_is_collection(a)) {
+                size_t written_len;
+                char *written = vm_collection_text(vm, a, &written_len);
+                if (written == NULL) return -1;
+                printf("%s\n", written);
+                free(written);
             } else {
                 printf("%g\n", a);
             }
@@ -4646,8 +5466,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 return vm_fail(vm, "destino de LOOP fuera de rango");
             }
             if (vm->sp <= 0) return vm_fail(vm, "stack underflow");
-            if (vm_is_text(vm->stack[vm->sp - 1])) {
-                return vm_fail(vm, "LOOP con un texto como contador");
+            if (vm_is_text(vm->stack[vm->sp - 1]) ||
+                vm_top_has_collection(vm, 1)) {
+                return vm_fail(vm, "LOOP necesita un numero como contador");
             }
             double counter = vm->stack[vm->sp - 1] - 1.0;
             if (counter > 0.0) {
@@ -5186,157 +6007,48 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         }
         case VM_BUILD_VECTOR: {
             long n = (long)in->num;
-            if (in->num != (double)n || n < 0 ||
-                n > VM_MAX_COLLECTION_ELEMS) {
+            double list;
+            if (in->num != (double)n || n < 0 || n > vm->sp) {
                 return vm_fail(vm, "BUILD_VECTOR con tamano invalido");
             }
-            int id = vm_collection_new(vm, 0);
-            if (id < 0) return vm_fail(vm, "demasiadas colecciones");
-            VmCollection *coll = &vm->collections[id];
-            if (vm_collection_reserve(coll, (size_t)n) != 0) {
-                return vm_fail(vm, "sin memoria en BUILD_VECTOR");
-            }
-            for (long i = n - 1; i >= 0; --i) {
-                double v;
-                if (vm_pop(vm, &v) != 0) return -1;
-                coll->vals[i] = v;
-                coll->keys[i] = (double)i;
+            VmCollection *coll = vm_new_collection(vm, 0, (size_t)n, &list);
+            if (coll == NULL) return -1;
+            vm->sp -= (int)n;
+            if (n > 0) {
+                memcpy(coll->vals, vm->stack + vm->sp,
+                       (size_t)n * sizeof(double));
             }
             coll->len = (size_t)n;
-            if (vm_push(vm, (double)id) != 0) return -1;
+            if (vm_push_value(vm, list) != 0) return -1;
             break;
         }
         case VM_BUILD_DICT: {
             long pairs = (long)in->num;
-            if (in->num != (double)pairs || pairs < 0 ||
-                pairs > VM_MAX_COLLECTION_ELEMS) {
+            double dict;
+            if (in->num != (double)pairs || pairs < 0 || pairs > vm->sp / 2) {
                 return vm_fail(vm, "BUILD_DICT con tamano invalido");
             }
-            double *tk = NULL;
-            double *tv = NULL;
-            if (pairs > 0) {
-                tk = (double *)malloc((size_t)pairs * sizeof(double));
-                tv = (double *)malloc((size_t)pairs * sizeof(double));
-                if (tk == NULL || tv == NULL) {
-                    free(tk);
-                    free(tv);
-                    return vm_fail(vm, "sin memoria en BUILD_DICT");
-                }
-                for (long i = pairs - 1; i >= 0; --i) {
-                    if (vm_pop(vm, &tv[i]) != 0 || vm_pop(vm, &tk[i]) != 0) {
-                        free(tk);
-                        free(tv);
-                        return -1;
-                    }
-                }
-            }
-            int id = vm_collection_new(vm, 1);
-            if (id < 0) {
-                free(tk);
-                free(tv);
-                return vm_fail(vm, "demasiadas colecciones");
-            }
-            VmCollection *coll = &vm->collections[id];
-            if (vm_collection_reserve(coll, (size_t)pairs) != 0) {
-                free(tk);
-                free(tv);
-                return vm_fail(vm, "sin memoria en BUILD_DICT");
-            }
+            VmCollection *coll = vm_new_collection(vm, 1, (size_t)pairs,
+                                                   &dict);
+            if (coll == NULL) return -1;
+            vm->sp -= (int)pairs * 2;
             /* En orden original; clave repetida: gana la ultima. */
             for (long i = 0; i < pairs; ++i) {
-                size_t pos = coll->len;
-                for (size_t j = 0; j < coll->len; ++j) {
-                    if (coll->keys[j] == tk[i]) { pos = j; break; }
-                }
-                if (pos == coll->len) coll->len++;
-                coll->keys[pos] = tk[i];
-                coll->vals[pos] = tv[i];
+                const double *pair = vm->stack + vm->sp + i * 2;
+                if (vm_dict_set(vm, coll, pair[0], pair[1]) != 0) return -1;
             }
-            free(tk);
-            free(tv);
-            if (vm_push(vm, (double)id) != 0) return -1;
+            if (vm_push_value(vm, dict) != 0) return -1;
             break;
         }
-        case VM_INDEX: {
-            double idx_d, coll_d;
-            if (vm_pop(vm, &idx_d) != 0 || vm_pop(vm, &coll_d) != 0) {
-                return -1;
-            }
-            VmCollection *coll = vm_get_collection(vm, coll_d);
-            if (coll == NULL) {
-                return vm_fail(vm, "INDEX con coleccion invalida");
-            }
-            double value;
-            if (coll->kind == 0) {
-                if (idx_d != (double)(int)idx_d || idx_d < 0 ||
-                    (size_t)idx_d >= coll->len) {
-                    return vm_fail(vm, "indice de vector fuera de rango");
-                }
-                value = coll->vals[(int)idx_d];
-            } else {
-                value = 0.0;
-                int found = 0;
-                for (size_t i = 0; i < coll->len; ++i) {
-                    if (coll->keys[i] == idx_d) {
-                        value = coll->vals[i];
-                        found = 1;
-                        break;
-                    }
-                }
-                if (!found) {
-                    return vm_fail(vm, "clave no encontrada en diccionario");
-                }
-            }
-            if (vm_push(vm, value) != 0) return -1;
+        case VM_INDEX:
+            if (vm_index(vm) != 0) return -1;
             break;
-        }
-        case VM_SET_INDEX: {
-            double value, idx_d, coll_d;
-            if (vm_pop(vm, &value) != 0 || vm_pop(vm, &idx_d) != 0 ||
-                vm_pop(vm, &coll_d) != 0) {
-                return -1;
-            }
-            VmCollection *coll = vm_get_collection(vm, coll_d);
-            if (coll == NULL) {
-                return vm_fail(vm, "SET_INDEX con coleccion invalida");
-            }
-            if (coll->kind == 0) {
-                if (idx_d != (double)(int)idx_d || idx_d < 0 ||
-                    (size_t)idx_d > coll->len ||
-                    coll->len >= VM_MAX_COLLECTION_ELEMS) {
-                    return vm_fail(vm, "indice de vector fuera de rango");
-                }
-                if ((size_t)idx_d == coll->len) {
-                    if (vm_collection_reserve(coll, coll->len + 1) != 0) {
-                        return vm_fail(vm, "sin memoria en SET_INDEX");
-                    }
-                    coll->len++;
-                }
-                coll->vals[(int)idx_d] = value;
-            } else {
-                size_t pos = coll->len;
-                for (size_t i = 0; i < coll->len; ++i) {
-                    if (coll->keys[i] == idx_d) { pos = i; break; }
-                }
-                if (pos == coll->len) {
-                    if (coll->len >= VM_MAX_COLLECTION_ELEMS) {
-                        return vm_fail(vm, "diccionario lleno");
-                    }
-                    if (vm_collection_reserve(coll, coll->len + 1) != 0) {
-                        return vm_fail(vm, "sin memoria en SET_INDEX");
-                    }
-                    coll->len++;
-                }
-                coll->keys[pos] = idx_d;
-                coll->vals[pos] = value;
-            }
-            if (vm_push(vm, 1.0) != 0) return -1;
+        case VM_SET_INDEX:
+            if (vm_set_index(vm) != 0) return -1;
             break;
-        }
         case VM_COLLECTION_LEN: {
-            double coll_d;
-            if (vm_pop(vm, &coll_d) != 0) return -1;
-            VmCollection *coll = vm_get_collection(vm, coll_d);
+            if (vm_pop_value(vm, &a) != 0) return -1;
+            const VmCollection *coll = vm_collection_of(vm, a);
             if (coll == NULL) {
                 return vm_fail(vm, "COLLECTION_LEN con coleccion invalida");
             }
@@ -5525,6 +6237,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             if (fn >= 8 && fn <= 13) {
                 if (vm_native_text(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn >= 14 && fn <= 23) {
+                if (vm_native_collection(vm, fn, argc) != 0) return -1;
                 break;
             }
             double args[8];

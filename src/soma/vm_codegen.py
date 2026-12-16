@@ -313,7 +313,13 @@ _BINARY_OPS = {
 # Funciones nativas: indice de NATIVE_CALL (ver vm.h).
 _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
             "min": 6, "max": 7, "texto": 8, "numero": 9, "es_numero": 10,
-            "longitud": 11, "contiene": 12, "minusculas": 13}
+            "longitud": 11, "contiene": 12, "minusculas": 13, "agregar": 14,
+            "quitar": 15, "claves": 16, "ordenar": 17, "unir": 18,
+            "dividir": 19, "trozo": 20, "copiar": 21, "obtener": 22}
+_ITERABLE = 23  # nativa: la lista que recorre `para x en coleccion`
+# Elementos de un literal que pasan por la pila (256 huecos); los demas se
+# anaden uno a uno a la coleccion ya creada.
+_LITERAL_ON_STACK = 16
 _RECALLS = {"recuperar": "MEM_RECALL", "recuperar_texto": "MEM_RECALL_TEXT",
             "recuperar_similar": "MEM_RECALL_SIMILAR"}
 _VM_LOCALS = 32  # VM_LOCALS_PER_FRAME; cada `para` anidado usa dos
@@ -400,6 +406,12 @@ def _emit_expr_code(lines, expr):
     if expr.op == "local":
         lines.append(f"LOAD {expr.slot}")
         return
+    if expr.op == "lista":
+        _emit_list(lines, expr.args)
+        return
+    if expr.op == "diccionario":
+        _emit_dict(lines, expr.args)
+        return
     if expr.op in ("y", "o"):
         # Cortocircuito (AND/OR de la VM evaluan ambos lados):
         # permite `i < n y spikes(i) > 0`.
@@ -421,6 +433,8 @@ def _emit_expr_code(lines, expr):
         _emit_expr(lines, arg)
     if expr.op == "neg":
         lines.append("NEG")
+    elif expr.op == "indice":
+        lines.append("INDEX")
     elif expr.op == "no":
         lines.append("NOT")
     elif expr.op in _BINARY_OPS:
@@ -436,6 +450,29 @@ def _emit_expr_code(lines, expr):
                       "hay_entrada": "INPUT_READY"}[expr.name])
 
 
+def _emit_list(lines, items):
+    for item in items[:_LITERAL_ON_STACK]:
+        _emit_expr(lines, item)
+    lines.append(f"BUILD_VECTOR {len(items[:_LITERAL_ON_STACK])}")
+    for item in items[_LITERAL_ON_STACK:]:
+        _emit_expr(lines, item)
+        lines.append(f"NATIVE_CALL {_NATIVES['agregar']} 2")
+
+
+def _emit_dict(lines, items):
+    """items: clave, valor, clave, valor..."""
+    first = items[:_LITERAL_ON_STACK]
+    for item in first:
+        _emit_expr(lines, item)
+    lines.append(f"BUILD_DICT {len(first) // 2}")
+    for i in range(len(first), len(items), 2):
+        lines.append("DUP")
+        _emit_expr(lines, items[i])
+        _emit_expr(lines, items[i + 1])
+        lines.append("SET_INDEX")
+        lines.append("POP")
+
+
 def _emit_store(lines, stmt):
     """Guarda el tope de la pila en la variable de la sentencia."""
     if stmt.slot is None:
@@ -444,13 +481,45 @@ def _emit_store(lines, stmt):
         lines.append(f"STORE {stmt.slot}")
 
 
+def _for_slots(free):
+    if free + 1 >= _VM_LOCALS:
+        raise ValueError(
+            f"VM: demasiados `para` anidados (maximo {_VM_LOCALS // 2})")
+    return free, free + 1
+
+
+def _emit_for_each(lines, stmt, free):
+    """`para x en coleccion`: la longitud se mira en cada vuelta, asi que se
+    recorren tambien los elementos agregados dentro del bloque."""
+    i, items = _for_slots(free)
+    _emit_expr(lines, stmt.value)
+    lines.append(f"NATIVE_CALL {_ITERABLE} 1")
+    lines.append(f"STORE {items}")
+    lines.append("PUSH_CONST 0.0")
+    lines.append(f"STORE {i}")
+    start = len(lines)
+    lines.append(f"LOAD {i}")
+    lines.append(f"LOAD {items}")
+    lines.append("COLLECTION_LEN")
+    lines.append("LT")
+    end = _jump(lines, "JUMP_IF_FALSE")
+    lines.append(f"LOAD {items}")
+    lines.append(f"LOAD {i}")
+    lines.append("INDEX")
+    _emit_store(lines, stmt)
+    _emit_body(lines, stmt.block, free + 2)
+    lines.append(f"LOAD {i}")
+    lines.append("PUSH_CONST 1.0")
+    lines.append("ADD")
+    lines.append(f"STORE {i}")
+    lines.append(f"JUMP {start}")
+    _land(lines, end)
+
+
 def _emit_for(lines, stmt, free):
     """`para`: contador y fin viven en locales propios, asi que reasignar
     la variable dentro del bloque no altera las vueltas."""
-    i, stop = free, free + 1
-    if stop >= _VM_LOCALS:
-        raise ValueError(
-            f"VM: demasiados `para` anidados (maximo {_VM_LOCALS // 2})")
+    i, stop = _for_slots(free)
     _emit_expr(lines, stmt.value)
     _emit_expr(lines, stmt.value2)
     lines.append(f"STORE {stop}")
@@ -552,6 +621,13 @@ def _emit_statement(lines, stmt, free):
     elif kind == "asignar":
         _emit_expr(lines, stmt.value)
         _emit_store(lines, stmt)
+    elif kind == "asignar_indice":
+        container, index = stmt.target.args
+        _emit_expr(lines, container)
+        _emit_expr(lines, index)
+        _emit_expr(lines, stmt.value)
+        lines.append("SET_INDEX")
+        lines.append("POP")
     elif kind == "expresion":
         _emit_expr(lines, stmt.value)
         lines.append("POP")
@@ -582,6 +658,8 @@ def _emit_statement(lines, stmt, free):
         _land(lines, end)
     elif kind == "para":
         _emit_for(lines, stmt, free)
+    elif kind == "para_en":
+        _emit_for_each(lines, stmt, free)
     else:  # pragma: no cover - el parser solo produce estos kinds
         raise ValueError(f"VM: sentencia no soportada: {kind}")
 

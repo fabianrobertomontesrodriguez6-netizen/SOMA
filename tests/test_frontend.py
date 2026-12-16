@@ -1021,9 +1021,7 @@ imprimir(f(1))""", [82])
         self.assertEqual(r.stdout.split(), ["300.879", "60"])
 
 
-class TestTexts(TestBodyControlBase):
-    """Textos como valores (via VM)."""
-
+class TestTextBase(TestBodyControlBase):
     def assertOutput(self, body, lines, stdin="", db=False):
         r = self.run_body(body, stdin=stdin, db=db)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1034,6 +1032,10 @@ class TestTexts(TestBodyControlBase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertRegex(r.stderr, r"error VM l\d+:c\d+: ")
         self.assertIn(message, r.stderr)
+
+
+class TestTexts(TestTextBase):
+    """Textos como valores (via VM)."""
 
     def test_print_concat_and_variables(self):
         self.assertOutput("""
@@ -1507,6 +1509,259 @@ imprimir(recuperar_texto("abc"), t)""", ["abc", "ab"], db=True)
                  "Recuerdo esto: mi color favorito es el azul",
                  "Hasta luego."])
 
+
+
+class TestCollections(TestTextBase):
+    """Listas y diccionarios (via VM)."""
+
+    def test_literals_and_printing(self):
+        self.assertOutput(r"""
+imprimir([], {}, [1, 2.5, -3], ["a", "b\"\n\\"], [[1], {"k": [2]}])
+imprimir({"a": 1, 2: "dos", "a": 3}, {1 + 1: 2 * 3})
+l = [
+    1,
+    2,   # con comentario
+]
+imprimir(l, texto(l) + "!", [1234567, 0.1])""", [
+            "[]", "{}", "[1, 2.5, -3]", r'["a", "b\"\n\\"]',
+            '[[1], {"k": [2]}]', '{"a": 3, 2: "dos"}', "{2: 6}", "[1, 2]",
+            "[1, 2]!", "[1234567, 0.1]"])
+
+    def test_long_literals_do_not_fill_the_stack(self):
+        numbers = list(range(700))
+        pairs = ", ".join(f'"k{i}": {i}' for i in numbers)
+        self.assertOutput(f"""
+l = {numbers}
+d = {{{pairs}}}
+imprimir(longitud(l), l[699], longitud(d), d["k699"], d["k8"])
+anidada = {"[" * 60}7{"]" * 60}
+x = anidada
+mientras longitud(texto(x)) > 1 {{ x = x[0] }}
+imprimir(x)""", ["700", "699", "700", "699", "8", "7"])
+
+    def test_indexing(self):
+        self.assertOutput("""
+l = [10, 20, 30] d = {"a": 1, 5: [7, 8]} i = 1
+imprimir(l[0], l[-1], l[i + 1], l[i -1], d["a"], d[5][1], "ñandú"[0],
+         "ñandú"[-1], [4, 5][1], dividir("x y")[1])
+l[0] = "x" l[-1] = l[1] + 1 l[longitud(l)] = 4
+d["b"] = 2 d[5][0] = {} d[5][0]["z"] = 9
+imprimir(l, d)""", ["10", "30", "30", "10", "1", "8", "ñ", "ú", "5", "y",
+                     '["x", 20, 21, 4]', '{"a": 1, 5: [{"z": 9}, 8], "b": 2}'])
+
+    def test_collections_are_shared_not_copied(self):
+        self.assertOutput("""
+a = [1] b = a c = copiar(a) agregar(b, 2)
+imprimir(a, c, a == b, a == c)
+fn anade(l, x) { agregar(l, x) }
+fn cambia(l) { l = [0] retorna l }
+anade(a, 3) imprimir(a, cambia(a), a)
+registro = {}
+fn anota(k) { registro[k] = obtener(registro, k, 0) + 1 }
+anota("x") anota("x") imprimir(registro)
+d = {"a": [1]} e = copiar(d) e["b"] = 2 agregar(e["a"], 2)
+imprimir(d, e)""", ["[1, 2]", "[1]", "1", "0", "[1, 2, 3]", "[0]",
+                    "[1, 2, 3]", '{"x": 2}', '{"a": [1, 2]}',
+                    '{"a": [1, 2], "b": 2}'])
+
+    def test_functions(self):
+        self.assertOutput("""
+l = [3, 1, 2]
+imprimir(ordenar(l), l, ordenar(["b", "a", "B"]), ordenar([]))
+imprimir(quitar(l, 0), quitar(l, -1), l, agregar(l, "z"))
+d = {"a": 1, "b": 2, "c": 3}
+imprimir(quitar(d, "a"), claves(d), obtener(d, "a", "no"), d["c"])
+imprimir(contiene(l, "z"), contiene(l, 9), contiene(d, "b"),
+         contiene(d, "a"), contiene([[1, 2]], [1, 2]))
+imprimir(unir(["a", "b"], ", "), unir([], "x"), unir(["solo"], "x"))
+imprimir(dividir("  a  b\tc "), dividir("a,,b,", ","), dividir("", ","),
+         dividir(""), dividir("uno--dos", "--"))
+imprimir(unir(dividir("gato y gato", "gato"), "perro"))
+imprimir([1] + [2, 3], [] + [], longitud({"a": 1}), es_numero([1]))""", [
+            "[1, 2, 3]", "[3, 1, 2]", '["B", "a", "b"]', "[]",
+            "3", "2", "[1]", '[1, "z"]',
+            "1", '["b", "c"]', "no", "3", "1", "0", "1", "0", "1",
+            "a, b", "", "solo", '["a", "b", "c"]', '["a", "", "b", ""]',
+            '[""]', "[]", '["uno", "dos"]', "perro y perro",
+            "[1, 2, 3]", "[]", "1", "0"])
+
+    def test_slices(self):
+        self.assertOutput("""
+l = [0, 1, 2, 3]
+imprimir(trozo(l, 1), trozo(l, 1, 3), trozo(l, -2), trozo(l, 0, -1),
+         trozo(l, 3, 1), trozo(l, -99, 99), trozo(l, 9))
+imprimir(trozo("ñandú", 1), trozo("ñandú", 0, 1), trozo("ñandú", -2, -1),
+         "[" + trozo("abc", 5) + "]")
+c = trozo(l, 0) c[0] = 9 imprimir(l[0])""", [
+            "[1, 2, 3]", "[1, 2]", "[2, 3]", "[0, 1, 2]", "[]",
+            "[0, 1, 2, 3]", "[]", "andú", "ñ", "d", "[]", "0"])
+
+    def test_equality_and_truth(self):
+        cases = {
+            "[1, [2]] == [1, [2]]": 1, "[1] == [2]": 0, "[1] != [1, 2]": 1,
+            '{"a": 1, "b": 2} == {"b": 2, "a": 1}': 1, "[] == {}": 0,
+            '{"a": 1} == {"b": 1}': 0, "[1] == 1": 0, '[""] == ""': 0,
+            '["1"] == [1]': 0, "no []": 1, "no [0]": 0, "{} o 0": 0,
+            "[1] y {1: 1}": 1, "[0 * -1] == [0]": 1,
+        }
+        self.assertOutput("\n".join(f"imprimir({e})" for e in cases),
+                          [str(v) for v in cases.values()])
+
+    def test_for_each(self):
+        self.assertOutput("""
+para x en [1, "a", [2]] { imprimir(x) }
+para k en {"u": 1, 2: 3} { imprimir(k) }
+para c en "añ" { imprimir(c) }
+para x en [] { imprimir("nunca") }
+l = [1, 2]
+para x en l { si x < 4 { agregar(l, x + 2) } l2 = x x = 0 }
+imprimir(l, l2)
+d = {"a": 1, "b": 2}
+para k en d { quitar(d, k) } imprimir(d)
+fn suma(l) { t = 0 para x en l { para z en x { t = t + z } } retorna t }
+imprimir(suma([[1, 2], [3]]))
+para i en rango(2) { para x en [i] { imprimir(x) } }""", [
+            "1", "a", "[2]", "u", "2", "a", "ñ", "[1, 2, 3, 4, 5]", "5",
+            "{}", "6", "0", "1"])
+
+    def test_dictionary_keys(self):
+        self.assertOutput("""
+d = {} d[1] = "n" d["1"] = "t" d[0] = "cero" d[-0] = "menos" d[1.5] = 1
+imprimir(d, longitud(d))
+g = {}
+para i en rango(3000) { g["k" + texto(i)] = i g[i] = -i }
+para i en rango(0, 3000, 2) { quitar(g, i) }
+mal = 0
+para i en rango(3000) {
+    si g["k" + texto(i)] != i { mal = mal + 1 }
+    si contiene(g, i) != i % 2 { mal = mal + 1 }
+}
+imprimir(mal, longitud(g), claves(g)[0], claves(g)[-1])""", [
+            '{1: "n", "1": "t", 0: "menos", 1.5: 1}', "4", "0", "4500",
+            "k0", "2999"])
+
+    def test_cycles(self):
+        self.assertOutput("""
+l = [1] agregar(l, l) d = {} d["yo"] = d
+imprimir(longitud(l), l[1][1][0], contiene(texto(l), "..."), l == l)
+imprimir(longitud(d["yo"]["yo"]))
+fn basura() { a = [] b = [a] agregar(a, b) agregar(a, "relleno") }
+para i en rango(20000) { basura() }
+imprimir(l[1][0])""", ["2", "1", "1", "1", "1", "1"])
+        self.assertFails("a = [] agregar(a, a) b = [] agregar(b, b)\n"
+                         "imprimir(a == b)", "demasiado anidadas")
+
+    def test_exponential_structures_are_bounded(self):
+        build = "l = [1, 1] para i en rango(60) { l = [l, l] }\n"
+        self.assertOutput(build + "imprimir(longitud(l))", ["2"])
+        self.assertFails(build + "imprimir(l)", "demasiado larga")
+        self.assertFails(build + "a = l\n" + build + "imprimir(a == l)",
+                         "demasiado grandes")
+
+    def test_garbage_is_collected(self):
+        # Sin recolector pasaria de 64 MiB; lo alcanzable se conserva.
+        self.assertOutput("""
+vivo = {"a": [1, ["hondo"]], "b": "texto" + "!"}
+para i en rango(30000) {
+    t = [] para j en rango(20) { agregar(t, [texto(j)]) }
+}
+d = {} para i en rango(100) { d[texto(i)] = [i] }
+para i en rango(60000) { d[texto(i % 100)] = ["nuevo" + texto(i)] }
+imprimir(vivo, longitud(d), d["99"])""", [
+            '{"a": [1, ["hondo"]], "b": "texto!"}', "100", '["nuevo59999"]'])
+        self.assertFails("l = [1] mientras 1 { l = l + l }", "64 MiB")
+        self.assertFails("l = [] mientras 1 { agregar(l, [1]) }", "64 MiB")
+
+    def test_runtime_errors(self):
+        cases = {
+            "[1][1]": "indice fuera de rango",
+            "[1][-2]": "indice fuera de rango",
+            "[][0]": "indice fuera de rango",
+            "[1][0.5]": "numero entero", '[1]["a"]': "numero entero",
+            '"abc"[3]': "indice fuera de rango",
+            '{"a": 1}["b"]': "clave no encontrada",
+            "{}[[1]]": "una clave debe ser", "{[1]: 2}": "una clave debe ser",
+            "(1 + 1)[0]": "solo se puede indexar",
+            "[1] + 1": "usa agregar", '[1] + "a"': "usa agregar",
+            "{} + {}": "usa agregar", "[1] - [1]": "se esperaba un numero",
+            "[1] < [2]": "no se puede ordenar", "-[1]": "se esperaba un numero",
+            "numero([1])": "no es un numero", "spikes([0])": "un numero",
+            "minusculas([1])": "se esperaba un texto",
+            "longitud(5)": "se esperaba un texto",
+            "agregar({}, 1)": "necesita una lista",
+            "agregar(1, 1)": "necesita una lista",
+            "quitar([], 0)": "indice fuera de rango",
+            'quitar({}, "a")': "clave no encontrada",
+            "quitar(1, 0)": "quitar necesita",
+            "claves([1])": "necesita un diccionario",
+            'ordenar([1, "a"])': "solo de numeros", "ordenar([[1]])": "solo de",
+            'unir([1], ",")': "lista de textos", 'unir("a", ",")': "unir",
+            'dividir("a", "")': "no puede estar vacio",
+            "dividir([1])": "necesita un texto",
+            "trozo({}, 1)": "una lista o un texto",
+            'trozo([1], "a")': "numeros enteros",
+            "copiar(1)": "copiar necesita",
+            "obtener([1], 0, 0)": "necesita un diccionario",
+            "contiene(1, [1])": "contiene necesita",
+            "recuperar([1])": "se esperaba un texto",
+        }
+        for expr, message in cases.items():
+            with self.subTest(expr=expr):
+                self.assertFails(f"imprimir({expr})", message)
+        for stmt, message in {
+            "l = [1] l[2] = 0": "indice fuera de rango",
+            't = "abc" t[0] = "x"': "no se puede modificar",
+            "n = 5 n[0] = 1": "solo se puede asignar",
+            "para x en 5 + 0 { }": "para necesita",
+            "pensar [1]": "se esperaba un numero",
+            "recordar [1]": "se esperaba un texto",
+        }.items():
+            with self.subTest(stmt=stmt):
+                self.assertFails(stmt, message)
+
+    def test_syntax_errors(self):
+        for body, message in {
+            "x = [1, 2": "falta ']'", "x = [1 2]": "se esperaba ']' o ','",
+            "x = [,]": "expresion", "x = {1: 2": "falta '}'",
+            "x = {1}": "':' tras la clave", "x = {1: }": "expresion",
+            "x = [1][": "expresion", "x = [1] x[0": "falta ']'",
+            "x = [1] x[0]": "se esperaba '='",
+            "x = [1] x[0] + 1": "se esperaba '='",
+            "x[0] = 1": "variable no definida",
+            "x = [[1]\n[2]]": "se esperaba ']' o ','",
+            "fn f(l = []) { }": "debe ser una constante",
+            "fn f() { l[0] = 1 }": "variable no definida",
+            "fn unir(a) { }": "nombre de funcion no valido",
+            "x = trozo([1])": "espera de 2 a 3",
+            "para x en { }": "se esperaba '{'",
+        }.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
+
+    def test_names_and_annotations(self):
+        self.assertOutput("""
+fn total(datos: lista, pesos: diccionario) {
+    claves = 0 para x en datos { claves = claves + x * pesos[x] }
+    retorna claves
+}
+trozo = [1, 2] imprimir(total(trozo, {1: 10, 2: 20}), trozo(trozo, 1))""",
+                          ["50", "[2]"])
+
+    def test_c_path_rejects_lists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "l.soma"
+            src.write_text("neuron LIF { }\nx = [1]\n")
+            r, _ = run_soma_cli("run", str(src))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("vmrun", r.stdout + r.stderr)
+
+    def test_demo(self):
+        r, _ = run_soma_cli("vmrun", str(EXAMPLES / "vm_listas_demo.soma"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "100 pA: 0 spikes", "150 pA: 0 spikes", "200 pA: 15 spikes",
+            "250 pA: 22 spikes", "300 pA: 29 spikes",
+            "Responde a partir de 200 pA", "[200, 250, 300]"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

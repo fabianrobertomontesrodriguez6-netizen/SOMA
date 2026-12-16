@@ -1,0 +1,27 @@
+# Curva de respuesta: estimula a una neurona con varias corrientes, guarda
+# los spikes de cada una en un diccionario y busca el umbral.
+# Ejecutar: soma vmrun examples/vm_listas_demo.soma
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+fn spikes_con(corriente) {
+    antes = spikes(0)
+    excitar 0 con corriente
+    pensar 5000
+    excitar 0 con -corriente
+    pensar 1000
+    retorna spikes(0) - antes
+}
+
+respuesta = {}
+para corriente en [100, 300, 200, 150, 250] {
+    respuesta[corriente] = spikes_con(corriente)
+}
+
+activas = []
+para corriente en ordenar(claves(respuesta)) {
+    n = respuesta[corriente]
+    imprimir(texto(corriente) + " pA: " + texto(n) + " spikes")
+    si n > 0 { agregar(activas, corriente) }
+}
+imprimir("Responde a partir de " + texto(activas[0]) + " pA", activas)

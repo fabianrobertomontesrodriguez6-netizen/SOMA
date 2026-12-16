@@ -55,7 +55,9 @@ class Launch:
 class Expr:
     """Expresion del cuerpo (las constantes numericas sueltas son float).
 
-    op: texto (constante, en text) | var (global, name) | local (name, slot) | neg | no | llamada (name) | y | o |
+    op: texto (constante, en text) | var (global, name) | local (name, slot) |
+        lista (elementos) | diccionario (clave, valor, clave...) |
+        indice (coleccion, indice) | neg | no | llamada (name) | y | o |
         + - * / % ** == != < <= > >=
     En llamada, `user` distingue las `fn` del programa de las internas.
     """
@@ -75,23 +77,27 @@ class BodyStatement:
     kind: pensar|excitar|spikes|recordar|recuperar|recuperar_hibrido|
           olvidar|consolidar|replay|guardar|cargar|abrir_sesion|
           cerrar_sesion|en_transaccion|ejecutar|
-          asignar|si|mientras|para|imprimir|retorna|expresion
+          asignar|asignar_indice|si|mientras|para|para_en|imprimir|
+          retorna|expresion
     text: texto de recordar/recuperar* (str si es constante, Expr si no),
           cadena literal (guardar/cargar/abrir_sesion/ejecutar) o nombre de
-          variable (asignar/para)
+          variable (asignar/para/para_en)
+    target: en asignar_indice, la Expr `indice` que se modifica
     value: valor principal (pasos, indice, cantidad, saliencia, id, condicion,
-           inicio de para); float si es constante, Expr si no
+           inicio de para, coleccion de para_en); float si es constante,
+           Expr si no
     value2: valor secundario (cantidad en excitar, limite en recuperar,
             fin de para)
     step: paso de para (constante distinta de 0)
     args: expresiones de imprimir
-    block: sentencias hijas (en_transaccion/si/mientras/para)
+    block: sentencias hijas (en_transaccion/si/mientras/para*)
     orelse: sentencias de la rama sino
-    slot: hueco local de la variable (asignar/para dentro de fn); None=global
+    slot: hueco local de la variable (asignar/para* dentro de fn); None=global
     tipo: tipo de engrama (solo recordar: episodica/semantica/...)
     """
     kind: str
     text: Any = None
+    target: Optional[Expr] = None
     value: Any = None
     value2: Any = None
     step: float = 1.0

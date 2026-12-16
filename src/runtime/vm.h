@@ -13,11 +13,13 @@ extern "C" {
  * conjunto de neuronas LIF propias (sin sinapsis en esta fase) y persiste
  * engramas (texto + score) en SQLite via MEM_STORE / MEM_RECALL.
  *
- * Valores: cada hueco de la pila, local o global guarda un numero o un
- * texto. Aceptan ambos POP, DUP, SWAP, LOAD/STORE, LOAD/STORE_GLOBAL,
- * PRINT, ADD (une dos textos), EQ..GE (los textos, byte a byte; un texto
- * y un numero nunca son iguales) y JUMP_IF_FALSE/NOT/AND/OR (el texto
- * vacio es falso). El resto solo acepta numeros y falla con un texto.
+ * Valores: cada hueco de la pila, local o global guarda un numero, un
+ * texto o una referencia a una lista o un diccionario (copiar el valor no
+ * copia la coleccion). Aceptan todos POP, DUP, SWAP, LOAD/STORE,
+ * LOAD/STORE_GLOBAL, PRINT, ADD (une dos textos o dos listas), EQ/NE (por
+ * contenido; valores de distinto tipo nunca son iguales), LT..GE (solo dos
+ * numeros o dos textos, estos byte a byte) y JUMP_IF_FALSE/NOT/AND/OR (lo
+ * vacio es falso). El resto solo acepta numeros y falla con lo demas.
  *
  * Semántica de la pila (los ops consumen desde el tope):
  *   PUSH_TEXT "txt"  -> push(texto); admite \n \t \r \" \\
@@ -105,14 +107,17 @@ extern "C" {
  *   MOD/NEG/POW       -> aritmetica ampliada (MOD por 0: error)
  *   EQ/NE/LT/LE/GT/GE -> pop b, pop a; push(1.0 si a cmp b, 0.0 si no)
  *   AND/OR/NOT        -> logica (valores != 0 son verdaderos)
- *   BUILD_VECTOR n    -> pop n valores; push(id de vector nuevo)
- *   BUILD_DICT p      -> pop p pares clave,valor; push(id de dict)
- *   INDEX             -> pop indice/clave, pop id; push(elemento)
- *                        (dict sin clave o indice fuera de rango: error)
- *   SET_INDEX         -> pop valor, pop indice/clave, pop id;
- *                        push(1.0) (en vector admite indice == len:
- *                        anade al final)
- *   COLLECTION_LEN    -> pop id; push(longitud)
+ *   BUILD_VECTOR n    -> pop n valores; push(lista nueva)
+ *   BUILD_DICT p      -> pop p pares clave,valor; push(diccionario); las
+ *                        claves son numeros o textos
+ *   INDEX             -> pop indice/clave, pop coleccion o texto;
+ *                        push(elemento o caracter). Un indice negativo
+ *                        cuenta desde el final; sin clave o fuera de
+ *                        rango: error
+ *   SET_INDEX         -> pop valor, pop indice/clave, pop coleccion;
+ *                        push(1.0) (en una lista admite indice ==
+ *                        longitud: anade al final)
+ *   COLLECTION_LEN    -> pop coleccion; push(longitud)
  *   STORE_GLOBAL "n"  -> pop valor; guarda en global n
  *   LOAD_GLOBAL "n"   -> push(global n; error si no existe)
  *   VOLTAGE           -> pop indice; push(voltaje actual de la neurona)
@@ -144,7 +149,12 @@ extern "C" {
  *                        3 exp, 4 log, 5 abs, 6 min, 7 max; sobre
  *                        textos: 8 texto(x), 9 numero(t), 10 es_numero(t),
  *                        11 longitud(t), 12 contiene(donde, que),
- *                        13 minusculas(t))
+ *                        13 minusculas(t); sobre colecciones:
+ *                        14 agregar(l, x), 15 quitar(c, i), 16 claves(d),
+ *                        17 ordenar(l), 18 unir(l, sep),
+ *                        19 dividir(t [, sep]), 20 trozo(x, ini [, fin]),
+ *                        21 copiar(c), 22 obtener(d, clave, si_falta),
+ *                        23 lista que recorre `para x en c`)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)
@@ -312,7 +322,7 @@ int vm_registry_info(Vm *vm, const char *brain, VmRegistryInfo *out);
 /* Ejecuta hasta HALT o fin del programa. 0 ok, -1 error (vm_error). */
 int vm_run(Vm *vm, const VmInstr *code, size_t len);
 /* Último valor de la pila sin consumirlo. 0 ok, -1 si está vacía o el
- * tope es un texto. */
+ * tope no es un número. */
 int vm_stack_top(const Vm *vm, double *out);
 /* Como vm_stack_top si el tope es un texto; NULL si no lo es. Valido hasta
  * la siguiente llamada a la VM. */
