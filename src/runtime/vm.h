@@ -8,10 +8,12 @@ extern "C" {
 #endif
 
 /*
- * VM de pila mínima (prototipo de la arquitectura de la TESIS, §4.7/§5.2):
- * ejecuta instrucciones con operandos numéricos y de texto, mantiene un
- * conjunto de neuronas LIF propias (sin sinapsis en esta fase) y persiste
- * engramas (texto + score) en SQLite via MEM_STORE / MEM_RECALL.
+ * VM de pila (arquitectura de la TESIS, §4.7/§5.2): ejecuta instrucciones
+ * con operandos numericos y de texto, simula su propia red (cinco modelos
+ * de neurona, sinapsis de todos los tipos, plasticidad, recompensa y
+ * crecimiento) y persiste memoria, snapshots, sesiones y scripts en SQLite.
+ * El frontend compila los .soma a su ensamblador (src/soma/vm_codegen.py);
+ * explicacion completa en la documentacion (SOMA_VM_explicada.md).
  *
  * Valores: cada hueco de la pila, local o global guarda un numero, un
  * texto o una referencia a una lista o un diccionario (copiar el valor no
@@ -40,7 +42,7 @@ extern "C" {
  *   ADD/SUB/MUL/DIV  -> pop b, pop a, push(a op b)   (DIV por 0: error)
  *   NEW_NEURON       -> pop i_ext, crea LIF, push(indice)
  *   EXCITE           -> pop cantidad, pop indice, neuronas[idx].i_ext += cantidad
- *   TICK             -> pop n pasos (dt=0.1 ms), integra todas las neuronas
+ *   TICK             -> pop n pasos de dt (0.1 ms salvo SET_DT), integra la red
  *   SPIKES           -> pop indice, push(conteo de spikes de esa neurona)
  *   NEW_SYNAPSE      -> pop retardo, pop conductancia, pop post, pop pre;
  *                       crea sinapsis chemical (tau 0.5/5) pre->post con
@@ -66,7 +68,7 @@ extern "C" {
  *   MEM_LIST "txt" k -> imprime hasta k scores (mas recientes primero)
  *                       y push(conteo impreso)   [num = k]
  *   MEM_RECALL_HYBRID "txt" k -> como MEM_LIST pero ordena por score
- *                       hibrido (0.7*coseno de embeddings + 0.3*hit
+ *                       hibrido (0.7*(coseno+1)/2 de embeddings + 0.3*hit
  *                       textual) y loguea cada recuperacion [num = k]
  *   MEM_REPLAY       -> refuerza (+0.05 por recuperacion, tope 1.0) los
  *                       engramas presentes en el log de recalls;
@@ -75,7 +77,8 @@ extern "C" {
  *                        nombre de cuerpo b (sustituye snapshot previo)
  *   SNAPSHOT_LOAD "b" -> reemplaza neuronas/sinapsis por el snapshot b
  *                        (error si no existe; pendientes no se persisten)
- *   SESSION_OPEN "b" -> abre sesion sobre el cuerpo b (version+1)
+ *   SESSION_OPEN "b" -> abre sesion sobre el cuerpo b (conflicto si ya
+ *                       tiene una abierta; la version sube en TX_COMMIT)
  *   SESSION_CLOSE    -> cierra (rollback si hay tx abierta) y marca fin
  *   TX_BEGIN/COMMIT/ROLLBACK -> transaccion SQLite de la sesion VM
  *   NEW_NEURON_PARAMS -> pop r_m, pop v_reset, pop v_thresh, pop v_rest,
@@ -94,6 +97,12 @@ extern "C" {
  *                        sinapsis para que sus decaimientos usen ese dt)
  *   NEW_NEURON_ADEX   -> pop b,a,tau_w,delta_t,r_m,v_reset,v_thresh,
  *                        v_rest,tau_m,i_ext; crea AdEx (push indice)
+ *   NEW_SYNAPSE_GAP   -> pop conductancia, pop post, pop pre; sinapsis
+ *                        electrica (instantanea y bidireccional)
+ *   NEW_SYNAPSE_NMDA_REV -> pop reversal, pop decay, pop rise, pop retardo,
+ *                        pop conductancia, pop post, pop pre; quimica con
+ *                        bloqueo de Mg2+ (NMDA)
+ *   SET_DOPAMINE      -> pop factor; escala el STDP pairwise
  *   NEW_NEURON_HH     -> pop i_ext (uA/cm2); crea Hodgkin-Huxley
  *   NEW_NEURON_MULTI2 -> pop g_c,r_d,v_rest_d,tau_d,r_m,v_reset,
  *                        v_thresh,v_rest,tau_m,i_dend,i_soma; crea el
@@ -141,7 +150,8 @@ extern "C" {
  *                        3 i_dend); push(1.0). Sin soporte en el
  *                        modelo: error.
  *   INPUT             -> lee una linea de stdin y push su numero
- *                        (EOF o linea no numerica: error)
+ *                        (EOF o linea que no empieza por un numero:
+ *                        error; como strtod, "12abc" lee 12)
  *   ACT               -> pop valor, pop indice; fija base_ext[idx]
  *                        = valor (a diferencia de EXCITE, que suma);
  *                        push(1.0)
@@ -169,7 +179,9 @@ extern "C" {
  *                        38 plasticidad(c), 39 fijar_plasticidad(c, f),
  *                        40 calibrar(neurona): ver vm_calibrate,
  *                        41 aprender_caso(casos, entradas, salidas, r
- *                        [, nS]): ver vm_learn_case)
+ *                        [, nS]): ver vm_learn_case;
+ *                        42 parecido(a, b): relacion de dos palabras
+ *                        segun el lexico, 0..1: ver vm_native_similar)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)

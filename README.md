@@ -21,7 +21,10 @@ Python y el runtime en C11. Un programa `.soma` se puede ejecutar por dos vías:
 El plan completo y las notas de diseño están en
 [`NOTAS_COMPLETAS.md`](NOTAS_COMPLETAS.md). La guía de uso del lenguaje
 (sintaxis, modelos, sinapsis, redes, cuerpo, CLI y VM, con ejemplos) está en
-[`docs/LENGUAJE.md`](docs/LENGUAJE.md).
+[`docs/LENGUAJE.md`](docs/LENGUAJE.md). Cómo funciona la VM por dentro, de
+principio a fin y pensado para quien vaya a continuar el proyecto, está en
+[`SOMA_VM_explicada.md`](https://github.com/fabianrobertomontesrodriguez6-netizen/INFORMES-DOCUMENTACION/blob/documentacion-soma/SOMA/SOMA_VM_explicada.md)
+(repo de documentación).
 
 ## Estado actual
 

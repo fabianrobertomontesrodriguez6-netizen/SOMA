@@ -109,7 +109,7 @@ class Parser:
         "recompensar": 1, "neuronas": 0, "conexiones": 0,
         "crear_neurona": (0, 1), "desconectar": 1, "podar": 1, "brotar": 4,
         "plasticidad": 1, "fijar_plasticidad": 2, "calibrar": 1,
-        "aprender_caso": (4, 5),
+        "aprender_caso": (4, 5), "parecido": (2, 2),
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 
@@ -176,6 +176,7 @@ class Parser:
             # Saltarlo en silencio convertiria una errata en otro programa
             # (p. ej. `mientra c { ... }` ejecutaria el bloque una vez).
             else:
+                self._reject_reserved_assignment()
                 raise SyntaxError(
                     f"sentencia o declaracion desconocida: {tok.value}",
                     tok.line, tok.column)
@@ -750,6 +751,15 @@ class Parser:
         self._consume("IDENT")
         return tok.value
 
+    def _reject_reserved_assignment(self):
+        """`s = 1`: la unidad (o palabra reservada) no llega como nombre y
+        el error generico no dice por que; este si."""
+        tok, nxt = self._peek(), self._peek_at(1)
+        if tok is not None and nxt is not None and nxt.type == "EQ":
+            raise SyntaxError(
+                f"nombre de variable no valido (reservado): {tok.value}",
+                tok.line, tok.column)
+
     def _at_body_statement(self):
         tok = self._peek()
         if tok is None or tok.type != "IDENT":
@@ -764,6 +774,7 @@ class Parser:
         block = []
         while self._peek() and self._peek().type != "RBRACE":
             if not self._at_body_statement():
+                self._reject_reserved_assignment()
                 tok = self._peek()
                 raise SyntaxError(
                     f"Sentencia no valida dentro de {owner}: {tok.value}",

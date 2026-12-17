@@ -766,6 +766,10 @@ imprimir(recuperar("nada"))""", [0.7, -1], stdin="7\n")
         self.assertRejected("x = x + 1", "variable no definida: x")
         self.assertRejected("si = 3", "expresion")
         self.assertRejected("var limite = 3", "reservado")
+        # Una unidad no es un nombre: antes decia «sentencia no valida».
+        self.assertRejected("s = 1", "reservado): s")
+        self.assertRejected("si 1 { ms = 2 }", "reservado): ms")
+        self.assertRejected("fn f() { s = 1 retorna 1 }", "reservado): s")
         self.assertRejected("imprimir(foo(1))", "funcion desconocida: foo")
         self.assertRejected("imprimir(min(1))", "min espera 2")
         self.assertRejected("para i en rango(0, 5, 0) { }", "paso de rango")
@@ -1301,6 +1305,21 @@ recuperar "ÑANDÚ" limite = 5""",
                   "¿cómo te llamas?": "me llamo Ana",
                   "¿dónde trabajabas?": "trabajo en un banco",
                   "¿y el barco?": ""})
+
+    def test_parecido_relates_two_words(self):
+        self.assertOutput(
+            'imprimir(parecido("coche", "automóvil"), parecido("coche", '
+            '"coches"), parecido("libro", "libre"), parecido("perro", "gato"),'
+            ' parecido("Hola", "hola"), parecido("rojo", "el auto rojo"))',
+            ["0.6", "0.9", "0", "0", "1", "1"])
+        # La tilde diacritica hace otra palabra: «cómo» no es «como» de comer.
+        self.assertOutput(
+            'imprimir(parecido("Cómo", "cómo"), parecido("cómo", "comes"), '
+            'parecido("té", "te"), parecido("como", "comes"))',
+            ["1", "0", "0", "0.9"])
+        self.assertFails('imprimir(parecido("a", 3))', "texto")
+        with self.assertRaises(Exception):
+            parse_soma(TestBodyControlBase.HEAD + 'imprimir(parecido("a"))')
 
     def test_similar_recall_prefers_exact_over_synonym(self):
         self.ask(["mi automóvil es azul", "mi coche es rojo",
@@ -2246,6 +2265,43 @@ class TestLearningDialogue(unittest.TestCase):
             self.assertEqual(out[0], "Sigo donde lo dejamos: 3 palabras.")
             self.assertEqual([out[2], out[4], out[5]],
                              ["buenos días", "¡ey!", "muy bien"])
+
+    def test_synonyms_word_order_and_memory(self):
+        demo = str(EXAMPLES / "vm_dialogo_aprende_demo.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_ord_") as tmp:
+            def talk(*lines):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "d.db")], capture_output=True, text=True,
+                    input="\n".join(lines) + "\n", cwd=ROOT, timeout=300)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                return r.stdout.splitlines()
+
+            out = talk("coche rojo", "no: red car", "perro muerde hombre",
+                       "no: normal", "hombre muerde perro", "no: noticia",
+                       "automóvil rojo", "perro muerde hombre",
+                       "hombre muerde perro", "adios")
+            # Sinonimo nunca enseñado y las mismas palabras en otro orden.
+            self.assertEqual(out[-4:-1], ["red car", "normal", "noticia"])
+            # Otro dia sigue distinguiendo el orden.
+            out = talk("hombre muerde perro", "perro muerde hombre", "adios")
+            self.assertEqual(out[0], "Sigo donde lo dejamos: 6 palabras.")
+            self.assertEqual(out[2:4], ["noticia", "normal"])
+
+    def test_deduces_unseen_combinations(self):
+        # La transcripcion de la guia (LENGUAJE.md, «Un dialogo que aprende»).
+        demo = str(EXAMPLES / "vm_dialogo_aprende_demo.soma")
+        r = subprocess.run(
+            [sys.executable, "-m", "src.soma", "vmrun", demo],
+            capture_output=True, text=True, cwd=ROOT, timeout=300,
+            input="\n".join([
+                "perro rojo", "no: red dog", "gato azul", "no: blue cat",
+                "perro azul", "no: blue dog", "gato rojo", "coche rojo",
+                "no: red car", "coche azul", "automóvil rojo", "adios"]) + "\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = [x for x in r.stdout.splitlines() if not x.startswith("Gracias")]
+        self.assertEqual(out[4:9], ["red cat", "red dog", "blue car",
+                                    "red car", "Hasta luego."])
 
     def test_impossible_voltage_is_not_saved(self):
         with tempfile.TemporaryDirectory(prefix="soma_nan_") as tmp:

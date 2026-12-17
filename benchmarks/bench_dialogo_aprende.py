@@ -6,7 +6,7 @@ import tempfile,sys,os,subprocess,random,statistics as st
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0,os.getcwd()); S = tempfile.mkdtemp(prefix="soma_dlg_")
 from src.soma.vm_codegen import soma_vm_text
-open(S+"/dlg.txt","w").write(soma_vm_text(open("examples/vm_dialogo_aprende_demo.soma").read()))
+open(S+"/dlg.txt","w").write(soma_vm_text(open(os.environ.get("DEMO","examples/vm_dialogo_aprende_demo.soma")).read()))
 P=[("hola","buenos días"),("qué tal","muy bien"),("adiós amigo","hasta pronto"),("cómo te llamas","me llamo Soma"),("qué comes","electricidad"),("dónde vives","en tu ordenador"),
 ("te gusta el café","prefiero los spikes"),("te gusta la música","mucho"),("cuéntame un chiste","no sé ninguno"),("hola amigo","hola compañero"),("qué es una neurona","una célula que dispara"),("qué es un spike","un pulso eléctrico"),
 ("cuántos años tienes","acabo de nacer"),("tienes amigos","tú"),("buenas noches","que descanses"),("te gusta el té","ni fu ni fa")]

@@ -5902,6 +5902,76 @@ static int vm_native_stable(Vm *vm, long fn, long argc)
     }
 }
 
+/* Palabras con tilde diacritica: la tilde las hace otra palabra (como/cómo,
+ * te/té) y el lexico, que compara sin tildes, las confundiria con formas de
+ * otra («cómo» pasaria por «como», de comer). */
+static int vm_is_diacritic_word(const char *text)
+{
+    static const char *const words[] = {
+        "qué", "quién", "quiénes", "cuál", "cuáles", "cuánto", "cuánta",
+        "cuántos", "cuántas", "cómo", "dónde", "adónde", "cuándo", "tú",
+        "él", "mí", "sí", "té", "dé", "sé", "más", "aún", "sólo"
+    };
+    char *copy = vm_fold_case(text);
+    if (copy == NULL) return 0;
+    /* sin espacios alrededor */
+    char *start = copy;
+    while (*start == ' ') start++;
+    size_t len = strlen(start);
+    while (len > 0 && start[len - 1] == ' ') start[--len] = '\0';
+    int found = 0;
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        if (strcmp(start, words[i]) == 0) found = 1;
+    }
+    free(copy);
+    return found;
+}
+
+/* parecido(a, b): cuanto se relacionan dos palabras segun el lexico (ver
+ * lex_query_match): 1 iguales, 0.9 la misma en otra forma, 0.7 raiz aparente
+ * de palabras desconocidas, 0.6 sinonimos, 0 nada. Con varias palabras, el
+ * mejor par. Es la misma relacion que usa recuperar_similar, salvo que una
+ * palabra con tilde diacritica solo se parece a si misma. */
+static int vm_native_similar(Vm *vm, long argc)
+{
+    if (argc != 2) {
+        return vm_fail(vm, "parecido necesita dos textos");
+    }
+    const char *a;
+    const char *b;
+    if (vm_pop_text(vm, &b, NULL) != 0 || vm_pop_text(vm, &a, NULL) != 0) {
+        return -1;
+    }
+    if (vm_is_diacritic_word(a) || vm_is_diacritic_word(b)) {
+        char *x = vm_fold_case(a);
+        char *y = vm_fold_case(b);
+        int same = x != NULL && y != NULL && strcmp(x, y) == 0;
+        free(x);
+        free(y);
+        return vm_push(vm, same ? 1.0 : 0.0);
+    }
+    if (vm->lexicon == NULL) vm->lexicon = lex_open();
+    if (vm->lexicon == NULL) return vm_fail(vm, "sin memoria en parecido");
+    LexQuery *lq = lex_query_new(vm->lexicon, a);
+    char *words = lex_normalize(b);
+    if (lq == NULL || words == NULL) {
+        lex_query_free(lq);
+        free(words);
+        return vm_fail(vm, "sin memoria en parecido");
+    }
+    double best = 0.0;
+    const char *p = words;
+    const char *word;
+    size_t len;
+    while (lex_next_word(&p, &word, &len)) {
+        double m = lex_query_match(lq, word, len, NULL);
+        if (m > best) best = m;
+    }
+    lex_query_free(lq);
+    free(words);
+    return vm_push(vm, best);
+}
+
 /* Funciones nativas sobre colecciones (indices 14..23 de NATIVE_CALL). */
 static int vm_native_collection(Vm *vm, long fn, long argc)
 {
@@ -7195,6 +7265,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             if (fn >= 38 && fn <= 41) {
                 if (vm_native_stable(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn == 42) {
+                if (vm_native_similar(vm, argc) != 0) return -1;
                 break;
             }
             if (fn >= 32 && fn <= 37) {

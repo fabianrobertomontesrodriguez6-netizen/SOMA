@@ -323,9 +323,9 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | `replay [limite = K]` | refuerza una muestra de engramas recuperados (+0.05 por recuperación, tope 1.0) | `MEM_REPLAY`, `POP` |
 | `olvidar ID` | borra el engrama ID | `MEM_FORGET_ID`, `POP` |
 | `consolidar` | fusiona duplicados exactos (conserva el más reciente) | `MEM_CONSOLIDATE`, `POP` |
-| `guardar "cuerpo"` | guarda snapshot de red + memoria | `SNAPSHOT_SAVE` |
+| `guardar "cuerpo"` | guarda el snapshot de la red (neuronas, sinapsis, pesos, plasticidad); los recuerdos ya están en la base de datos | `SNAPSHOT_SAVE` |
 | `cargar "cuerpo"` | carga el snapshot | `SNAPSHOT_LOAD` |
-| `abrir_sesion "cuerpo"` | abre sesión (versión+1; conflicto si ya hay una abierta) | `SESSION_OPEN` |
+| `abrir_sesion "cuerpo"` | abre sesión (conflicto si ya hay una abierta; la versión del cuerpo sube al confirmar una transacción) | `SESSION_OPEN` |
 | `cerrar_sesion` | cierra (rollback si hay transacción abierta) | `SESSION_CLOSE` |
 | `ejecutar "script"` | ejecuta un script guardado en sandbox (BD readonly) e imprime su salida | `RUN_SCRIPT`, `POP` |
 | `fn nombre(params) { ... }` | define una función (solo en el nivel superior) | código tras `HALT` |
@@ -377,6 +377,7 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `hay_entrada()` | 1 si queda entrada, 0 si se acabó; espera hasta saberlo |
 | `texto(x)` `numero(t)` `es_numero(x)` | conversiones (ver «Textos») |
 | `longitud(t)` `contiene(donde, que)` `minusculas(t)` | funciones de texto |
+| `parecido(a, b)` | cuánto se relacionan dos palabras según el léxico, de 0 a 1 (ver «Textos») |
 | `trozo(x, inicio, fin)` `dividir(t, sep)` `unir(lista, sep)` | partes de un texto o una lista (ver «Listas y diccionarios») |
 | `agregar` `quitar` `ordenar` `copiar` `claves` `obtener` | funciones de listas y diccionarios |
 | `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
@@ -444,6 +445,15 @@ imprimir(recuperar_texto("nombre="))
     `SOMA_SIMILAR_MIN` según el modelo.
   - El léxico se busca en `SOMA_LEXICO_DIR`, en `../extensions` junto al ejecutable y en
     `./extensions`. Si falta, solo se reconocen plurales y terminaciones parecidas.
+- **Parecido**: `parecido(a, b)` mide con el mismo léxico cuánto se relacionan dos palabras:
+  1 si son la misma (sin mayúsculas ni tildes), 0.9 si es otra forma de la misma
+  (`coche`/`coches`, `llamo`/`llamas`), 0.7 si parecen compartir raíz pero el léxico no las
+  conoce, 0.6 si son sinónimos (`coche`/`automóvil`) y 0 si nada. Con varias palabras da el
+  mejor par. Una palabra con tilde diacrítica (`qué`, `cómo`, `té`, `tú`, `más`...) solo se
+  parece a sí misma: sin la tilde es otra palabra, y «cómo» pasaría por «como», de comer.
+  ```soma
+  si parecido("automóvil", "coche") >= 0.6 { imprimir("significan lo mismo") }
+  ```
 - **Nombres**: las funciones internas pueden ser también variables (`texto = "a"`), porque
   una llamada se distingue por el paréntesis. Una `fn` no puede llamarse como ellas.
 - **Límites de la VM**: 1 MiB por texto y 64 MiB en total; los que ya no se usan se liberan
@@ -628,7 +638,83 @@ para ajustarla:
 
 - **Límites**: conviene que las conexiones directas no pasen de unos 30 nS; con 40 o más, la
   respuesta de las partes se impone y las parejas bajan al 80 % o menos. Aprende cada caso por
-  separado: no deduce la respuesta de una combinación que no ha visto.
+  separado: no deduce la respuesta de una combinación que no ha visto. El diálogo de abajo
+  sí lo hace, porque reparte la respuesta en palabras y aprende de forma contrastiva.
+
+### Un diálogo que aprende
+
+`examples/vm_dialogo_aprende_demo.soma` es un programa completo que aprende a contestar
+conversando. Escribes una frase; si la respuesta no es la buena, se la enseñas con
+`no: respuesta`, y con `bien` la confirmas. `adios` guarda lo aprendido y, con una base de
+datos, sigue otro día donde lo dejó:
+
+```sh
+python3 -m src.soma vmrun examples/vm_dialogo_aprende_demo.soma memoria.db
+```
+
+```
+perro rojo
+No se que decir. Enseñame con no: ...
+no: red dog
+gato azul
+red dog
+no: blue cat
+perro azul
+No se que decir. Enseñame con no: ...
+no: blue dog
+gato rojo
+red cat                      <- nunca se lo han enseñado
+coche rojo
+red dog
+no: red car
+coche azul
+blue car                     <- tampoco
+automóvil rojo
+red car                      <- «automóvil» es sinónimo de «coche»
+```
+
+(Las líneas «Gracias, lo recordare.» tras cada `no:` se han quitado para abreviar.)
+
+Está escrito en Soma con lo que da esta guía, sin funciones especiales. Sus ideas sirven
+para otros programas que aprendan:
+
+- **Una neurona por palabra de la entrada y por palabra de la respuesta en cada
+  posición.** La respuesta se lee posición a posición: gana la neurona con más spikes, y
+  un empate o el marcador de fin la terminan. Como cada palabra se aprende por separado,
+  puede combinar las que sabe en respuestas que nunca vio.
+- **Regla contrastiva.** Practicar es: dejar que la red conteste sola y `recompensar(-1)`
+  (debilita lo que dijo), y después empujar la respuesta buena 1 ms tras las palabras y
+  `recompensar(1)`. Lo que ya decía bien se compensa y no cambia; lo que falla, sí. Repite
+  hasta que la buena gana con holgura (6 spikes), no solo hasta acertar, y crece con
+  `aprender_caso` si no lo consigue.
+- **Repaso.** Tras enseñar algo, repasa las lecciones que comparten palabras con ello, o
+  todas si apareció una palabra de respuesta nueva.
+- **Sinónimos.** Una palabra nueva que `parecido` relaciona con una conocida (0.6 o más y
+  menos de 1) usa la neurona de esa conocida, y así sabe lo mismo que ella.
+- **Orden.** Normalmente cuenta qué palabras hay, no su orden. Si le enseñas las mismas
+  palabras en otro orden con otra respuesta («perro muerde hombre» / «hombre muerde
+  perro»), esas frases pasan a representarse por sus parejas de palabras seguidas, cada una
+  con su neurona. Solo entonces: con parejas siempre, las frases tienen el doble de
+  entradas y distingue peor (88 % frente a 100 % con 6 frases).
+
+Aciertos medidos con semillas que no se usaron para ajustarlo (`benchmarks/`), tras 3
+rondas en las que el usuario corrige solo cuando falla:
+
+| Tarea | Semillas | Aciertos | Mínimo | Referencia |
+|---|---|---|---|---|
+| 6 frases | 12 | 94.7 % | 83 % | antes de esta ola, 96 % (4 semillas de ajuste) |
+| 10 frases | 12 | 93.3 % | 80 % | antes, 80 % |
+| 16 frases | 4 | 83 % | 75 % | antes no terminaba |
+| Combinaciones nunca vistas, 4×4 animal-color | 12 | 100 % | 100 % | azar, 6 % |
+| Combinaciones nunca vistas, 6×6 | 12 | 100 % | 100 % | azar, 3 % |
+| Mismas palabras en otro orden, 3 parejas | 12 | 100 % | 100 % | sin orden, 50 % como mucho |
+| Mismas palabras en otro orden, 5 parejas | 12 | 100 % | 100 % | sin orden, 50 % como mucho |
+
+- **Límites**: tarda más cuantas más lecciones tiene, porque repasa: con 16 frases, una
+  conversación de 3 rondas y examen lleva de 10 a 15 minutos, y acierta menos (83 %).
+  Generaliza por palabras y posiciones, no por significado: deduce «red cat» porque «gato»
+  y «rojo» aparecen en otras respuestas, pero no sabe que un gato es un animal. Los
+  sinónimos dependen del léxico.
 
 ### Funciones
 
@@ -849,7 +935,7 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 |---|---|
 | `unidad invalida para tau_m: se esperaba ms, recibido mV` | unidad incorrecta; usa la de la tabla de la sección 4 |
 | `las sentencias del cuerpo ... aun no estan en la via C` | el programa tiene cuerpo; ejecútalo con `soma vmrun` |
-| `launch record aun no soportado en la VM` (con cuerpo) | quita el cuerpo o el `record` |
+| `launch record no soportado con cuerpo en la VM` | quita el cuerpo o el `record` |
 | `sentencia o declaracion desconocida: ...` | palabra mal escrita o carácter suelto en esa posición |
 | `texto sin cerrar: falta la comilla final` | los textos van en una sola línea; usa `\n` para un salto |
 | `escape no valido en el texto: ...` | para una barra literal escribe `\\` |
@@ -884,10 +970,21 @@ Declaradas y verificadas en el repo:
 - Cuerpo: no hay `nulo` ni acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
   funciones no admiten argumentos por nombre ni reasignan globales.
 - `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
-- Memoria: los embeddings semánticos reales y la búsqueda vectorial indexada están
-  pendientes; el vectorizador por defecto es determinista por hashing (o el comando
-  externo configurado con `SOMA_EMBED_CMD`, del operador). La consolidación por replay de
-  episodios completa (§5.5) también está pendiente.
+- Memoria: la búsqueda vectorial indexada existe (sqlite-vec, `extensions/vec0.so`, si
+  carga), pero falta un modelo semántico propio: el vectorizador por defecto es
+  determinista por hashing (o el comando externo configurado con `SOMA_EMBED_CMD`, del
+  operador). La consolidación por replay de episodios completa (§5.5) también está
+  pendiente.
+- Fallos conocidos, sin arreglar todavía:
+  - Una sesión que no se cierra (el programa falla o acaba sin `cerrar_sesion`) bloquea
+    ese cuerpo: cada `abrir_sesion` posterior da «conflicto al abrir».
+  - Las fechas que guarda la base de datos (`creado_en`, `ts`...) son el tiempo simulado
+    en ms, no la fecha real.
+  - `recuperar` y sus variantes buscan en los recuerdos de todos los cuerpos de la base
+    de datos, no solo en los del cuerpo actual.
+  - Hodgkin-Huxley pierde spikes con `dt` mayor que 0.025 ms (19 en vez de 69 en 1 s con
+    10 µA/cm² y `dt` 0.1): solo detecta el cruce de 0 mV en su último subpaso.
+  - `cargar` puede cambiar los números de las conexiones (las lee ordenadas por pareja).
 - Sin backend GPU/Loihi/SpiNNaker ni salida HDF5; el formato documentado es CSV.
 - El motor es tick-driven por defecto; el kernel de eventos (`event_driven: 1`, vía C) solo
   cubre redes LIF químicas con plasticidad pairwise.

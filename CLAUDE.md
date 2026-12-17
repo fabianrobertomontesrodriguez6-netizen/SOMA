@@ -9,7 +9,7 @@ mitad: traspaso (qué hay commiteado, qué falta y decisiones tomadas).
 
 Soma: lenguaje de simulación neuronal. Frontend Python sin dependencias
 (`src/soma/`) + runtime C11 (`src/runtime/`). Docs de proyecto (tesis,
-informes) en `../Documentos` (repo **INFORMES-DOCUMENTACION**, rama
+informes) en `../../Documentos/SOMA` (repo **INFORMES-DOCUMENTACION**, rama
 `documentacion-soma`); código en
 https://github.com/fabianrobertomontesrodriguez6-netizen/SOMA.
 Código, comentarios, mensajes de error y docs van en español.
@@ -66,7 +66,7 @@ neurons, synapses, networks, launch, body) y ahí se bifurca:
   neuronas, solo LIF y solo Euler; sin ruido, adaptación ni `event_driven`.
 
 **Cuerpo del lenguaje.** La sintaxis sigue la gramática de la tesis
-(`../Documentos/TESIS.md`, apéndice A): consultarla antes de añadir
+(`../../Documentos/SOMA/TESIS.md`, apéndice A): consultarla antes de añadir
 construcciones. El parser produce `Expr` (las constantes quedan como
 `float`) y `_emit_body` las compila a saltos con **destinos absolutos**:
 `lines` debe tener una instrucción por elemento, sin insertar nada delante
@@ -143,7 +143,7 @@ partir de la Fase 3»): fiarse del código y de esa guía.
 - Bench 100k medido: marginal 17.8 ms/paso con ~10⁶ sinapsis;
   generación O(E) por salto geométrico (100k en ~0.4 s, 200k en
   ~1.9 s — antes O(N²): 49 s y 193 s). Informe de máxima potencia:
-  `../Documentos/BENCHMARK_maximo_SOMA.md`.
+  `../../Documentos/SOMA/BENCHMARK_maximo_SOMA.md`.
 - Validación externa: Brian2 (18.2 vs 18.3 ms) y NEURON 9.0.2
   (Δv=0.023 mV, Δcruce=0.05 ms) — `benchmarks/bench_neuron.py`.
 - Tablas del prototipo también literales: `scripts`/`script_versions`
@@ -154,50 +154,79 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
-## Ola EN CURSO: palabras, combinaciones y secuencias (2026-12-16)
+## Ola: palabras, combinaciones y secuencias (2026-12-17)
 
-Rama local `dialogo-aprende` (sale de `aprendizaje-estable`), **sin
-publicar**: el usuario pidió publicar solo lo que esté al 100 %. Objetivo
-suyo: que el diálogo aprenda de las respuestas, que deduzca combinaciones no
-vistas y que aprenda secuencias.
+Objetivo del usuario: que el diálogo aprenda de las respuestas, deduzca
+combinaciones no vistas y aprenda el orden. Demo
+`examples/vm_dialogo_aprende_demo.soma`; nativa 42 `parecido(a, b)`; tests en
+`TestLearningDialogue` y `test_parecido_relates_two_words`; benchmarks
+`bench_dialogo_aprende.py` (N frases), `bench_dialogo_combina.py` (N×N
+animal-color) y `bench_dialogo_orden.py` (K parejas con el orden invertido).
+Resultados con semillas nuevas (100–111) en `docs/LENGUAJE.md` («Un diálogo
+que aprende») y en el informe §27.
 
-**Hecho**
-- `examples/vm_dialogo_aprende_demo.soma`: cada palabra enciende su neurona;
-  «bien», «mal» y «no: respuesta» enseñan; sigue otro día con la misma DB.
-  Examen tras 3 rondas, 4 semillas (`benchmarks/bench_dialogo_aprende.py`):
-  96 % con 6 frases (mínimo 83), 80 % con 10 (mínimo 70). Con 16 no acaba en
-  140 s.
-- Prototipo de combinaciones no vistas (`benchmarks/proto_combinaciones.py`,
-  `K=2 RD=6`): enseñando la mitad, acierta el 98–100 % de las vistas y el
-  50–53 % de las nunca vistas (azar, 3 % con 6×6 y 6 % con 4×4; 8 semillas,
-  usadas también para ajustar). Regla contrastiva: `recompensar(-k)` tras
-  responder sola y `recompensar(k)` tras enseñarle.
-- `guardar` explica el error si un voltaje no es finito.
+- **Desnormales**: el 90 % del tiempo del diálogo eran conductancias y trazas
+  decayendo en números desnormales. `syn_flush` (synapse.h) corta a 0 por
+  debajo de 1e-200 en C, VM y eventos: bit a bit idéntico en 25
+  configuraciones, 7× más rápido. Si aparece otro decaimiento sin fin,
+  pasarlo también por `syn_flush`.
+- **Sinapsis quieta** = sin g, sin pendiente y, en triplet/BCM, con trazas a
+  0 (`chemical_traces_zero`). Antes las trazas se congelaban en 1 tras un
+  spike post; arreglado en `sim.c` y `vm_do_tick` a la vez (equivalencia),
+  fijado por `test_vm_triplet_quiet_traces_decay`. Cambia <1 % los spikes
+  de las redes triplet.
+- **Respuesta por partes + regla contrastiva** (ya en el prototipo): es lo
+  que generaliza (100 % en combinaciones 4×4 y 6×6 nunca vistas).
+- **Sinónimos**: una palabra nueva con `parecido` en [0.6, 1) comparte la
+  neurona de la conocida. Parecido 1 sin ser idéntica = otra tilde («té» y
+  «te»): no se une. Las palabras con tilde diacrítica (lista en
+  `vm_is_diacritic_word`) solo se parecen a sí mismas: el léxico unía «cómo»
+  con «comes» y confundía frases.
+- **Orden bajo demanda**: solo cuando dos lecciones tienen el mismo conjunto
+  de palabras en otro orden y otra respuesta (`vigilar_orden`; la misma
+  frase con otra respuesta es una corrección, no un conflicto), ese
+  conjunto se representa **solo** por parejas «a>b». Parejas siempre: 88 %
+  en vez de 100 % con 6 frases. Palabras + parejas: empatan (8 %).
+- `s`, `ms`… (unidades) como variable daban «Sentencia no valida»; ahora
+  «nombre de variable no valido (reservado)» (`_reject_reserved_assignment`).
+- Coste: cada `ensenar` repasa; con 16 frases una conversación del
+  benchmark (3 rondas + examen) tarda ~15 min de CPU.
 
-**Aprendido**
-- Enseñar es empujar la salida correcta 1 ms **después** de las entradas y
-  con la conexión en 0.2 o más. Con peso 0.05 y 3 ms, o con la salida antes,
-  la traza es negativa y enseñar debilita.
-- Si nace una respuesta nueva hay que repasarlo todo: una palabra que
-  acertaba por ser la única respuesta nunca llegó a fijarse.
-- Con k=5 y peso inicial 0.2 el prototipo se desestabiliza; con k=2, no.
+**Fallos previos encontrados al escribir la explicación de la VM, sin
+arreglar** (detalle en `SOMA_VM_explicada.md` §13 del repo de docs y §15 de
+la guía): sesión sin cerrar bloquea el cuerpo para siempre; fechas de la BD
+en tiempo simulado (choca con la memoria episódica de la ola siguiente);
+`MEM_RECALL*` no filtra por `brain_id`; HH pierde spikes con dt > 0.025
+(`hh_integrate_i`/`hh_check_spike`, solo mira el último subpaso);
+`cargar` renumera sinapsis; basic + química en la misma pareja rompen
+`guardar`; sandbox da timeout con salida > 64 KB.
 
-**Falta, en este orden**
-1. Frases parecidas («te gusta el té / el café / la música»): se confunden y
-   el repaso insiste sin resolverlas; es también la causa de la lentitud.
-   Mirar si `aprender_caso` les crea neurona y por qué no se impone (¿dos
-   neuronas de caso activas a la vez, empates por disparar en sincronía?).
-2. Llevar la regla contrastiva al diálogo: respuestas por partes, para que
-   deduzca combinaciones nuevas. Medir con semillas nuevas.
-3. Sinónimos: que una palabra desconocida use la neurona de una conocida
-   (`lexicon.c` ya sabe que coche ~ automóvil; falta exponerlo en `.soma`).
-4. Secuencias: sin empezar. `aprender_caso` ignora el orden.
-5. Al terminar: guía del lenguaje, informe §27 y tesis (nada de esta ola está
-   documentado ahí), ASan y publicar.
+## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 
-**También pendiente**: `aprendizaje-estable` está publicada y en verde, sin
-pull request. El usuario condicionó la fusión a que no hubiera errores ni
-limitaciones; errores no se conocen, limitaciones sí (se le explicaron).
+Asistente en el propio lenguaje (objetivo: algo como JARVIS). El usuario la
+quiere **después** de terminar lo pendiente de la ola `dialogo-aprende` (ya
+cerrada). Antes conviene arreglar los fallos previos de arriba que la
+afectan: sesiones bloqueadas y fechas en tiempo simulado. Patrón: primitivas que
+llaman a programas externos por variable de entorno, como `SOMA_EMBED_CMD`,
+con programas falsos en los tests para que `make test` no necesite modelos.
+
+1. **Voz**: `escuchar()` (`SOMA_STT_CMD`: whisper.cpp o Vosk) y
+   `decir(texto)` (`SOMA_TTS_CMD`: Piper o espeak-ng). Nada instalado aún;
+   hay `arecord`/`aplay`/`ffmpeg`. Equipo: 7 GB RAM, 4 núcleos.
+2. **Persona**: bloque declarativo `persona { nombre, voz, estilo }`.
+3. **Memoria episódica**: quién y cuándo (`recordar(texto, quien)`,
+   `recuperar_de("ayer")`) sobre los engramas que ya existen.
+4. **Herramientas**: bloque `herramienta { cmd, permiso }` + `usar(nombre,
+   args)`, con lista blanca y confirmación (correo, borrados), sobre el
+   sandbox de `RUN_SCRIPT`.
+5. **Comprensión y razonamiento**: decisión pendiente del usuario entre
+   nativo, LLM externo (`pensar()` vía `SOMA_LLM_CMD`) o híbrido (la red
+   decide y aprende; el LLM solo cuando no sabe). Choca con «sin
+   preentrenar» del objetivo AGI de abajo: preguntarle antes.
+6. **Planificación**: el orden de la entrada ya se distingue; falta generar
+   secuencias de pasos (la respuesta por posiciones es la base).
+7. **Aprendizaje de correcciones**: ya cubierto por `aprender_caso` y el
+   diálogo; solo conectarlo.
 
 ## Ola: aprender sin olvidar (2026-12-16)
 
@@ -294,7 +323,7 @@ demo en `examples/vm_dialogo_demo.soma`.
 - Arreglado: un script lanzado con `ejecutar` heredaba la entrada estándar y
   podía llevarse las líneas del programa (`script-run` sí la conserva).
 - Recuperar: la búsqueda literal (`vm_find_literal`) ignora mayúsculas también
-  con tilde. `vm_normalize_words` es la única normalización de palabras y la
+  con tilde. `lex_normalize` (lexicon.c) es la única normalización de palabras y la
   comparten hashing, FTS y `vm_mem_recall_similar`.
 - `recuperar_similar` devuelve `""` si nada se relaciona: exige una palabra con
   contenido en común (misma palabra en otra forma, o sinónimo) o, solo con embedder externo, coseno ≥ 0.5
@@ -372,9 +401,6 @@ comprobado sobre la DB de la demo: 2 filas y vecino correcto).
   pide NOT NULL), `bytecode` siempre NULL (se guarda la fuente) y
   `aprobado` siempre 0.
 
-En el árbol queda **sin commitear** el `Makefile` (targets
-`install`/`uninstall`, trabajo en curso ajeno a estas olas): revisar su
-diff antes de commitearlo; `make test` no lo necesita.
 
 ## Pendientes declarados (no empezados)
 
@@ -430,5 +456,8 @@ diff antes de commitearlo; `make test` no lo necesita.
 - Verificación independiente entre rondas: no afirmar «fijado» sin test
   que lo cubra (pasó con INPUT no numérico; ya fijado en CLI).
 - El árbol debe quedar o verde entero o con la ola documentada como en
-  curso (este fichero). El `Makefile` modificado (install) es trabajo
-  en curso ajeno: no commitearlo junto a una ola sin revisarlo.
+  curso (este fichero).
+- Publicar solo lo que esté al 100 % (tests, ASan, medido con semillas
+  nuevas y documentado), con la identidad git `Fabian` ya configurada en
+  local: código en este repo y docs en la rama `documentacion-soma` de
+  INFORMES-DOCUMENTACION.
