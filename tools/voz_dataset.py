@@ -7,7 +7,7 @@ completo: lo mas preciso). Resultado en formato LJSpeech, el que usa el
 entrenamiento de Piper:
 
     SALIDA/wavs/0001.wav ...
-    SALIDA/metadata.csv      id|texto   (revisalo: el texto debe ser exacto)
+    SALIDA/metadata.csv      0001.wav|texto   (revisalo: el texto debe ser exacto)
 
 Uso:
     python3 tools/voz_dataset.py GRABACION [SALIDA]   # SALIDA: grabaciones/dataset_voz
@@ -112,7 +112,7 @@ def main():
                 vacias += 1
                 (wavs / f"{nombre}.wav").unlink()
                 continue
-            meta.write(f"{nombre}|{texto}\n")
+            meta.write(f"{nombre}.wav|{texto}\n")
     print(f"{len(nombres) - vacias} frases en {dst}/metadata.csv "
           f"({vacias} sin texto descartadas). Revisa el texto antes de entrenar.")
     return 0
