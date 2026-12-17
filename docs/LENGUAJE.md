@@ -47,9 +47,9 @@ instala con apt, que trae también las bibliotecas que necesita (SQLite, espeak-
 PulseAudio):
 
 ```sh
-make deb                                      # -> dist/soma_0.1.0_amd64.deb
-sudo apt install ./dist/soma_0.1.0_amd64.deb
-soma --version                                # -> soma 0.1.0
+make deb                                      # -> dist/soma_*_amd64.deb
+sudo apt install ./dist/soma_*_amd64.deb
+soma --version                                # -> soma 0.2.0 (la de VERSION)
 soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
 ```
 

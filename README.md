@@ -41,7 +41,7 @@ principio a fin y pensado para quien vaya a continuar el proyecto, está en
 
 ```sh
 make deb                                      # construye dist/soma_VERSION_amd64.deb y lo prueba
-sudo apt install ./dist/soma_0.1.0_amd64.deb  # instala soma y soma_sim con sus dependencias
+sudo apt install ./dist/soma_*_amd64.deb  # instala soma y soma_sim con sus dependencias
 soma --help
 ```
 
