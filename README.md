@@ -37,7 +37,17 @@ principio a fin y pensado para quien vaya a continuar el proyecto, está en
 | **Fase 4** | Redes, STDP, `launch`, benchmarks (`make bench`) | ✅ |
 | **Fase 5** | v0.1 pública: docs, ejemplos, paper, demo | ✅ repo público, paper PDF y video demo; falta envío a workshop |
 
-## Requisitos
+## Instalar (Ubuntu/Debian)
+
+```sh
+make deb                                      # construye dist/soma_VERSION_amd64.deb y lo prueba
+sudo apt install ./dist/soma_0.1.0_amd64.deb  # instala soma y soma_sim con sus dependencias
+soma --help
+```
+
+Detalles en `docs/LENGUAJE.md`, §1.
+
+## Requisitos (para compilar desde el repo)
 
 - `gcc` (`soma run` lo invoca directamente) y `make`
 - Python 3 (el frontend no necesita paquetes adicionales)

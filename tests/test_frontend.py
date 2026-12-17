@@ -985,6 +985,20 @@ imprimir(recuperar("tarea #1"), recuperar("#2"))""", [0.5, -1])
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("error VM " + message, r.stderr)
 
+    def test_cli_help_version_and_unknown_command(self):
+        r, _ = run_soma_cli("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("vmrun ARCHIVO.soma", r.stdout)
+        r, _ = run_soma_cli("--version")
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual((r.returncode, r.stdout), (0, f"soma {version}\n"))
+        for args in ((), ("volar",), ("repl",), ("vmrun",)):
+            with self.subTest(args=args):
+                r, _ = run_soma_cli(*args)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                self.assertTrue(r.stderr)
+
     def test_cli_reports_syntax_error_without_traceback(self):
         with tempfile.TemporaryDirectory(prefix="soma_err_") as tmp:
             path = Path(tmp) / "mal.soma"
@@ -994,9 +1008,9 @@ imprimir(recuperar("tarea #1"), recuperar("#2"))""", [0.5, -1])
                 r, _ = run_soma_cli(mode, str(path))
                 self.assertEqual(r.returncode, 1)
                 self.assertEqual(
-                    r.stdout.strip(),
+                    r.stderr.strip(),
                     "Error: Sintaxis error l2:c19: variable no definida: b")
-                self.assertEqual(r.stderr, "")
+                self.assertEqual(r.stdout, "")
 
     def test_truncated_function_is_a_syntax_error(self):
         from src.soma.parser import SyntaxError as SomaSyntaxError
@@ -1594,8 +1608,8 @@ imprimir(x)""", ["700", "699", "700", "699", "8", "7"])
             with self.subTest(body=body[:5]):
                 r = self.run_body("a = 1\nx = " + body)
                 self.assertEqual(r.returncode, 1)
-                self.assertEqual(r.stderr, "")
-                self.assertRegex(r.stdout, r"^Error: .*l4:c\d+: .*anidad")
+                self.assertEqual(r.stdout, "")
+                self.assertRegex(r.stderr, r"^Error: .*l4:c\d+: .*anidad")
         self.assertOutput("x = " + "+".join(["1"] * 200) + "\nimprimir(x)",
                           ["200"])
 

@@ -14,6 +14,7 @@ static void usage(FILE *out)
         "Soma — runtime neuronal\n"
         "\n"
         "Uso:\n"
+        "  soma_sim --version                            version de Soma\n"
         "  soma_sim alive\n"
         "  soma_sim lif [opciones]\n"
         "  soma_sim izh [opciones]\n"
@@ -1069,6 +1070,10 @@ static int cmd_decir(int argc, char **argv)
     return 0;
 }
 
+#ifndef SOMA_VERSION
+#define SOMA_VERSION "desconocida"
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -1123,6 +1128,10 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "decir") == 0) {
         return cmd_decir(argc, argv);
+    }
+    if (strcmp(argv[1], "--version") == 0) {
+        printf("soma_sim %s\n", SOMA_VERSION);
+        return 0;
     }
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         usage(stdout);

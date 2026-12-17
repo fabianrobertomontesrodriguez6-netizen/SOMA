@@ -15,8 +15,10 @@ WHISPER_LIBS := $(WHISPER_BUILD)/src/libwhisper.a \
 	$(WHISPER_BUILD)/ggml/src/libggml.a \
 	$(WHISPER_BUILD)/ggml/src/libggml-cpu.a \
 	$(WHISPER_BUILD)/ggml/src/libggml-base.a
+# Carpeta de modelos compilada en el binario (el paquete .deb pone la suya).
+MODELOS_DIR ?= $(CURDIR)/modelos
 VOZ_CPPFLAGS := -isystem $(WHISPER_DIR)/include -isystem $(WHISPER_DIR)/ggml/include \
-	-DSOMA_MODELOS_DIR='"$(CURDIR)/modelos"'
+	-DSOMA_MODELOS_DIR='"$(MODELOS_DIR)"'
 VOZ_LDLIBS := $(WHISPER_LIBS) -lstdc++ -lpulse-simple -lpulse -l:libespeak-ng.so.1 \
 	-fopenmp -lpthread
 ALL_LDLIBS = $(VOZ_LDLIBS) $(LDLIBS)
@@ -25,7 +27,10 @@ WHISPER_MODEL := modelos/ggml-small-q5_1.bin
 WHISPER_MODEL_URL := https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
 WHISPER_MODEL_SHA := ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
 
-BUILD_DIR := build
+# Version de Soma: una sola fuente, el fichero VERSION.
+SOMA_VERSION := $(shell cat VERSION)
+
+BUILD_DIR ?= build
 SOMA_SIM := $(BUILD_DIR)/soma_sim
 # Destino de `make install` (debe estar en el PATH del usuario).
 PREFIX ?= $(HOME)/.local
@@ -35,7 +40,7 @@ TEST_VM := $(BUILD_DIR)/test_vm
 RT_SRC := src/runtime/neuron.c src/runtime/synapse.c src/runtime/sim.c src/runtime/vm.c src/runtime/lexicon.c src/runtime/voz.c
 RT_HDR := src/runtime/neuron.h src/runtime/synapse.h src/runtime/sim.h src/runtime/vm.h src/runtime/lexicon.h src/runtime/voz.h
 
-.PHONY: all test demo bench clean distclean install uninstall modelos
+.PHONY: all test demo bench clean distclean install uninstall modelos deb
 
 all: $(SOMA_SIM)
 
@@ -49,8 +54,8 @@ $(WHISPER_LIBS) &:
 		-DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF > /dev/null
 	cmake --build $(WHISPER_BUILD) -j4 > /dev/null
 
-$(SOMA_SIM): $(RT_SRC) src/runtime/main.c $(RT_HDR) $(WHISPER_LIBS) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(VOZ_CPPFLAGS) $(CFLAGS) $(RT_SRC) src/runtime/main.c -o $@ $(ALL_LDLIBS)
+$(SOMA_SIM): $(RT_SRC) src/runtime/main.c $(RT_HDR) $(WHISPER_LIBS) VERSION | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(VOZ_CPPFLAGS) -DSOMA_VERSION='"$(SOMA_VERSION)"' $(CFLAGS) $(RT_SRC) src/runtime/main.c -o $@ $(ALL_LDLIBS)
 
 $(TEST_NEURON): tests/test_neuron.c $(RT_SRC) $(RT_HDR) $(WHISPER_LIBS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(VOZ_CPPFLAGS) $(CFLAGS) tests/test_neuron.c $(RT_SRC) -o $@ $(ALL_LDLIBS)
@@ -98,6 +103,11 @@ install: $(SOMA_SIM)
 uninstall:
 	rm -f $(PREFIX)/bin/soma $(PREFIX)/bin/soma_sim
 	@echo "desinstalado de $(PREFIX)/bin"
+
+# Paquete Debian/Ubuntu en dist/ (ver tools/empaquetar_deb.sh). Compila su
+# propio soma_sim en build/deb, con los modelos en /usr/lib/soma/modelos.
+deb:
+	bash tools/empaquetar_deb.sh
 
 # Modelo de whisper para escuchar() (~190 MB, una vez), comprobado por hash.
 modelos: $(WHISPER_MODEL)

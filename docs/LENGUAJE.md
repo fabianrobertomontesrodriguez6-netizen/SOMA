@@ -40,6 +40,32 @@ persiste entre sesiones. Hay dos vías de ejecución del mismo programa:
 
 ## 1. Instalación y primeros pasos
 
+### Con el paquete (Ubuntu/Debian)
+
+La forma normal de instalar Soma es su paquete `.deb`. Se construye desde el repo y se
+instala con apt, que trae también las bibliotecas que necesita (SQLite, espeak-ng,
+PulseAudio):
+
+```sh
+make deb                                      # -> dist/soma_0.1.0_amd64.deb
+sudo apt install ./dist/soma_0.1.0_amd64.deb
+soma --version                                # -> soma 0.1.0
+soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
+```
+
+Instala los comandos `soma` y `soma_sim`, los ejemplos en `/usr/lib/soma/examples` y esta
+guía en `/usr/share/doc/soma/LENGUAJE.md`. Desinstalar: `sudo apt remove soma`. El
+paquete lleva el modelo de voz si el repo lo tiene (`make modelos`; así pesa ~175 MB);
+`make deb SIN_MODELO=1` lo deja fuera (~3 MB) y entonces `escuchar` necesita
+`SOMA_WHISPER_MODEL`. `make deb` prueba el paquete al terminar: lo descomprime en otra
+carpeta y ejecuta `soma` y `soma_sim` desde allí. `soma run` necesita `gcc` (el paquete lo
+recomienda).
+
+La versión está en el fichero `VERSION` de la raíz: es la que dan `soma --version`,
+`soma_sim --version` y el nombre del paquete. Súbela antes de construir uno nuevo.
+
+### Desde el repo
+
 Requisitos: `gcc` (o `clang`), `make`, `bash`/`awk` para los tests y `python3`. Para la
 voz (`escuchar`, `decir`) también `g++` y `cmake` (compilan whisper.cpp, una vez, en
 `build-deps/`), `libpulse-dev` y `libespeak-ng1`:
@@ -864,12 +890,17 @@ PYTHONPATH=src python3 -m soma run   archivo.soma   # compila a C, ejecuta, escr
 PYTHONPATH=src python3 -m soma check archivo.soma   # solo parsea y resume
 PYTHONPATH=src python3 -m soma vmrun archivo.soma [db]  # compila a bytecode y ejecuta
 PYTHONPATH=src python3 -m soma repl                 # reservado (aún no implementado)
+PYTHONPATH=src python3 -m soma --help               # ayuda; --version da la versión
 ```
+
+Instalado con el paquete, es simplemente `soma vmrun archivo.soma`, etc. Los errores van a
+la salida de errores y terminan con código 1.
 
 ### Runtime `soma_sim`
 
 ```sh
 ./build/soma_sim alive
+./build/soma_sim --version            # versión de Soma
 ./build/soma_sim lif   [opciones]     # LIF sola
 ./build/soma_sim izh   [opciones]     # Izhikevich sola
 ./build/soma_sim adex  [opciones]     # AdEx sola
@@ -1036,7 +1067,7 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 
 Declaradas y verificadas en el repo:
 
-- El **REPL** no está implementado (`soma repl` lo dice).
+- El **REPL** no está implementado (`soma repl` lo dice y termina con error).
 - El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
 - Cuerpo: no hay `nulo` ni acceso con punto (`x.campo`), y la memoria solo guarda textos. Las

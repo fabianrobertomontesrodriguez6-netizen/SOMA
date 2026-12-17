@@ -20,6 +20,7 @@ Código, comentarios, mensajes de error y docs van en español.
 make                 # compila build/soma_sim
 make test            # suite completa (C + CLI + frontend, <1 min) — debe estar verde
 make bench           # benchmarks de red y comparativa
+make deb             # dist/soma_VERSION_ARCH.deb, probado al final (tools/empaquetar_deb.sh)
 
 # Un solo test de frontend (unittest; Clase.metodo)
 python3 tests/test_frontend.py TestVmCodegen.test_vmrun_variable_dt
@@ -42,6 +43,12 @@ make clean && make test CFLAGS="-std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize
   `make distclean` sí). Tras cambiar el submódulo, `make distclean`: make
   no detecta el cambio. Sin modelo, `make test` salta la ida y vuelta.
 - No hay linter: el C compila con `-Wall -Wextra -Werror`.
+- Versión: fichero `VERSION` (única fuente; el Makefile la pasa a `main.c`
+  como `SOMA_VERSION`). Paquete: instala en `/usr/lib/soma` una copia con
+  la forma del repo (`build/soma_sim`, `src/`, `extensions/`, `modelos/`)
+  porque el frontend y el runtime localizan todo por su propia ruta; así no
+  hay rutas de sistema en el código. `make deb` compila aparte en
+  `build/deb` con `MODELOS_DIR=/usr/lib/soma/modelos`.
 - GitHub ejecuta `make test` y la pasada ASan/UBSan en cada subida
   (`.github/workflows/tests.yml`). Ver el resultado: `gh run list`.
 - `soma run` recompila `neuron.c`/`synapse.c`/`sim.c` con `gcc` en cada

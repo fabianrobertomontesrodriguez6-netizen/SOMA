@@ -56,7 +56,8 @@ def _cmd_vmrun(archivo: str, db: str | None = None) -> int:
     vm_text = soma_vm_text(texto)
     binary = ROOT / "build" / "soma_sim"
     if not binary.exists():
-        print(f"Error: no existe {binary}; ejecuta `make` primero")
+        print(f"Error: no existe {binary}; ejecuta `make` primero",
+              file=sys.stderr)
         return 1
 
     with tempfile.TemporaryDirectory(prefix="soma_vmrun_") as tmp:
@@ -85,19 +86,50 @@ def _cmd_check(archivo: str) -> int:
     return 0
 
 
+USO = """Uso: soma <comando> [argumentos]
+
+Comandos:
+  vmrun ARCHIVO.soma [DB]   ejecuta en la VM (cuerpo, memoria, voz); DB guarda la memoria
+  run ARCHIVO.soma          compila a C y ejecuta (1 neurona, un par o una network; necesita gcc)
+  check ARCHIVO.soma        comprueba la sintaxis sin ejecutar
+  repl                      reservado (aun no implementado)
+
+Opciones:
+  -h, --help                esta ayuda
+  --version                 version de Soma
+
+Guia del lenguaje: docs/LENGUAJE.md (instalado: /usr/share/doc/soma/LENGUAJE.md).
+"""
+
+
+def version() -> str:
+    """Version de Soma: el fichero VERSION de la raiz."""
+    try:
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "desconocida"
+
+
 def main() -> int:
     args = sys.argv[1:]
     if not args:
-        print("Uso: soma <comando> [args]")
-        print("Comandos: run, vmrun, check, repl")
+        print(USO, end="", file=sys.stderr)
         return 1
 
     comando = args[0]
 
+    if comando in ("-h", "--help", "ayuda"):
+        print(USO, end="")
+        return 0
+    if comando == "--version":
+        print(f"soma {version()}")
+        return 0
+
     if comando in ("run", "check", "vmrun"):
-        usage = f"Uso: soma {comando} <archivo.soma> [db]"
+        usage = f"Uso: soma {comando} <archivo.soma>" + (
+            " [db]" if comando == "vmrun" else "")
         if len(args) < 2:
-            print(usage)
+            print(usage, file=sys.stderr)
             return 1
         # No es el SyntaxError de Python: lleva su formato con línea:columna.
         from src.soma.parser import SyntaxError as SomaSyntaxError
@@ -108,14 +140,15 @@ def main() -> int:
                 return _cmd_check(args[1])
             return _cmd_vmrun(args[1], args[2] if len(args) > 2 else None)
         except (OSError, ValueError, SomaSyntaxError) as exc:
-            print(f"Error: {exc}")
+            print(f"Error: {exc}", file=sys.stderr)
             return 1
 
     if comando == "repl":
-        print("Modo REPL interactivo (aun no implementado)")
-        return 0
+        print("soma repl: aun no implementado; usa soma vmrun", file=sys.stderr)
+        return 1
 
-    print(f"Comando desconocido: {comando}")
+    print(f"Comando desconocido: {comando}\n", file=sys.stderr)
+    print(USO, end="", file=sys.stderr)
     return 1
 
 
