@@ -682,6 +682,34 @@ static void test_hybrid_replay_optimistic(void)
     unlink(tmpl);
 }
 
+/* Triplet: una sinapsis quieta sigue haciendo decaer sus trazas. La post
+ * dispara (sube r_post) y calla 1 s; un spike pre ya no debe deprimir. Antes
+ * la traza se quedaba congelada en 1 y el peso bajaba de 0.5 a 0.488. */
+static void test_vm_triplet_quiet_traces_decay(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm,
+        "PUSH_CONST 1\nSET_PLASTICITY\n"
+        "PUSH_CONST 0\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 400\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 0\nPUSH_CONST 1\nPUSH_CONST 1\nPUSH_CONST 1\nNEW_SYNAPSE\n"
+        "PUSH_CONST 2000\nTICK\n"
+        "PUSH_CONST 1\nPUSH_CONST 0\nACT\nPOP\n"
+        "PUSH_CONST 10000\nTICK\n"
+        "PUSH_CONST 0\nNATIVE_CALL 28 1\n"
+        "PUSH_CONST 0\nPUSH_CONST 5000\nACT\nPOP\n"
+        "PUSH_CONST 15\nTICK\n"
+        "PUSH_CONST 0\nPUSH_CONST 0\nACT\nPOP\n"
+        "PUSH_CONST 100\nTICK\n"
+        "PUSH_CONST 0\nNATIVE_CALL 28 1\nSUB\nHALT\n") == 0);
+    double drop = 1.0;
+    CHECK(vm_stack_top(vm, &drop) == 0);
+    CHECK_NEAR(drop, 0.0, 1e-9);
+    vm_destroy(vm);
+}
+
 static double vm_pair_post_spikes(const char *prefix)
 {
     Vm *vm = vm_create(NULL);
@@ -1561,6 +1589,7 @@ int main(void)
     test_vm_collections_values();
     test_bad_program();
 
+    test_vm_triplet_quiet_traces_decay();
     if (failures != 0) {
         fprintf(stderr, "%d test(s) fallaron\n", failures);
         return 1;

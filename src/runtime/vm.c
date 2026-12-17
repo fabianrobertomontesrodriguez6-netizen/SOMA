@@ -4266,9 +4266,12 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                 continue;
             }
             ChemicalSynapse *syn = &vm->synapses[e];
+            /* Quieta: como en sim.c, contando las trazas de triplet/BCM. */
             if (syn->g == 0.0 && syn->g_rise == 0.0 &&
-                !syn->pending_scheduled) {
-                continue; /* nunca activada: sin coste (como sim.c) */
+                !syn->pending_scheduled &&
+                ((vm->plasticity_mode != 1 && vm->plasticity_mode != 2) ||
+                 chemical_traces_zero(syn))) {
+                continue; /* quieta: sin coste (como sim.c) */
             }
             syn->g = syn_flush(syn->g * vm->syn_decay_g[e]);
             syn->g_rise = syn_flush(syn->g_rise * vm->syn_decay_rise[e]);

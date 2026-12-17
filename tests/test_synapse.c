@@ -1193,6 +1193,30 @@ static void test_event_network(void)
     fclose(f);
 }
 
+/* Un decaimiento acaba en 0 exacto en vez de arrastrarse por los
+ * desnormales (lentisimos); por encima del corte no cambia nada. */
+static void test_decay_flushes_to_zero(void)
+{
+    CHECK(syn_flush(1e-199) == 1e-199);
+    CHECK(syn_flush(-1e-199) == -1e-199);
+    CHECK(syn_flush(5e-201) == 0.0);
+    CHECK(syn_flush(-5e-201) == 0.0);
+
+    ChemicalSynapse s;
+    chemical_init(&s, 1.0, 50.0, 0.5, 5.0, 0.0, 1);
+    chemical_activate(&s);
+    double g = s.g;
+    chemical_decay(&s, 0.1);
+    CHECK(s.g == g * exp(-0.1 / 5.0)); /* lo normal, intacto */
+    for (int i = 0; i < 100000; ++i) chemical_decay(&s, 0.1); /* 10 s */
+    CHECK(s.g == 0.0);
+    CHECK(s.g_rise == 0.0);
+
+    s.r_pre = s.r_post = s.r_post2 = 1.0;
+    for (int i = 0; i < 600000; ++i) chemical_trace_decay(&s, 0.1); /* 60 s */
+    CHECK(s.r_pre == 0.0 && s.r_post == 0.0 && s.r_post2 == 0.0);
+}
+
 int main(void)
 {
     test_lif_integrate_i();
@@ -1215,6 +1239,7 @@ int main(void)
     test_event_network();
     test_pair_basic_delayed();
     test_pair_chemical_delayed();
+    test_decay_flushes_to_zero();
 
     if (failures != 0) {
         fprintf(stderr, "%d test(s) fallaron\n", failures);

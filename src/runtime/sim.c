@@ -1540,9 +1540,14 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
                 }
             } else {
                 ChemicalSynapse *s = &chems[e];
+                /* Quieta: sin conductancia, sin spike en camino y, en
+                 * triplet/BCM, con las trazas ya en 0 (un spike post las
+                 * sube aunque la sinapsis este quieta, y deben decaer). */
                 if (s->g == 0.0 && s->g_rise == 0.0 &&
-                    !s->pending_scheduled) {
-                    continue; /* nunca activada: sin coste */
+                    !s->pending_scheduled &&
+                    (cfg->plasticity_mode == SOMA_PLASTICITY_PAIRWISE ||
+                     chemical_traces_zero(s))) {
+                    continue; /* quieta: sin coste */
                 }
                 if (syn_inhib[e]) {
                     s->g = syn_flush(s->g * decay_g_inh);
