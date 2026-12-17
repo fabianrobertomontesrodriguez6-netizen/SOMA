@@ -251,9 +251,13 @@ que aprende») y en el informe §27.
   contenido) no cruzan cuerpos. `vm_cand_sql` enlaza ?2 al cuerpo si la
   consulta lo usa.
 
+- Sandbox: con salida > 64 KB el padre dejaba de leer, el hijo se bloqueaba
+  escribiendo y se informaba timeout. Ahora sigue leyendo, descarta lo que no
+  cabe y termina con `[salida recortada]` (caso en `test_cli.sh`).
+
 **Fallos previos aún sin arreglar**: `cargar` renumera sinapsis; basic +
-química en la misma pareja rompen `guardar`; sandbox da timeout con salida
-> 64 KB (detalle en `SOMA_VM_explicada.md` §13 del repo de docs).
+química en la misma pareja rompen `guardar` (detalle en
+`SOMA_VM_explicada.md` §13 del repo de docs).
 
 ## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 

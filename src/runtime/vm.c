@@ -3254,6 +3254,42 @@ static int vm_resolve_sandbox_binary(char *out, size_t cap)
     return -1;
 }
 
+/* Lee del pipe del hijo lo que haya. Con el buffer lleno sigue leyendo y
+ * descarta: si el padre dejara de leer, el hijo se bloquearia al escribir
+ * (pipe lleno, ~64 KB) y se tomaria por un timeout. Devuelve los bytes
+ * leidos (0 si no habia nada o el hijo cerro). */
+static ssize_t vm_sandbox_read(int fd, char *out_buf, size_t out_cap,
+                               size_t *total, int *truncated)
+{
+    char scratch[4096];
+    ssize_t r;
+    if (*total + 1 < out_cap) {
+        r = read(fd, out_buf + *total, out_cap - 1 - *total);
+        if (r > 0) {
+            *total += (size_t)r;
+            out_buf[*total] = '\0';
+        }
+    } else {
+        r = read(fd, scratch, sizeof(scratch));
+        if (r > 0) *truncated = 1;
+    }
+    return r > 0 ? r : 0;
+}
+
+/* Salida recortada: se corta en la ultima linea completa que deje sitio
+ * al aviso, para no dejar media linea. */
+static void vm_sandbox_mark_truncated(char *out_buf, size_t out_cap,
+                                      size_t total)
+{
+    static const char mark[] = "[salida recortada]\n";
+    size_t mark_len = sizeof(mark) - 1;
+    if (out_cap <= mark_len) return;
+    size_t cut = total;
+    if (cut > out_cap - 1 - mark_len) cut = out_cap - 1 - mark_len;
+    while (cut > 0 && out_buf[cut - 1] != '\n') cut--;
+    memcpy(out_buf + cut, mark, mark_len + 1);
+}
+
 /* share_stdin: el hijo hereda la entrada estandar. Un script lanzado desde
  * un programa no debe: le quitaria lineas al programa que lo llama. */
 static int vm_sandbox_run(const char *db_path, const char *name,
@@ -3348,14 +3384,9 @@ static int vm_sandbox_run(const char *db_path, const char *name,
     size_t total = 0;
     int status = 0;
     int timed_out = 0;
+    int truncated = 0;
     for (;;) {
-        if (total + 1 < out_cap) {
-            ssize_t r = read(pipefd[0], out_buf + total, out_cap - 1 - total);
-            if (r > 0) {
-                total += (size_t)r;
-                out_buf[total] = '\0';
-            }
-        }
+        vm_sandbox_read(pipefd[0], out_buf, out_cap, &total, &truncated);
         pid_t done = waitpid(pid, &status, WNOHANG);
         if (done == pid) break;
         struct timespec now_ts;
@@ -3374,14 +3405,11 @@ static int vm_sandbox_run(const char *db_path, const char *name,
         nanosleep(&pause_ts, NULL);
     }
     /* Drenar lo que quede en el pipe. */
-    for (;;) {
-        if (total + 1 >= out_cap) break;
-        ssize_t r = read(pipefd[0], out_buf + total, out_cap - 1 - total);
-        if (r <= 0) break;
-        total += (size_t)r;
-        out_buf[total] = '\0';
+    while (vm_sandbox_read(pipefd[0], out_buf, out_cap, &total,
+                           &truncated) > 0) {
     }
     close(pipefd[0]);
+    if (truncated) vm_sandbox_mark_truncated(out_buf, out_cap, total);
     unlink(prog_tmpl);
     if (timed_out) return 1;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
