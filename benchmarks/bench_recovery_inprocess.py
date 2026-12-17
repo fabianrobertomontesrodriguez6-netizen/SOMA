@@ -33,13 +33,10 @@ def main():
              for i in range(10000)])
         con.commit()
         con.close()
-        binary = str(tmp / "bench_rec")
-        srcs = [str(ROOT / "benchmarks" / "bench_recovery_inprocess.c")] + [
-            str(ROOT / "src/runtime" / f)
-            for f in ("neuron.c", "synapse.c", "sim.c", "vm.c", "lexicon.c")]
-        cmd = (["cc", "-O2", "-std=c11", "-I", str(ROOT / "src/runtime")]
-               + srcs + ["-o", binary, "-lm", "-l:libsqlite3.so.0"])
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        binary = str(ROOT / "build" / "bench_recovery_inprocess")
+        r = subprocess.run(["make", "-s", "-C", str(ROOT),
+                            "build/bench_recovery_inprocess"],
+                           capture_output=True, text=True)
         if r.returncode != 0:
             print("compilación fallida:\n", r.stderr[-1500:])
             return 1

@@ -28,6 +28,7 @@ static void usage(FILE *out)
         "  soma_sim script-run DB NOMBRE [TIMEOUT_S]    ejecutar script recuperado en sandbox (proceso hijo, BD solo lectura)\n"
         "  soma_sim escuchar [WAV]                      escribir lo que se dice al microfono (o en el WAV)\n"
         "  soma_sim decir TEXTO [WAV]                   decir TEXTO por el altavoz (o escribirlo en el WAV)\n"
+        "  soma_sim grabar WAV                          grabar del microfono como escuchar(), sin transcribir\n"
         "\n"
         "Opciones comunes:\n"
         "  --duration MS   duracion de la simulacion en ms\n"
@@ -1018,6 +1019,32 @@ static int cmd_escuchar(int argc, char **argv)
     return 0;
 }
 
+/* Graba como escuchar() (espera a que se hable, corta tras 0.8 s de
+ * silencio) y guarda el audio: para probar modelos con la misma voz. */
+static int cmd_grabar(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "Uso: soma_sim grabar WAV\n");
+        return 2;
+    }
+    char err[512] = "";
+    float *pcm = NULL;
+    size_t n = 0;
+    int rc = voz_grabar(10.0, 30.0, &pcm, &n, err, sizeof(err));
+    if (rc == 0 && n == 0) {
+        fprintf(stderr, "no se oyo nada en 10 s\n");
+        return 1;
+    }
+    if (rc == 0) rc = voz_escribir_wav(argv[2], pcm, n, VOZ_RATE, err, sizeof(err));
+    free(pcm);
+    if (rc != 0) {
+        fprintf(stderr, "error: %s\n", err);
+        return 1;
+    }
+    fprintf(stderr, "%.1f s grabados\n", (double)n / VOZ_RATE);
+    return 0;
+}
+
 static int cmd_decir(int argc, char **argv)
 {
     if (argc < 3) {
@@ -1090,6 +1117,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "escuchar") == 0) {
         return cmd_escuchar(argc, argv);
+    }
+    if (strcmp(argv[1], "grabar") == 0) {
+        return cmd_grabar(argc, argv);
     }
     if (strcmp(argv[1], "decir") == 0) {
         return cmd_decir(argc, argv);

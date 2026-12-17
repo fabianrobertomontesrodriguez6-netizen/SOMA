@@ -61,6 +61,11 @@ $(TEST_SYNAPSE): tests/test_synapse.c $(RT_SRC) $(RT_HDR) $(WHISPER_LIBS) | $(BU
 $(TEST_VM): tests/test_vm.c $(RT_SRC) $(RT_HDR) $(WHISPER_LIBS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(VOZ_CPPFLAGS) $(CFLAGS) tests/test_vm.c $(RT_SRC) -o $@ $(ALL_LDLIBS)
 
+# Benchmarks en C enlazados con el runtime (benchmarks/bench_X.c ->
+# build/bench_X): los compilan sus scripts de Python con `make`.
+$(BUILD_DIR)/bench_%: benchmarks/bench_%.c $(RT_SRC) $(RT_HDR) $(WHISPER_LIBS) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(VOZ_CPPFLAGS) $(CFLAGS) $< $(RT_SRC) -o $@ $(ALL_LDLIBS)
+
 test: $(SOMA_SIM) $(TEST_NEURON) $(TEST_SYNAPSE) $(TEST_VM)
 	./$(TEST_NEURON)
 	./$(TEST_SYNAPSE)
