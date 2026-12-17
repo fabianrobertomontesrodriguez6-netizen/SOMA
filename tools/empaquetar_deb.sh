@@ -12,6 +12,7 @@
 #     src/runtime/*.c *.h   las fuentes que `soma run` compila con gcc
 #     extensions/           lexico, sinonimos y vec0.so
 #     modelos/              el modelo de whisper de escuchar(), si existe
+#     lib/                  modulos para `import` (aprende.soma)
 #     examples/  VERSION
 #   /usr/bin/soma           lanzador del frontend
 #   /usr/bin/soma_sim       enlace al runtime
@@ -39,13 +40,14 @@ trap 'rm -rf "$TMP"' EXIT
 PKG=$TMP/soma
 LIB=$PKG$DESTINO
 DOC=$PKG/usr/share/doc/soma
-mkdir -p "$LIB/build" "$LIB/src/soma" "$LIB/src/runtime" "$LIB/extensions" \
+mkdir -p "$LIB/build" "$LIB/src/soma" "$LIB/src/runtime" "$LIB/extensions" "$LIB/lib" \
          "$PKG/usr/bin" "$DOC" "$PKG/DEBIAN"
 
 install -m 755 -s build/deb/soma_sim "$LIB/build/soma_sim"
 install -m 644 src/soma/*.py "$LIB/src/soma/"
 install -m 644 src/runtime/*.c src/runtime/*.h "$LIB/src/runtime/"
 install -m 644 VERSION "$LIB/VERSION"
+install -m 644 lib/*.soma "$LIB/lib/"
 cp -r examples "$LIB/examples"
 find "$LIB/examples" -type f -exec chmod 644 {} +
 install -m 644 extensions/lexico_es.bin extensions/sinonimos_es.txt \
@@ -141,6 +143,12 @@ E=$P/raiz/usr/lib/soma/examples
         'recordar "mi perro se llama Toby"' \
         'imprimir(recuperar_similar("como se llama mi can"))' > p.soma
     [ "$("$B/soma" vmrun p.soma m.db)" = "mi perro se llama Toby" ]
+    printf '%s\n' 'neuron LIF { i_ext: 0pA }' 'import aprende' \
+        'aprender_con_recompensa(200)' 'sec = secuencia_de("hola")' \
+        'ensenar(sec, ["buenos", "dias", FIN])' \
+        'imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))' \
+        > i.soma
+    [ "$("$B/soma" vmrun i.soma)" = "buenos dias" ]
     printf 'PUSH_CONST 7\nPRINT\nHALT\n' > s.txt
     "$B/soma_sim" script-save m.db s s.txt >/dev/null
     [ "$("$B/soma_sim" script-run m.db s)" = "7" ]

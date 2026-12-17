@@ -2718,6 +2718,97 @@ imprimir(usar("eco", ["uno"])["salida"], usar("eco", ["dos"])["codigo"])
                 self.assertIn(message, r.stderr)
 
 
+class TestImport(TestTextBase):
+    """import nombre: modulos .soma junto al programa o en lib/."""
+
+    def _program(self, tmp, files, main):
+        for name, text in files.items():
+            (Path(tmp) / f"{name}.soma").write_text(text, encoding="utf-8")
+        path = Path(tmp) / "main.soma"
+        path.write_text(self.HEAD + main, encoding="utf-8")
+        # Desde otra carpeta: los modulos se buscan junto al programa.
+        return run_soma_cli("vmrun", str(path))[0]
+
+    def test_shared_names_and_loaded_once(self):
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            r = self._program(tmp, {"saludos": """
+contador = 1
+fn saluda(quien) { retorna "hola " + quien }
+imprimir("cargando")
+"""}, "import saludos\nimport saludos\ncontador = contador + 1\n"
+      'imprimir(saluda("Ana"), contador)\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["cargando", "hola Ana", "2"])
+
+    def test_errors_say_which_file(self):
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            files = {"calc": "\nfn divide(a, b) { retorna a / b }\n",
+                     "roto": "x = (1 +\n", "a": "import b\n",
+                     "b": "import a\n",
+                     "conneu": "neuron LIF { i_ext: 0pA }\n",
+                     "conper": 'persona { nombre: "x" }\n'}
+            for main, message in {
+                "import calc\nimprimir(divide(1, 0))":
+                    "error VM calc.soma l2:c29: division por cero",
+                "import roto": "Error: Sintaxis error roto.soma l",
+                "import nada": "no se encuentra el modulo nada",
+                "import a": "b.soma l1:c8: import circular: a -> b -> a",
+                "import conneu": "neuron: solo en el programa principal",
+                "import conper": "persona: solo en el programa principal",
+                "import calc como c": "import ... como: aun no",
+            }.items():
+                with self.subTest(main=main):
+                    r = self._program(tmp, files, main + "\n")
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(message, r.stderr)
+
+    def test_library_from_lib(self):
+        # lib/aprende.soma se encuentra aunque el programa este en otro sitio.
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            r = self._program(tmp, {}, """
+import aprende
+aprender_con_recompensa(200)
+sec = secuencia_de("hola")
+ensenar(sec, ["buenos", "dias", FIN])
+imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "buenos dias\n")
+
+
+class TestAssistant(unittest.TestCase):
+    """examples/asistente.soma: aprende respuestas con acciones (!hora...)."""
+
+    def test_learns_actions_and_remembers(self):
+        demo = str(EXAMPLES / "asistente.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_asi_") as tmp:
+            def talk(*lines):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "a.db")], capture_output=True, text=True,
+                    input="\n".join(lines) + "\n", cwd=ROOT, timeout=300,
+                    start_new_session=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.splitlines()[1:]
+            out = talk("soy Fabian", "que hora es", "no: son las !hora",
+                       "como te llamas", "no: me llamo !nombre",
+                       "como te llamas", "dime la hora", "adios")
+            self.assertEqual(out[:4], ["Hola, Fabian.",
+                                       "No se que decir. Enseñame con no: "
+                                       "y la respuesta.", "Entendido.",
+                                       out[3]])
+            self.assertEqual(out[4:6], ["Entendido.", "me llamo Ada"])
+            self.assertRegex(out[6], r"^son las \d\d:\d\d$")
+            # Otra sesion: recuerda lo aprendido y quien dijo que.
+            out = talk("soy Ana", "como te llamas", "que te conte hoy",
+                       "no: me dijiste !hoy", "soy Fabian", "que te conte hoy",
+                       "adios")
+            self.assertEqual(out[:2], ["Hola, Ana.", "me llamo Ada"])
+            self.assertEqual(out[-2:], [
+                "me dijiste dime la hora; como te llamas; como te llamas; "
+                "que hora es", "Hasta luego."])
+
+
 class TestVoice(TestTextBase):
     """escuchar()/decir(): voz dentro del runtime (whisper.cpp y espeak-ng).
     Con un WAV como argumento no hacen falta microfono ni altavoz."""

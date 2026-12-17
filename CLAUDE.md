@@ -223,6 +223,26 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   al sandbox y a las herramientas.
 - `vm->readonly` marca el hijo del sandbox: ahí `usar` falla.
 
+## import y asistente (rama `voz`, 2026-12-17; paso 7)
+
+`import nombre` (`_parse_import`): busca `nombre.soma` junto al programa y
+luego en `lib/` (ROOT/lib; en el paquete `/usr/lib/soma/lib`). El módulo se
+analiza con su propio `Parser` que **comparte** `_variables` y `_functions`
+(un espacio de nombres); su cuerpo se añade en el punto del import. Una vez
+por módulo; ciclos y declaraciones (neuron, persona…) son error. Posiciones
+del módulo: `_tag_positions` las pasa a (línea, col, fichero) y el
+ensamblador las anota `#@L:C@fichero`; `VmInstr.file` las lleva y
+`main.c` imprime `error VM fichero lL:cC`. `parse_soma`/`soma_vm_text`
+reciben `path` para resolver imports (sin él, el directorio actual).
+
+- `lib/aprende.soma` es el núcleo de `vm_dialogo_aprende_demo` (sacado tal
+  cual; los benchmarks del diálogo siguen pasando por la demo).
+- `examples/asistente.soma`: aprende respuestas con acciones `!x` que
+  `accion()` sustituye (herramientas, persona, interlocutor, `recuerdos`).
+  Tests: `TestImport`, `TestAssistant`.
+- Detalle: el apunte de la red se guarda con `interlocutor("")`, o saldría
+  en `recuerdos` de la persona.
+
 ## Ola EN CURSO: voz (rama `voz`, 2026-12-17)
 
 Paso 1 de la ola SIGUIENTE. Decisión: voz **dentro del proceso** (whisper.cpp
@@ -339,8 +359,8 @@ con programas falsos en los tests para que `make test` no necesite modelos.
    lenguaje de Soma, sin preentrenar. No volver a proponerlo.
 6. **Planificación**: el orden de la entrada ya se distingue; falta generar
    secuencias de pasos (la respuesta por posiciones es la base).
-7. **Aprendizaje de correcciones**: ya cubierto por `aprender_caso` y el
-   diálogo; solo conectarlo.
+7. **Aprendizaje de correcciones**: hecho, conectado en
+   `examples/asistente.soma` (ver «import y asistente»).
 
 ## Ola: aprender sin olvidar (2026-12-16)
 

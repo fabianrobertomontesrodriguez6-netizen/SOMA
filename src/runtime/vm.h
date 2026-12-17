@@ -311,6 +311,7 @@ typedef struct {
     const char *text; /* operando de texto (MEM_*), o NULL */
     int line;        /* posicion en el .soma de origen; 0 = desconocida */
     int column;
+    const char *file; /* modulo importado de origen, o NULL (el principal) */
 } VmInstr;
 
 typedef struct Vm Vm;
@@ -376,6 +377,8 @@ const char *vm_error(const Vm *vm);
 /* Posicion en el .soma de la instruccion que fallo en la ultima vm_run:
  * 1 si se conoce (marca #@linea:columna del ensamblador), 0 si no. */
 int vm_error_position(const Vm *vm, int *line, int *column);
+/* Modulo (fichero importado) donde fallo, o NULL si fue el principal. */
+const char *vm_error_file(const Vm *vm);
 
 /* Ensambla texto a instrucciones. 0 ok (hay que vm_free_program), -1 error. */
 int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len);

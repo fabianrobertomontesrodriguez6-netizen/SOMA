@@ -864,9 +864,11 @@ static int cmd_vm_impl(const char *prog_path, const char *db_path, int readonly)
     if (rc != 0) {
         int line = 0;
         int column = 0;
+        const char *file = vm_error_file(vm);
         if (vm_error_position(vm, &line, &column)) {
-            fprintf(stderr, "error VM l%d:c%d: %s\n", line, column,
-                    vm_error(vm));
+            fprintf(stderr, "error VM %s%sl%d:c%d: %s\n",
+                    file != NULL ? file : "", file != NULL ? " " : "",
+                    line, column, vm_error(vm));
         } else {
             fprintf(stderr, "error VM: %s\n", vm_error(vm));
         }

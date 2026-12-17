@@ -1,0 +1,274 @@
+# Biblioteca: aprender a responder de las correcciones (import aprende).
+#
+# Una red de Soma que aprende que contestar a cada frase:
+#   - cada palabra de la entrada enciende su neurona (y, si el orden de las
+#     palabras llego a cambiar alguna respuesta, cada pareja seguida «a>b»);
+#   - cada palabra de la respuesta es otra neurona, distinta segun su
+#     posicion; la que mas dispara en cada posicion es la que se dice;
+#   - ensenar(secuencia, respuesta) la entrena con recompensa (R-STDP) hasta
+#     saberla con holgura y repasa lo que pudo estropear; si no basta, la red
+#     crece (aprender_caso).
+# Deduce combinaciones que no vio («gato rojo» tras «perro rojo», «gato
+# azul» y «perro azul») y entiende sinonimos por el lexico (parecido).
+#
+# Necesita una neurona declarada antes del import: la 0 sirve de molde para
+# las que crea. Uso minimo (ver examples/vm_dialogo_aprende_demo.soma):
+#   neuron LIF { i_ext: 0pA }
+#   import aprende
+#   aprender_con_recompensa(200)
+#   sec = secuencia_de("hola")
+#   ensenar(sec, ["buenos", "dias", FIN])
+#   imprimir(leer_respuesta(activar(entradas_de(sec), [])))
+# Guardar y seguir otro dia: guardar "x" + recordar apuntar(); al volver,
+# cargar "x" + leer_apunte(recuperar_texto("nombres\t")).
+# Explicado en docs/LENGUAJE.md («Un dialogo que aprende»).
+
+palabras = {}               # palabra o pareja "a>b" -> neurona de entrada
+entradas = []               # todas las neuronas de entrada, sin repetir
+ranuras = []                # por posicion: {palabra de la respuesta: neurona}
+salidas = []                # todas las neuronas de respuesta
+lecciones = {}              # lo enseñado: [entradas, respuesta, palabras en orden]
+con_orden = {}              # conjuntos de palabras cuyo orden cambia la respuesta
+esperado = {}
+HOLGURA = 6                 # spikes de ventaja con los que da algo por sabido
+FIN = "."                   # marca el final de la respuesta
+
+# --- Memoria: la red va en el snapshot y los nombres, en un recuerdo ------
+
+fn numeros(lista) {
+    textos = []
+    para n en lista { agregar(textos, texto(n)) }
+    retorna unir(textos, " ")
+}
+
+fn apuntar() {
+    partes = ["nombres"]
+    para p en palabras { agregar(partes, "p=" + texto(palabras[p]) + "=" + p) }
+    k = 0
+    para r en ranuras {
+        para p en r { agregar(partes, "r" + texto(k) + "=" + texto(r[p]) + "=" + p) }
+        k = k + 1
+    }
+    para c en con_orden { agregar(partes, "o=" + numeros(con_orden[c]) + "=") }
+    para c en lecciones {
+        agregar(partes, "l=" + numeros(lecciones[c][2]) + "=" + unir(lecciones[c][1], " "))
+    }
+    retorna unir(partes, "\t")
+}
+
+fn leer_apunte(apunte) {
+    para parte en trozo(dividir(apunte, "\t"), 1) {
+        campos = dividir(parte, "=")
+        dato = unir(trozo(campos, 2), "=")
+        si campos[0] == "p" {
+            n = numero(campos[1])
+            palabras[dato] = n
+            si no contiene(entradas, n) { agregar(entradas, n) }
+        } sino si campos[0] == "o" o campos[0] == "l" {
+            lista = []
+            para n en dividir(campos[1]) { agregar(lista, numero(n)) }
+            si campos[0] == "o" { con_orden[texto(lista)] = lista } sino {
+                lecciones[texto(lista)] = [entradas_de(lista), dividir(dato), lista]
+            }
+        } sino {
+            k = numero(trozo(campos[0], 1))
+            mientras longitud(ranuras) <= k { agregar(ranuras, {}) }
+            ranuras[k][dato] = numero(campos[1])
+            agregar(salidas, numero(campos[1]))
+        }
+    }
+}
+
+# --- La red ---------------------------------------------------------------
+
+# Conexion que nace floja: gana o pierde fuerza cuando se le enseña.
+fn unir_floja(pre, post) { fijar_peso(conectar(pre, post, 20), 0.2) }
+
+fn limpiar(frase) {
+    para signo en ["¿", "?", "¡", "!", ".", ",", ";", ":"] {
+        frase = unir(dividir(frase, signo), " ")
+    }
+    retorna dividir(minusculas(frase))
+}
+
+fn neurona_de(clave) {
+    si no contiene(palabras, clave) {
+        n = crear_neurona(0)
+        para j en salidas { unir_floja(n, j) }
+        palabras[clave] = n
+        agregar(entradas, n)
+    }
+    retorna palabras[clave]
+}
+
+# Una palabra nueva que el lexico relaciona con una conocida (otra forma o un
+# sinonimo) comparte su neurona: «automóvil» sabe lo que ya sabia «coche».
+# Parecido 1 es la misma palabra con otra tilde («té» y «te»): no cuenta.
+fn conocida(p) {
+    si no contiene(palabras, p) {
+        mejor = "" m = 0
+        para q en palabras {
+            si no contiene(q, ">") {
+                cuanto = parecido(p, q)
+                si cuanto >= 0.6 y cuanto < 1 y cuanto > m { m = cuanto mejor = q }
+            }
+        }
+        si mejor != "" { palabras[p] = palabras[mejor] }
+    }
+    retorna neurona_de(p)
+}
+
+# Las neuronas de las palabras de una frase, en orden y con repeticiones.
+fn secuencia_de(frase) {
+    sec = []
+    para p en limpiar(frase) { agregar(sec, conocida(p)) }
+    retorna sec
+}
+
+fn conjunto(sec) {
+    lista = []
+    para n en sec { si no contiene(lista, n) { agregar(lista, n) } }
+    retorna ordenar(lista)
+}
+
+# Cada palabra enciende su neurona. Pero si el orden de esas palabras ya
+# cambio alguna respuesta («perro muerde hombre» / «hombre muerde perro»), la
+# frase se representa por sus parejas de palabras seguidas, cada una con su
+# neurona: las palabras sueltas empujarian por igual a las dos respuestas y
+# empatarian. Solo en ese caso: con parejas siempre, cada frase tiene el
+# doble de entradas y la red distingue peor (88 % frente a 100 % con 6 frases).
+fn entradas_de(sec) {
+    lista = conjunto(sec)
+    si no contiene(con_orden, texto(lista)) { retorna lista }
+    pares = []
+    para k en rango(1, longitud(sec)) {
+        par = neurona_de(texto(sec[k - 1]) + ">" + texto(sec[k]))
+        si no contiene(pares, par) { agregar(pares, par) }
+    }
+    si no pares { retorna lista }   # una sola palabra («hola» frente a «hola hola»)
+    retorna ordenar(pares)
+}
+
+# Crea las neuronas de respuesta que falten; devuelve si ha creado alguna.
+fn preparar(respuesta) {
+    creadas = falso k = 0
+    para p en respuesta {
+        si k == longitud(ranuras) { agregar(ranuras, {}) }
+        si no contiene(ranuras[k], p) {
+            n = crear_neurona(0)
+            para q en entradas { unir_floja(q, n) }
+            ranuras[k][p] = n
+            agregar(salidas, n)
+            creadas = verdadero
+        }
+        k = k + 1
+    }
+    retorna creadas
+}
+
+# Enciende las palabras y devuelve los spikes de cada neurona de respuesta.
+# Con `buenas` le enseña: empuja esas y calla las demas. Lo hace 1 ms despues
+# de las palabras: si fuera antes, las conexiones aprenderian al reves.
+fn activar(lista, buenas) {
+    pensar 600              # deja que se apague lo anterior
+    antes = {}
+    para j en salidas { antes[j] = spikes(j) }
+    para i en lista { excitar i con 300 }
+    pensar 10
+    si buenas { para j en salidas { excitar j con 1800 * contiene(buenas, j) - 1500 } }
+    pensar 990
+    para i en lista { excitar i con -300 }
+    si buenas { para j en salidas { excitar j con 1500 - 1800 * contiene(buenas, j) } }
+    para j en salidas { antes[j] = spikes(j) - antes[j] }
+    retorna antes
+}
+
+# La palabra con mas spikes de cada posicion, hasta el final.
+fn leer_respuesta(cuenta) {
+    dicho = []
+    para r en ranuras {
+        mejor = FIN maximo = 0
+        para p en r {
+            si cuenta[r[p]] == maximo { mejor = FIN }
+            si cuenta[r[p]] > maximo { maximo = cuenta[r[p]] mejor = p }
+        }
+        si mejor == FIN { retorna dicho }
+        agregar(dicho, mejor)
+    }
+    retorna dicho
+}
+
+# Ventaja de la respuesta correcta sobre la segunda, en su peor posicion.
+fn ventaja(cuenta, respuesta) {
+    peor = 1000 k = 0
+    para p en respuesta {
+        rival = 0
+        para q en ranuras[k] {
+            si q != p { rival = max(rival, cuenta[ranuras[k][q]]) }
+        }
+        peor = min(peor, cuenta[ranuras[k][p]] - rival)
+        k = k + 1
+    }
+    retorna peor
+}
+
+# Practica hasta saberlo con holgura, no solo hasta acertar: es lo que le
+# permite separar que palabra causa que, y deducir lo que no ha visto.
+fn practicar(lista, respuesta, tope) {
+    buenas = [] k = 0
+    para p en respuesta { agregar(buenas, ranuras[k][p]) k = k + 1 }
+    para vez en rango(tope) {
+        v = ventaja(activar(lista, []), respuesta)
+        si v >= HOLGURA { retorna vez }
+        recompensar(-1)     # debilita lo que la red ha dicho sola...
+        si v <= 0 { aprender_caso(esperado, lista, salidas, -1) }  # crece si no puede
+        activar(lista, buenas)
+        recompensar(1)      # ...y refuerza lo que deberia decir
+    }
+    retorna tope
+}
+
+fn comparten(a, b) {
+    para x en a { si contiene(b, x) { retorna verdadero } }
+    retorna falso
+}
+
+# Si otra leccion tiene las mismas palabras en otro orden y otra respuesta,
+# el orden importa para ese conjunto: sus lecciones pasan a usar parejas.
+# La misma frase con otra respuesta es una correccion, no un conflicto.
+fn vigilar_orden(sec, respuesta) {
+    lista = conjunto(sec)
+    si contiene(con_orden, texto(lista)) { retorna falso }
+    para clave en lecciones {
+        otra = lecciones[clave]
+        si texto(otra[2]) != texto(sec) y texto(conjunto(otra[2])) == texto(lista) y texto(otra[1]) != texto(respuesta) {
+            con_orden[texto(lista)] = lista
+            para c en lecciones {
+                si texto(conjunto(lecciones[c][2])) == texto(lista) {
+                    lecciones[c][0] = entradas_de(lecciones[c][2])
+                }
+            }
+            retorna verdadero
+        }
+    }
+    retorna falso
+}
+
+# Aprende y repasa lo que eso puede haber estropeado: lo que comparte palabras
+# o, si hay palabras de respuesta nuevas que compiten, todo.
+fn ensenar(sec, respuesta) {
+    todo = preparar(respuesta)
+    vigilar_orden(sec, respuesta)
+    lista = entradas_de(sec)
+    lecciones[texto(sec)] = [lista, respuesta, sec]
+    para repaso en rango(6) {
+        correcciones = 0
+        para clave en lecciones {
+            caso = lecciones[clave]
+            si todo o comparten(caso[0], lista) {
+                correcciones = correcciones + practicar(caso[0], caso[1], 8)
+            }
+        }
+        si correcciones == 0 { retorna 0 }
+    }
+}

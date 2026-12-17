@@ -1,0 +1,115 @@
+# Asistente: todo lo de Soma junto, sin nada externo para entender.
+#   soma vmrun examples/asistente.soma asistente.db
+#
+# No trae respuestas: las aprende de ti con su red (lib/aprende.soma).
+#   soy NOMBRE        dice con quien habla (se recuerda quien dijo cada cosa)
+#   no: RESPUESTA     le enseña lo que debio contestar
+#   bien              confirma lo que acaba de decir
+#   adios             guarda lo aprendido y termina
+#
+# Una palabra de la respuesta que empieza por «!» es una accion: al decirla,
+# se cambia por su resultado.
+#   !hora !fecha !espacio   herramientas del sistema (declaradas abajo)
+#   !nombre                 su nombre (persona)
+#   !tu                     con quien habla
+#   !hoy                    lo que esa persona le ha contado hoy
+# Ejemplo:  que hora es  ->  no: son las !hora
+#           como te llamas  ->  no: me llamo !nombre
+# y despues «dime la hora» ya contesta solo: comparte palabras con lo
+# aprendido. Con VOZ = verdadero escucha por el microfono y habla.
+neuron LIF { i_ext: 0pA }   # molde de las neuronas que crea la red
+launch { dt 0.1 }
+
+persona { nombre: "Ada", voz: "es+f3", velocidad: 165, estilo: "cercano" }
+
+herramienta hora    { cmd: "date +%H:%M", permiso: "libre" }
+herramienta fecha   { cmd: "date +%d/%m/%Y", permiso: "libre" }
+herramienta espacio { cmd: "df -h --output=avail /", permiso: "libre" }
+
+import aprende
+
+VOZ = falso
+
+fn oir() {
+    si VOZ { retorna escuchar() }
+    retorna leer_texto()
+}
+
+fn hablar(t) {
+    imprimir(t)
+    si VOZ { decir(t) }
+}
+
+# El resultado de una accion «!x», o la palabra tal cual si no lo es.
+fn accion(p) {
+    si trozo(p, 0, 1) != "!" { retorna p }
+    nombre = trozo(p, 1)
+    si nombre == "nombre" { retorna persona("nombre") }
+    si nombre == "tu" {
+        si interlocutor() == "" { retorna "alguien" }
+        retorna interlocutor()
+    }
+    si nombre == "hoy" {
+        dicho = recuerdos(interlocutor(), "hoy")
+        si no dicho { retorna "nada" }
+        retorna unir(dicho, "; ")
+    }
+    si nombre == "espacio" {
+        r = usar("espacio")
+        si no r["ok"] { retorna "(no he podido mirarlo)" }
+        retorna dividir(r["salida"])[1]
+    }
+    si nombre == "hora" o nombre == "fecha" {
+        retorna usar(nombre)["salida"]
+    }
+    retorna "(no se hacer " + nombre + ")"
+}
+
+fn decir_respuesta(palabras_dichas) {
+    partes = []
+    para p en palabras_dichas { agregar(partes, accion(p)) }
+    hablar(unir(partes, " "))
+}
+
+# --- Memoria entre sesiones -------------------------------------------------
+
+apunte = recuperar_texto("nombres\t")
+si apunte != "" {
+    cargar "asistente"
+    leer_apunte(apunte)
+}
+aprender_con_recompensa(200)
+
+hablar("Hola, soy " + persona("nombre") + ". ¿Quien eres? Di: soy y tu nombre.")
+ultima = [] secuencia = [] dicho = []
+seguir = verdadero
+mientras seguir y (VOZ o hay_entrada()) {
+    frase = oir()
+    orden = minusculas(frase)
+    si orden == "adios" o orden == "adiós" {
+        seguir = falso
+    } sino si trozo(orden, 0, 4) == "soy " {
+        interlocutor(trozo(frase, 4))
+        hablar("Hola, " + interlocutor() + ".")
+    } sino si orden == "bien" {
+        si dicho { ensenar(secuencia, dicho + [FIN]) hablar("Apuntado.") }
+    } sino si trozo(orden, 0, 3) == "no:" {
+        correcta = dividir(trozo(frase, 3))
+        si ultima y correcta {
+            ensenar(secuencia, correcta + [FIN])
+            hablar("Entendido.")
+        }
+    } sino si limpiar(frase) {
+        secuencia = secuencia_de(frase)
+        ultima = entradas_de(secuencia)
+        dicho = leer_respuesta(activar(ultima, []))
+        si dicho { decir_respuesta(dicho) } sino {
+            hablar("No se que decir. Enseñame con no: y la respuesta.")
+        }
+        recordar frase      # despues: «que te conte hoy» no se incluye
+    }
+}
+guardar "asistente"
+interlocutor("")    # el apunte de la red no lo dijo nadie
+recordar apuntar() como semantica
+hablar("Hasta luego.")

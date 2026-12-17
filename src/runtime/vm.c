@@ -203,6 +203,7 @@ struct Vm {
     char error[128];
     int error_line; /* posicion .soma de la instruccion en curso */
     int error_column;
+    const char *error_file; /* su modulo (apunta al programa) o NULL */
 };
 
 static int vm_fail(Vm *vm, const char *message)
@@ -1834,6 +1835,11 @@ int vm_error_position(const Vm *vm, int *line, int *column)
     if (line != NULL) *line = vm->error_line;
     if (column != NULL) *column = vm->error_column;
     return 1;
+}
+
+const char *vm_error_file(const Vm *vm)
+{
+    return (vm != NULL && vm->error_line > 0) ? vm->error_file : NULL;
 }
 
 /* --- Valores de la pila ------------------------------------------------
@@ -6850,6 +6856,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         const VmInstr *in = &code[pc];
         vm->error_line = in->line;
         vm->error_column = in->column;
+        vm->error_file = in->file;
         if (vm->heap_bytes > vm->heap_gc_at) {
             vm_collect(vm);
             if (vm->heap_bytes > VM_MAX_HEAP_BYTES) {
@@ -8352,6 +8359,7 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
     char *save = NULL;
     char *line = strtok_r(copy, "\n", &save);
     int failed = 0;
+    char *src_file = NULL; /* modulo de la linea en curso, hasta guardarla */
     while (line != NULL && !failed) {
         /* Comentario: recortar desde el primer '#' fuera de comillas. */
         char *hash = NULL;
@@ -8369,9 +8377,19 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
         int src_line = 0;
         int src_column = 0;
         if (hash != NULL) {
-            if (sscanf(hash, "#@%d:%d", &src_line, &src_column) != 2) {
+            /* #@linea:columna, o #@linea:columna@modulo.soma si la
+             * instruccion viene de un fichero importado */
+            int used = 0;
+            if (sscanf(hash, "#@%d:%d%n", &src_line, &src_column, &used) != 2) {
                 src_line = 0;
                 src_column = 0;
+            } else if (hash[used] == '@' && hash[used + 1] != '\0') {
+                const char *name = hash + used + 1;
+                size_t nl = strcspn(name, " \t\r\n");
+                src_file = (char *)malloc(nl + 1);
+                if (src_file == NULL) { failed = 1; break; }
+                memcpy(src_file, name, nl);
+                src_file[nl] = '\0';
             }
             *hash = '\0';
         }
@@ -8405,6 +8423,7 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
             instr.text = NULL;
             instr.line = src_line;
             instr.column = src_column;
+            instr.file = NULL; /* src_file pasa al guardar la instruccion */
             if (op_found == VM_PUSH_TEXT) {
                 instr.text = vm_unescape(arg);
                 if (instr.text == NULL) { failed = 1; break; }
@@ -8482,11 +8501,16 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
                 *out_code = new_code;
                 cap = new_cap;
             }
+            instr.file = src_file;
+            src_file = NULL;
             (*out_code)[(*out_len)++] = instr;
         }
+        free(src_file); /* linea sin instruccion, o un fallo */
+        src_file = NULL;
         line = strtok_r(NULL, "\n", &save);
     }
     free(copy);
+    free(src_file);
     if (failed) {
         vm_free_program(*out_code, *out_len);
         *out_code = NULL;
@@ -8501,6 +8525,7 @@ void vm_free_program(VmInstr *code, size_t len)
     if (code == NULL) return;
     for (size_t i = 0; i < len; ++i) {
         free((void *)code[i].text);
+        free((void *)code[i].file);
     }
     free(code);
 }

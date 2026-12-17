@@ -19,7 +19,11 @@ Ejecutar desde la raíz del repo, tras `make`.
 | `vm_recompensa_demo.soma` | Aprendizaje por recompensa: asocia señales y respuestas, y las cambia (solo `vmrun`) |
 | `vm_crecimiento_demo.soma` | Una red que crea una neurona cuando no puede resolver una tarea (solo `vmrun`) |
 | `vm_aprendizaje_estable_demo.soma` | Aprende 18 casos por etapas sin olvidar los primeros (solo `vmrun`, unos 20 s) |
-| `vm_dialogo_aprende_demo.soma` | Diálogo que aprende de tus respuestas («bien», «no: …»), deduce combinaciones que no le enseñaste, entiende sinónimos y distingue el orden cuando importa (solo `vmrun`) |
+| `vm_dialogo_aprende_demo.soma` | Diálogo que aprende de tus respuestas («bien», «no: …»), deduce combinaciones que no le enseñaste, entiende sinónimos y distingue el orden cuando importa; la red está en `lib/aprende.soma` (solo `vmrun`) |
+| `vm_voz_demo.soma` | Conversación por voz con persona (Ada): recuerda lo que le cuentas (necesita micrófono) |
+| `vm_episodica_demo.soma` | Memoria episódica: quién te dijo cada cosa y cuándo («soy Ana», «que te dije hoy») |
+| `vm_herramientas_demo.soma` | Herramientas del sistema con lista blanca y confirmación (hora, fecha, espacio) |
+| `asistente.soma` | El asistente: aprende respuestas con acciones (`!hora`, `!nombre`, `!hoy`…), sabe con quién habla y recuerda entre sesiones; voz opcional |
 
 ```sh
 python3 -m src.soma run   examples/example1_neuron.soma     # vía C, escribe run.csv

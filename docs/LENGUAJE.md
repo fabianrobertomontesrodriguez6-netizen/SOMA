@@ -735,7 +735,7 @@ para ajustarla:
 ### Un diálogo que aprende
 
 `examples/vm_dialogo_aprende_demo.soma` es un programa completo que aprende a contestar
-conversando. Escribes una frase; si la respuesta no es la buena, se la enseñas con
+conversando (la red está en el módulo `lib/aprende.soma`, ver «Módulos»). Escribes una frase; si la respuesta no es la buena, se la enseñas con
 `no: respuesta`, y con `bien` la confirmas. `adios` guarda lo aprendido y, con una base de
 datos, sigue otro día donde lo dejó:
 
@@ -926,6 +926,72 @@ si r["codigo"] == -1 { imprimir("No me dejaron.") }
 - Un script lanzado con `ejecutar` (sandbox) no puede usar herramientas.
 - Demo: `examples/vm_herramientas_demo.soma` (hora, fecha, espacio libre y una con
   confirmación).
+
+### Módulos: `import`
+
+`import nombre` lee `nombre.soma` y lo pone en ese punto del programa: así una red o unas
+funciones se escriben una vez y se usan desde varios programas.
+
+```soma
+neuron LIF { i_ext: 0pA }
+import aprende                  # lib/aprende.soma: la red que aprende a responder
+aprender_con_recompensa(200)
+sec = secuencia_de("hola")
+ensenar(sec, ["buenos", "dias", FIN])
+imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))   # buenos dias
+```
+
+- **Dónde se busca**: junto al programa que lo importa y, si no está, en la carpeta `lib/`
+  de Soma (en el paquete, `/usr/lib/soma/lib`).
+- **Un solo espacio de nombres**: las funciones y las variables globales del módulo son las
+  del programa, como si su código estuviera escrito en el lugar del `import`. Dos
+  funciones con el mismo nombre son un error. Las sentencias sueltas del módulo (por
+  ejemplo, crear sus diccionarios) se ejecutan en ese punto.
+- **Una vez**: importar dos veces el mismo módulo no lo repite. Un ciclo (`a` importa `b`
+  y `b` importa `a`) es un error que muestra la cadena.
+- **Qué no puede tener un módulo**: `neuron`, `synapse`, `network`, `launch`, `persona` ni
+  `herramienta`; eso es del programa principal. Un módulo que necesite neuronas las crea
+  con `crear_neurona` (por eso `aprende` pide una neurona declarada antes del `import`).
+- **Errores**: dicen el fichero, `Sintaxis error aprende.soma l12:c5: ...` o
+  `error VM calc.soma l2:c29: division por cero`.
+- `import nombre como alias` (de la gramática de la tesis) aún no existe: necesita el acceso
+  con punto.
+
+Módulos que trae Soma en `lib/`:
+
+| Módulo | Qué da |
+|---|---|
+| `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `apuntar`/`leer_apunte`, `limpiar` y `FIN` (ver «Un diálogo que aprende») |
+
+### El asistente
+
+`examples/asistente.soma` junta todo lo anterior en un programa: persona, voz opcional,
+interlocutor, memoria episódica, herramientas y la red de `aprende`. No trae respuestas:
+las aprende de ti, y una palabra de la respuesta que empieza por `!` es una **acción** que
+se cambia por su resultado al decirla.
+
+```
+soy Fabian
+Hola, Fabian.
+que hora es
+No se que decir. Enseñame con no: y la respuesta.
+no: son las !hora
+Entendido.
+como te llamas
+son las 15:02                ← con una sola lección, contesta lo único que sabe
+no: me llamo !nombre
+Entendido.
+como te llamas
+me llamo Ada
+dime la hora
+son las 15:02                ← nunca se lo enseñaron así: lo deduce la red
+```
+
+Acciones: `!hora`, `!fecha`, `!espacio` (herramientas), `!nombre` (de la persona), `!tu`
+(con quién habla) y `!hoy` (lo que esa persona le ha contado hoy). Para añadir una,
+declara la herramienta y añade su caso en la función `accion`. Lo que entiende lo decide
+la red, no reglas escritas: entender es aprender qué acción va con cada frase. Con
+`VOZ = verdadero` escucha por el micrófono y habla.
 
 ### Funciones
 
@@ -1187,7 +1253,11 @@ Declaradas y verificadas en el repo:
 - El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
 - Cuerpo: no hay `nulo` ni acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
-  funciones no admiten argumentos por nombre ni reasignan globales.
+  funciones no admiten argumentos por nombre ni reasignan globales. `import` no admite
+  `como alias`, y un módulo no tiene espacio de nombres propio.
+- El asistente entiende lo que se le ha enseñado y lo que comparte palabras o sinónimos con
+  eso; con pocas lecciones contesta lo único que sabe a cualquier frase. Aún no planifica
+  varios pasos.
 - `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
 - Memoria: la búsqueda vectorial indexada existe (sqlite-vec, `extensions/vec0.so`, si
   carga), pero falta un modelo semántico propio: el vectorizador por defecto es

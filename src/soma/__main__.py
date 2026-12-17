@@ -53,7 +53,7 @@ def _cmd_vmrun(archivo: str, db: str | None = None) -> int:
     with open(archivo, "r", encoding="utf-8") as f:
         texto = f.read()
 
-    vm_text = soma_vm_text(texto)
+    vm_text = soma_vm_text(texto, archivo)
     binary = ROOT / "build" / "soma_sim"
     if not binary.exists():
         print(f"Error: no existe {binary}; ejecuta `make` primero",
@@ -76,7 +76,7 @@ def _cmd_check(archivo: str) -> int:
     with open(archivo, "r", encoding="utf-8") as f:
         texto = f.read()
 
-    program = parse_soma(texto)
+    program = parse_soma(texto, archivo)
     print(
         f"OK: {len(program.neurons)} neurona(s), "
         f"{len(program.synapses)} sinapsis, "

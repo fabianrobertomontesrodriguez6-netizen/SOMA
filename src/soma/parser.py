@@ -21,16 +21,33 @@ class Token:
 
 
 class SyntaxError(Exception):
-    def __init__(self, message: str, line: int, column: int):
+    def __init__(self, message: str, line: int, column: int, file=None):
         self.message = message
         self.line = line
         self.column = column
-        super().__init__(f"Sintaxis error l{line}:c{column}: {message}")
+        self.file = file  # modulo importado donde esta, o None
+        where = f"{file} " if file else ""
+        super().__init__(
+            f"Sintaxis error {where}l{line}:c{column}: {message}")
+
+
+class _Imports:
+    """Estado de los `import` de un programa: donde buscar, que modulos ya
+    se cargaron (cada uno una vez) y cuales se estan cargando (ciclos)."""
+
+    def __init__(self, base_dir):
+        from pathlib import Path
+        self.dirs = [Path(base_dir),
+                     Path(__file__).resolve().parents[2] / "lib"]
+        self.done = set()
+        self.loading = []
 
 
 class Parser:
-    def __init__(self, tokens: list[Token]):
+    def __init__(self, tokens: list[Token], imports=None, module=None):
         self.tokens = tokens
+        self._imports = imports or _Imports(".")
+        self._module = module   # nombre del fichero si es un modulo
         self.pos = 0
         self.len = len(tokens)
         self._neuron_count = 0
@@ -144,8 +161,22 @@ class Parser:
         while self.pos < self.len:
             tok = self._peek()
             
+            if self._module is not None and (
+                    (tok.type == "KEYWORD" and tok.value in
+                     self.NEURON_KEYWORDS | self.SYNAPSE_KEYWORDS
+                     | self.NETWORK_KEYWORDS | self.LAUNCH_KEYWORDS)
+                    or ((self._at_word("persona") or self._at_word(
+                        "herramienta")) and self._peek_at(1) is not None
+                        and self._peek_at(1).type in ("LBRACE", "IDENT"))):
+                raise SyntaxError(
+                    f"{tok.value}: solo en el programa principal, no en un "
+                    "modulo", tok.line, tok.column)
+
+            if self._at_word("import"):
+                self._parse_import(program)
+
             # Chequear palabra clave neuron
-            if tok.type == "KEYWORD" and tok.value in self.NEURON_KEYWORDS:
+            elif tok.type == "KEYWORD" and tok.value in self.NEURON_KEYWORDS:
                 # Consumir el keyword NEURON/LIF/Izhikevich
                 self._consume("KEYWORD")
                 neuron = self._parse_neuron()
@@ -430,6 +461,61 @@ class Parser:
     # ------------------------------------------------------------------
     # Parsing de launch
     # ------------------------------------------------------------------
+
+    def _parse_import(self, program):
+        """import nombre: lee nombre.soma (junto al programa o en lib/ de
+        Soma) y lo pone en este punto. Sus funciones y variables globales
+        son las del programa (un solo espacio de nombres) y sus sentencias
+        se ejecutan aqui. Cada modulo se carga una vez."""
+        from pathlib import Path
+        from src.soma.lexer import tokenize
+        start = self._consume("IDENT")
+        name_tok = self._expect("IDENT", "se esperaba el nombre del modulo")
+        name = name_tok.value
+        if self._at_word("como"):
+            tok = self._peek()
+            raise SyntaxError("import ... como: aun no (falta el acceso con "
+                              "punto); usa import " + name,
+                              tok.line, tok.column)
+        if name in self._imports.loading:
+            raise SyntaxError(
+                "import circular: " + " -> ".join(
+                    self._imports.loading + [name]),
+                name_tok.line, name_tok.column)
+        if name in self._imports.done:
+            return
+        path = next((d / f"{name}.soma" for d in self._imports.dirs
+                     if (d / f"{name}.soma").is_file()), None)
+        if path is None:
+            raise SyntaxError(
+                f"no se encuentra el modulo {name} ({name}.soma junto al "
+                "programa o en lib/ de Soma)", start.line, start.column)
+        fname = path.name
+        tokens, _, _ = tokenize(path.read_text(encoding="utf-8"))
+        sub = Parser(tokens, self._imports, fname)
+        # Un solo espacio de nombres: globales y funciones compartidas.
+        sub._variables = self._variables
+        sub._functions = self._functions
+        before = set(self._functions)
+        self._imports.loading.append(name)
+        try:
+            module = sub.parse()
+        except SyntaxError as exc:
+            if exc.file is not None:
+                raise
+            raise SyntaxError(exc.message, exc.line, exc.column,
+                              fname) from None
+        except RecursionError:
+            raise SyntaxError("modulo demasiado anidado", 0, 0,
+                              fname) from None
+        finally:
+            self._imports.loading.pop()
+        self._imports.done.add(name)
+        own = [f for n, f in self._functions.items() if n not in before]
+        _tag_positions(module.body, fname)
+        for function in own:
+            _tag_positions(function.body, fname)
+        program.body.extend(module.body)
 
     # Campos de persona con tipo fijo (los demas son libres: texto o numero).
     PERSONA_TEXTS = {"nombre", "voz", "estilo"}
@@ -1321,11 +1407,34 @@ class Parser:
         )
 
 
-def parse_soma(texto: str) -> Program:
-    """Dado el texto de un archivo .soma, retorna un objeto Program."""
+def _tag_positions(node, fname, seen=None):
+    """Anade el fichero a las posiciones (linea, columna) de un modulo, para
+    que sus errores de ejecucion digan donde estan."""
+    if seen is None:
+        seen = set()
+    if isinstance(node, list):
+        for item in node:
+            _tag_positions(item, fname, seen)
+        return
+    if not isinstance(node, (Expr, BodyStatement)) or id(node) in seen:
+        return
+    seen.add(id(node))
+    if node.pos is not None and len(node.pos) == 2:
+        node.pos = (node.pos[0], node.pos[1], fname)
+    for value in vars(node).values():
+        if isinstance(value, (list, Expr, BodyStatement)):
+            _tag_positions(value, fname, seen)
+
+
+def parse_soma(texto: str, path=None) -> Program:
+    """Dado el texto de un archivo .soma, retorna un objeto Program. path:
+    su fichero, para buscar los `import` junto a el (si no, el directorio
+    actual)."""
+    import os
     from src.soma.lexer import tokenize
     tokens, _, _ = tokenize(texto)
-    parser = Parser(tokens)
+    base = os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
+    parser = Parser(tokens, _Imports(base))
     try:
         return parser.parse()
     except RecursionError:
