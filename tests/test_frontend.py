@@ -2,6 +2,7 @@
 
 Ejecutar:  python3 tests/test_frontend.py
 """
+import datetime
 import math
 import os
 import shutil
@@ -2408,6 +2409,189 @@ def _whisper_model():
     env = os.environ.get("SOMA_WHISPER_MODEL")
     path = Path(env) if env else ROOT / "modelos" / "ggml-small-q5_1.bin"
     return path if path.is_file() and path.stat().st_size > 0 else None
+
+
+class TestPersona(TestTextBase):
+    """Bloque persona { nombre, voz, velocidad, tono, estilo, ... }."""
+
+    def test_fields_and_order(self):
+        # Rige desde el principio aunque se escriba despues de usarla.
+        self.assertOutput("""
+imprimir(persona("nombre"))
+persona {
+    nombre: "Ada", estilo: "cercano"
+    edad: 3
+}
+imprimir(persona("estilo"), persona("edad") + 1, persona("nada") == "")
+""", ["Ada", "cercano", "4", "1"])
+        # Sin bloque, cualquier campo es "".
+        self.assertOutput('imprimir(persona("nombre") == "")', ["1"])
+
+    def test_check_shows_the_persona(self):
+        with tempfile.TemporaryDirectory(prefix="soma_per_") as tmp:
+            path = Path(tmp) / "p.soma"
+            path.write_text(self.HEAD + 'persona { nombre: "Ada" }\n',
+                            encoding="utf-8")
+            r, _ = run_soma_cli("check", str(path))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(r.stdout.rstrip().endswith("; persona Ada"))
+            # La via C no tiene cuerpo: la rechaza con un error claro.
+            r, _ = run_soma_cli("run", str(path))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("soma vmrun", r.stderr)
+
+    def test_voice_follows_the_persona(self):
+        def size(persona):
+            with tempfile.TemporaryDirectory(prefix="soma_per_") as tmp:
+                wav = Path(tmp) / "x.wav"
+                r = self.run_body(
+                    persona + f'\ndecir("Una frase para medir la voz", '
+                    f'"{wav}")')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return wav.stat().st_size, wav.read_bytes()
+        normal = size("")
+        rapida = size("persona { velocidad: 300 }")
+        aguda = size("persona { tono: 90 }")
+        self.assertLess(rapida[0], normal[0] * 0.8)
+        self.assertNotEqual(aguda[1], normal[1])
+
+    def test_errors(self):
+        for body, message in {
+            'persona { nombre: "a" } persona { estilo: "b" }':
+                "solo puede haber un bloque persona",
+            'persona { nombre: "a", nombre: "b" }': "campo de persona repetido",
+            "persona { nombre: 3 }": "nombre debe ser un texto",
+            'persona { velocidad: "rapido" }': "velocidad debe ser un numero",
+            "persona { velocidad: 20 }": "de 80 a 450",
+            "persona { tono: 101 }": "de 0 a 100",
+            "persona { estilo: x }": "necesita un texto o un numero",
+            'persona { nombre "a" }': "se esperaba ':'",
+            'persona { nombre: "a"': "falta '}'",
+            "x = persona()": "persona",
+        }.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
+        self.assertFails('persona { voz: "xx-no-existe" }',
+                         "persona: espeak-ng no tiene la voz xx-no-existe")
+        self.assertFails("imprimir(persona(3))", "texto")
+
+
+class TestEpisodic(TestTextBase):
+    """Memoria episodica: interlocutor, recuerdos, quien_dijo y cuando."""
+
+    def _run_db(self, db, body):
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            src = Path(tmp) / "p.soma"
+            src.write_text(self.HEAD + body, encoding="utf-8")
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                capture_output=True, text=True, cwd=ROOT, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()
+
+    def test_who_said_what(self):
+        self.assertOutput("""
+imprimir(interlocutor() == "")
+recordar "el cielo es azul"
+interlocutor("Fabian") imprimir(interlocutor())
+recordar "mi perro se llama Toby"
+recordar "manana voy al taller"
+interlocutor("Ana") recordar "me gusta el te"
+interlocutor("")
+imprimir(recuerdos("Fabian"), recuerdos("Ana", "hoy"), longitud(recuerdos("")))
+imprimir(quien_dijo("me gusta el te"), quien_dijo("el cielo es azul") == "",
+         quien_dijo("nada") == "")
+imprimir(longitud(cuando("mi perro se llama Toby")), cuando("nada") == "")
+""", ["1", "Fabian",
+      '["manana voy al taller", "mi perro se llama Toby"]',
+      '["me gusta el te"]', "4", "Ana", "1", "1", "16", "1"], db=True)
+
+    def test_time_windows(self):
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            self._run_db(db, 'recordar "hoy" recordar "ayer" '
+                             'recordar "hace diez dias" recordar "simulado"')
+            ahora = datetime.datetime.now(datetime.timezone.utc)
+
+            def iso(dias):
+                t = ahora - datetime.timedelta(days=dias)
+                return t.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            con = sqlite3.connect(db)
+            for contenido, fecha in (("ayer", iso(1)),
+                                     ("hace diez dias", iso(10)),
+                                     ("simulado", "12345.0")):
+                con.execute("UPDATE engrams SET creado_en=? WHERE contenido=?",
+                            (fecha, contenido))
+            con.commit()
+            con.close()
+            local = (ahora - datetime.timedelta(days=10)).astimezone()
+            self.assertEqual(self._run_db(db, """
+imprimir(recuerdos("", "hoy"), recuerdos("", "ayer"))
+imprimir(recuerdos("", "semana"), recuerdos("", "mes"))
+imprimir(longitud(recuerdos("")), cuando("simulado") == "")
+imprimir(cuando("hace diez dias"))"""), [
+                '["hoy"]', '["ayer"]', '["ayer", "hoy"]',
+                '["hace diez dias", "ayer", "hoy"]', "4", "1",
+                local.strftime("%Y-%m-%d %H:%M")])
+
+    def test_each_body_has_its_own_episodes(self):
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            self.assertEqual(self._run_db(db, """
+interlocutor("Fabian") recordar "dato de default"
+abrir_sesion "otro" recordar "dato de otro"
+imprimir(recuerdos("Fabian"), quien_dijo("dato de default") == "")
+cerrar_sesion
+imprimir(recuerdos("Fabian"))"""), ['["dato de otro"]', "1",
+                                     '["dato de default"]'])
+
+    def test_old_db_gets_the_column(self):
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            self._run_db(db, 'recordar "viejo"')
+            con = sqlite3.connect(db)
+            con.execute("ALTER TABLE engrams DROP COLUMN quien")
+            con.commit()
+            con.close()
+            self.assertEqual(self._run_db(db, """
+interlocutor("Ana") recordar "nuevo"
+imprimir(recuerdos("Ana"), quien_dijo("viejo") == "")"""),
+                             ['["nuevo"]', "1"])
+
+    def test_demo(self):
+        src = (EXAMPLES / "vm_episodica_demo.soma").read_text("utf-8")
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            path = Path(tmp) / "demo.soma"
+            path.write_text(src, encoding="utf-8")
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", str(path),
+                 str(Path(tmp) / "m.db")],
+                input="hola\nsoy Fabian\nmi perro se llama Toby\n"
+                      "manana llevo el coche al taller\nsoy Ana\n"
+                      "me encanta el te verde\nque te dije hoy\n"
+                      "quien te dijo algo del coche?\n"
+                      "quien te dijo algo de la luna?\nadios\n",
+                capture_output=True, text=True, cwd=ROOT, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[1:], [
+            "Antes dime quien eres: soy NOMBRE", "Encantada, Fabian.",
+            "Lo recordare, Fabian.", "Lo recordare, Fabian.",
+            "Encantada, Ana.", "Lo recordare, Ana.",
+            "Me dijiste: me encanta el te verde",
+            "Fabian me dijo: manana llevo el coche al taller",
+            "No lo se.", "Hasta luego."])
+
+    def test_errors(self):
+        self.assertFails('x = recuerdos("", "luego")', "cuando es")
+        self.assertFails("x = recuerdos(1)", "texto")
+        self.assertFails("interlocutor(3)", "texto")
+        for body, message in {
+            "x = recuerdos()": "recuerdos",
+            'x = interlocutor("a", "b")': "interlocutor",
+            "x = cuando()": "cuando",
+        }.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
 
 
 class TestVoice(TestTextBase):

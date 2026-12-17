@@ -174,6 +174,40 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Persona (rama `voz`, 2026-12-17; paso 2 de la ola SIGUIENTE)
+
+`persona { nombre: "Ada", voz: "es+f3", velocidad: 165, tono: 55, estilo:
+"…" }` + `persona(clave)`. Tests en `TestPersona`; demo en
+`examples/vm_voz_demo.soma`.
+
+- El parser (`_parse_persona`) lo convierte en la **primera sentencia del
+  cuerpo**: llamada a la nativa interna `_persona` (45) con un diccionario
+  literal. No hay opcode ni sección nueva en el emisor; `_persona` no está
+  en `FUNCTIONS`, así que el usuario no puede llamarla.
+- La VM guarda el diccionario en `vm->persona`, que es raíz del recolector
+  (`vm_collect`). `persona(clave)` es la nativa 46.
+- `voz_configurar` (voz.c) fija voz/velocidad/tono por encima de
+  `SOMA_VOZ*` y comprueba ya la voz (error en la línea de `persona`); se
+  aplica en la siguiente síntesis. Cambiar de voz en espeak-ng devuelve la
+  velocidad a la de la voz: por eso se reaplican las tres juntas.
+- No se persiste en la DB (decisión: es parte del programa).
+
+## Memoria episódica (rama `voz`, 2026-12-17; paso 3)
+
+`interlocutor([nombre])`, `recuerdos(quien [, cuando])`, `quien_dijo(t)`,
+`cuando(t)`: nativas 47–50 (`vm_native_episodic`). Tests en
+`TestEpisodic`; demo `examples/vm_episodica_demo.soma`.
+
+- Columna nueva `engrams.quien` (extensión del Apéndice B; `procedencia`
+  sigue siendo la sesión). Se añade con un ALTER **después** de las
+  migraciones literales, que rehacen `engrams` sin ella.
+- `vm->interlocutor` es estado de la VM (no se persiste); `vm_mem_store`
+  lo guarda en cada recuerdo.
+- Fechas: todo en SQL con `'localtime'` (sin `timegm`, el fichero es POSIX
+  estricto). Filas con tiempo simulado se excluyen con `VM_ISO_LIKE`.
+- Plan original: `recordar(texto, quien)` y `recuperar_de("ayer")`; se
+  cambió a interlocutor fijo porque un asistente sabe con quién habla.
+
 ## Ola EN CURSO: voz (rama `voz`, 2026-12-17)
 
 Paso 1 de la ola SIGUIENTE. Decisión: voz **dentro del proceso** (whisper.cpp
@@ -281,9 +315,8 @@ con programas falsos en los tests para que `make test` no necesite modelos.
 
 1. **Voz**: en curso, ver la ola de arriba (dentro del proceso, no por
    comandos externos). Equipo: 7 GB RAM, 4 núcleos.
-2. **Persona**: bloque declarativo `persona { nombre, voz, estilo }`.
-3. **Memoria episódica**: quién y cuándo (`recordar(texto, quien)`,
-   `recuperar_de("ayer")`) sobre los engramas que ya existen.
+2. **Persona**: hecho (ver «Persona» arriba).
+3. **Memoria episódica**: hecho (ver «Memoria episódica» arriba).
 4. **Herramientas**: bloque `herramienta { cmd, permiso }` + `usar(nombre,
    args)`, con lista blanca y confirmación (correo, borrados), sobre el
    sandbox de `RUN_SCRIPT`.

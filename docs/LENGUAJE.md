@@ -102,6 +102,9 @@ neuron LIF { ... }
 synapse chemical { ... }
 network default { ... }
 
+# quién habla (opcional; ver «Persona» en la sección 9)
+persona { nombre: "Ada", voz: "es+f3" }
+
 # motor de simulación (opcional; por defecto duration 100 ms, dt 0.1 ms)
 launch {
     duration 100
@@ -391,6 +394,39 @@ Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asocia
   desde la misma máquina. Solo da «conflicto al abrir» la sesión de un programa que sigue
   vivo, o la de otra máquina.
 
+#### Quién y cuándo (memoria episódica)
+
+Cada recuerdo guarda **quién** lo dijo y **cuándo**, para responder a «¿qué te dije ayer?»
+o «¿quién te habló del coche?».
+
+```soma
+interlocutor("Fabian")            # desde aquí, lo que se recuerde lo dijo Fabian
+recordar "mañana llevo el coche al taller"
+interlocutor("Ana")
+recordar "me encanta el té verde"
+
+imprimir(recuerdos("Fabian"))              # ["mañana llevo el coche al taller"]
+imprimir(recuerdos("", "hoy"))             # todo lo de hoy, de cualquiera
+imprimir(quien_dijo("me encanta el té verde"))   # Ana
+imprimir(cuando("me encanta el té verde"))       # 2026-12-17 14:17 (hora local)
+```
+
+- `interlocutor(nombre)` fija con quién se habla; `interlocutor("")` lo quita e
+  `interlocutor()` devuelve el actual (`""` si nadie). Cada `recordar` posterior guarda
+  ese nombre; sin interlocutor, el recuerdo no tiene autor.
+- `recuerdos(quien [, cuando])` devuelve una lista de textos, del más reciente al más
+  antiguo (hasta 100). `quien` es `""` para cualquiera y se compara exacto (mayúsculas y
+  tildes incluidas). `cuando` es `""` (siempre), `"hoy"`, `"ayer"`, `"semana"` (últimos 7
+  días) o `"mes"` (últimos 30). Hoy y ayer son días de la hora local del equipo.
+- `quien_dijo(texto)` y `cuando(texto)` buscan el recuerdo más reciente con ese contenido
+  exacto (por ejemplo, el que devuelve `recuperar_similar`) y dan su autor o su fecha
+  local `AAAA-MM-DD HH:MM`; `""` si no hay. Los recuerdos de antes de diciembre de 2026
+  guardaban tiempo simulado: no tienen fecha y no entran en ninguna ventana salvo `""`.
+- Respetan el cuerpo de la sesión, como las demás búsquedas. `consolidar` puede fundir el
+  mismo texto dicho por dos personas en un solo recuerdo.
+- Demo: `examples/vm_episodica_demo.soma` (por texto: «soy Ana», «que te dije hoy»,
+  «quien te dijo algo del coche?»).
+
 ### Variables, expresiones y control de flujo
 
 `pensar`, `excitar`, `spikes`, `olvidar`, `saliencia` y el texto de `recordar`,
@@ -428,6 +464,10 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `parecido(a, b)` | cuánto se relacionan dos palabras según el léxico, de 0 a 1 (ver «Textos») |
 | `escuchar()` `escuchar(wav)` | lo que se dice al micrófono (o en un WAV), como texto (ver «Voz») |
 | `decir(x)` `decir(x, wav)` | dice x por el altavoz (o lo escribe en un WAV); devuelve 1 |
+| `persona(clave)` | ese campo del bloque `persona`, o `""` (ver «Persona») |
+| `interlocutor(nombre)` `interlocutor()` | fija o lee con quién se habla (ver «Quién y cuándo») |
+| `recuerdos(quien [, cuando])` | lista de recuerdos de esa persona en ese periodo |
+| `quien_dijo(texto)` `cuando(texto)` | autor y fecha local de ese recuerdo, o `""` |
 | `trozo(x, inicio, fin)` `dividir(t, sep)` `unir(lista, sep)` | partes de un texto o una lista (ver «Listas y diccionarios») |
 | `agregar` `quitar` `ordenar` `copiar` `claves` `obtener` | funciones de listas y diccionarios |
 | `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
@@ -810,6 +850,38 @@ si oido != "" {
   una voz Piper. Necesita ffmpeg y `make build/bench_voz`. Revisar el texto del
   `metadata.csv` antes de entrenar. `decir` sigue usando espeak-ng: Piper se entrena
   aparte y no está integrado.
+
+### Persona
+
+Un programa puede declarar **quién es** el cuerpo que habla: su nombre, su voz y lo que
+quieras que sepa de sí mismo. Es el primer paso hacia un asistente con identidad propia.
+
+```soma
+persona {
+    nombre: "Ada"
+    voz: "es+f3"        # voz de espeak-ng: es+f1..f5 femeninas, es+m1..m7 masculinas
+    velocidad: 165      # palabras por minuto, de 80 a 450
+    tono: 55            # de 0 a 100
+    estilo: "cercano"   # campo libre: lo usa el programa
+}
+
+decir("Hola, soy " + persona("nombre"))
+```
+
+- Cada campo es `clave: valor`, con un texto o un número; las comas son opcionales.
+  `nombre`, `voz` y `estilo` tienen que ser textos; `velocidad` y `tono`, números en su
+  rango. Cualquier otra clave (`edad: 3`, `saludo: "..."`) se admite tal cual.
+- `voz`, `velocidad` y `tono` cambian la voz de `decir` y mandan sobre `SOMA_VOZ` y
+  `SOMA_VOZ_VELOCIDAD`. Una voz que espeak-ng no tiene da error en la línea de `persona`.
+  `espeak-ng --voices=es` lista las voces y `espeak-ng --voices=variant` las variantes
+  (`+f3`…).
+- `persona("clave")` devuelve ese campo, o `""` si no existe (o no hay bloque).
+- Solo un bloque por programa. Rige desde el principio, aunque esté escrito después de
+  usarlo: el compilador lo pone como primera sentencia del cuerpo.
+- Solo vía VM (`soma vmrun`): con `persona` el programa tiene cuerpo, y `soma run` lo
+  rechaza. `soma check` muestra el nombre al final del resumen.
+- No se guarda en la memoria: es parte del programa, como sus neuronas.
+- Demo: `examples/vm_voz_demo.soma` (Ada se presenta y responde a «¿cómo te llamas?»).
 
 ### Funciones
 

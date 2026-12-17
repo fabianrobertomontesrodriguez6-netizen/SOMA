@@ -129,3 +129,6 @@ class Program:
     launch: Launch = field(default_factory=Launch)
     functions: List[Function] = field(default_factory=list)
     body: List[BodyStatement] = field(default_factory=list)
+    # Bloque persona: clave -> texto o numero, en el orden escrito (None si
+    # no hay). El parser lo pone tambien al principio del cuerpo.
+    persona: Optional[Dict[str, Any]] = None

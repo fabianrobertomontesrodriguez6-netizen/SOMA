@@ -1,0 +1,67 @@
+# Memoria episodica: recuerda quien le conto cada cosa y cuando.
+#   soma vmrun examples/vm_episodica_demo.soma memoria.db
+# Ordenes (una por linea):
+#   soy NOMBRE                 cambia con quien habla
+#   que te dije [hoy|ayer|esta semana]
+#   quien te dijo ...?         quien conto lo mas parecido a eso
+#   cuando te dije ...?        y cuando fue
+#   adios                      termina
+# Cualquier otra frase se recuerda como dicha por quien habla.
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+persona { nombre: "Ada", estilo: "cercano" }
+
+# "hoy", "ayer", "semana" o "" (todo) segun lo que diga la pregunta.
+fn ventana(frase: texto) {
+    si contiene(frase, "hoy") { retorna "hoy" }
+    si contiene(frase, "ayer") { retorna "ayer" }
+    si contiene(frase, "semana") { retorna "semana" }
+    retorna ""
+}
+
+# El recuerdo al que se refiere una pregunta, o "".
+fn referido(frase: texto) {
+    retorna recuperar_similar(frase)
+}
+
+imprimir("Hola, soy " + persona("nombre") + ". ¿Con quien hablo? (escribe: soy NOMBRE)")
+seguir = verdadero
+mientras seguir y hay_entrada() {
+    frase = leer_texto()
+    f = minusculas(frase)
+    si f == "adios" {
+        seguir = falso
+    } sino si trozo(f, 0, 4) == "soy " {
+        nombre = trozo(frase, 4, longitud(frase))
+        interlocutor(nombre)
+        imprimir("Encantada, " + nombre + ".")
+    } sino si interlocutor() == "" {
+        imprimir("Antes dime quien eres: soy NOMBRE")
+    } sino si contiene(f, "que te dije") {
+        lista = recuerdos(interlocutor(), ventana(f))
+        si longitud(lista) == 0 {
+            imprimir("No me has contado nada en ese tiempo.")
+        } sino {
+            imprimir("Me dijiste: " + unir(lista, "; "))
+        }
+    } sino si contiene(f, "quien te dijo") {
+        r = referido(trozo(f, 13, longitud(f)))
+        si r == "" o quien_dijo(r) == "" {
+            imprimir("No lo se.")
+        } sino {
+            imprimir(quien_dijo(r) + " me dijo: " + r)
+        }
+    } sino si contiene(f, "cuando te dije") {
+        r = referido(trozo(f, 14, longitud(f)))
+        si r == "" o cuando(r) == "" {
+            imprimir("No lo se.")
+        } sino {
+            imprimir("El " + cuando(r) + ": " + r)
+        }
+    } sino si frase != "" {
+        recordar frase
+        imprimir("Lo recordare, " + interlocutor() + ".")
+    }
+}
+imprimir("Hasta luego.")

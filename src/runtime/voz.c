@@ -320,6 +320,7 @@ int espeak_Synchronize(void);
 #define VOZ_ESPEAK_SYNCHRONOUS 2       /* AUDIO_OUTPUT_SYNCHRONOUS */
 #define VOZ_ESPEAK_DONT_EXIT 0x8000    /* espeakINITIALIZE_DONT_EXIT */
 #define VOZ_ESPEAK_RATE 1              /* espeakRATE: palabras por minuto */
+#define VOZ_ESPEAK_PITCH 3             /* espeakPITCH: tono, 0-100 */
 #define VOZ_ESPEAK_POS_CHARACTER 1
 #define VOZ_ESPEAK_CHARS_UTF8 1
 
@@ -327,6 +328,11 @@ static int voz_tts_rate = 0;           /* 0: sin iniciar; -1: fallo */
 static short *voz_tts_buf = NULL;      /* lo que va sintetizando espeak */
 static size_t voz_tts_len = 0, voz_tts_cap = 0;
 static int voz_tts_oom = 0;
+/* Voz pedida por el programa (bloque persona); vacia/0 = la del entorno.
+ * voz_cfg_pendiente: hay que aplicarla antes de la siguiente sintesis. */
+static char voz_cfg_nombre[64] = "";
+static int voz_cfg_velocidad = 0, voz_cfg_tono = -1;
+static int voz_cfg_pendiente = 1;
 
 static int voz_tts_callback(short *wav, int n, espeak_EVENT *events)
 {
@@ -348,31 +354,40 @@ static int voz_tts_callback(short *wav, int n, espeak_EVENT *events)
     return 0;
 }
 
+/* espeak-ng se inicia una vez por proceso. */
+static void voz_tts_iniciar(void)
+{
+    if (voz_tts_rate != 0) return;
+    int r = espeak_Initialize(VOZ_ESPEAK_SYNCHRONOUS, 0, NULL,
+                              VOZ_ESPEAK_DONT_EXIT);
+    voz_tts_rate = r > 0 ? r : -1;
+    if (r > 0) espeak_SetSynthCallback(voz_tts_callback);
+}
+
 int voz_sintetizar(const char *texto, float **pcm, size_t *n, int *rate,
                    char *err, size_t errlen)
 {
     *pcm = NULL;
     *n = 0;
     *rate = 0;
-    if (voz_tts_rate == 0) {
-        int r = espeak_Initialize(VOZ_ESPEAK_SYNCHRONOUS, 0, NULL,
-                                  VOZ_ESPEAK_DONT_EXIT);
-        voz_tts_rate = r > 0 ? r : -1;
-        if (r > 0) {
-            espeak_SetSynthCallback(voz_tts_callback);
-            const char *voz = getenv("SOMA_VOZ");
-            if (espeak_SetVoiceByName(voz != NULL && voz[0] != '\0' ? voz
-                                                                    : "es")
-                != 0) {
-                voz_tts_rate = -1;
-                return voz_fail(err, errlen, "espeak-ng no tiene la voz %s",
-                                voz != NULL && voz[0] != '\0' ? voz : "es");
-            }
-            const char *vel = getenv("SOMA_VOZ_VELOCIDAD");
-            if (vel != NULL && atoi(vel) > 0) {
-                espeak_SetParameter(VOZ_ESPEAK_RATE, atoi(vel), 0);
-            }
+    voz_tts_iniciar();
+    if (voz_tts_rate > 0 && voz_cfg_pendiente) {
+        /* la voz del programa manda; si no hay, la del entorno */
+        const char *voz = voz_cfg_nombre[0] != '\0' ? voz_cfg_nombre
+                                                    : getenv("SOMA_VOZ");
+        if (voz == NULL || voz[0] == '\0') voz = "es";
+        if (espeak_SetVoiceByName(voz) != 0) {
+            return voz_fail(err, errlen, "espeak-ng no tiene la voz %s", voz);
         }
+        /* cambiar de voz devuelve velocidad y tono a los de esa voz */
+        const char *vel = getenv("SOMA_VOZ_VELOCIDAD");
+        int v = voz_cfg_velocidad > 0 ? voz_cfg_velocidad
+              : (vel != NULL ? atoi(vel) : 0);
+        if (v > 0) espeak_SetParameter(VOZ_ESPEAK_RATE, v, 0);
+        if (voz_cfg_tono >= 0) {
+            espeak_SetParameter(VOZ_ESPEAK_PITCH, voz_cfg_tono, 0);
+        }
+        voz_cfg_pendiente = 0;
     }
     if (voz_tts_rate < 0) {
         return voz_fail(err, errlen, "no se pudo iniciar espeak-ng (voz)");
@@ -563,6 +578,38 @@ int voz_transcribir(const float *pcm, size_t n, char **texto,
     memmove(out, out + a, len - a);
     out[len - a] = '\0';
     *texto = out;
+    return 0;
+}
+
+int voz_configurar(const char *voz, int velocidad, int tono,
+                   char *err, size_t errlen)
+{
+    if (voz != NULL && strlen(voz) >= sizeof(voz_cfg_nombre)) {
+        return voz_fail(err, errlen, "nombre de voz demasiado largo");
+    }
+    if (velocidad != 0 && (velocidad < 80 || velocidad > 450)) {
+        return voz_fail(err, errlen, "la velocidad va de 80 a 450 palabras "
+                        "por minuto");
+    }
+    if (tono != -1 && (tono < 0 || tono > 100)) {
+        return voz_fail(err, errlen, "el tono va de 0 a 100");
+    }
+    /* una voz que no existe se dice aqui, donde se pide, y no en el
+     * primer decir */
+    if (voz != NULL && voz[0] != '\0') {
+        voz_tts_iniciar();
+        if (voz_tts_rate < 0) {
+            return voz_fail(err, errlen, "no se pudo iniciar espeak-ng (voz)");
+        }
+        if (espeak_SetVoiceByName(voz) != 0) {
+            return voz_fail(err, errlen, "espeak-ng no tiene la voz %s", voz);
+        }
+    }
+    snprintf(voz_cfg_nombre, sizeof(voz_cfg_nombre), "%s",
+             voz != NULL ? voz : "");
+    voz_cfg_velocidad = velocidad;
+    voz_cfg_tono = tono;
+    voz_cfg_pendiente = 1;
     return 0;
 }
 

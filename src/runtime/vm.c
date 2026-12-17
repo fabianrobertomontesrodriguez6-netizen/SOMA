@@ -152,6 +152,9 @@ struct Vm {
     long session_id;
     int session_version;
     char *session_brain;
+    /* Con quien se habla (interlocutor(), nativa 47): cada recordar guarda
+     * ese nombre en engrams.quien. NULL = nadie. */
+    char *interlocutor;
     char *db_path;
     double dopamine;
     double dt_ms;
@@ -174,6 +177,9 @@ struct Vm {
     char *global_names[VM_MAX_GLOBALS];
     double global_values[VM_MAX_GLOBALS];
     int n_globals;
+    /* Diccionario del bloque persona (nativa 45), o 0 si no hay: raiz del
+     * recolector como las globales. */
+    double persona;
     int vec0_loaded;
     Lexicon *lexicon;    /* se carga al primer MEM_RECALL_SIMILAR */
     /* Textos vivos; un valor los referencia por indice (vm_text_value). */
@@ -1411,7 +1417,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " procedencia TEXT,"
             " veces_acceso INTEGER NOT NULL DEFAULT 0,"
             " ultimo_acceso TEXT,"
-            " creado_en TEXT NOT NULL DEFAULT '');"
+            " creado_en TEXT NOT NULL DEFAULT '',"
+            " quien TEXT);"
             "CREATE TABLE IF NOT EXISTS scripts ("
             " id INTEGER PRIMARY KEY,"
             " brain_id TEXT NOT NULL REFERENCES brains(id),"
@@ -1662,6 +1669,10 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             free(vm);
             return NULL;
         }
+        /* Quien dijo cada recuerdo (memoria episodica). Va despues de las
+         * migraciones literales, que rehacen engrams sin esta columna; si
+         * ya existe, el ALTER falla y no pasa nada. */
+        vm_exec_quiet(vm->db, "ALTER TABLE engrams ADD COLUMN quien TEXT;");
         vm_exec_quiet(vm->db,
                       "CREATE INDEX IF NOT EXISTS idx_recalls_session"
                       " ON recalls(session_id, ts);");
@@ -1801,6 +1812,7 @@ void vm_destroy(Vm *vm)
     free(vm->texts);
     vm_free_network(vm);
     lex_close(vm->lexicon);
+    free(vm->interlocutor);
     free(vm->session_brain);
     free(vm->db_path);
     free(vm);
@@ -2052,6 +2064,7 @@ static void vm_collect(Vm *vm)
     vm_mark_values(vm, vm->stack, (size_t)vm->sp, &pending);
     vm_mark_values(vm, vm->locals, VM_MAX_LOCALS, &pending);
     vm_mark_values(vm, vm->global_values, (size_t)vm->n_globals, &pending);
+    vm_mark_values(vm, &vm->persona, 1, &pending);
     while (pending >= 0) {
         const VmCollection *coll = vm->colls[pending];
         pending = coll->next_marked;
@@ -2138,7 +2151,8 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
         "INSERT INTO engrams(contenido, saliencia, brain_id, tipo, procedencia,"
-        " veces_acceso, creado_en) VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6);",
+        " veces_acceso, creado_en, quien) VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6,"
+        " ?7);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare INSERT");
@@ -2156,6 +2170,11 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
         char tbuf[64];
         vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 6, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
+    if (vm->interlocutor != NULL) {
+        sqlite3_bind_text(stmt, 7, vm->interlocutor, -1, VM_SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 7);
     }
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -6224,6 +6243,180 @@ static int vm_native_voice(Vm *vm, long fn, long argc)
     return vm_push(vm, 1.0);
 }
 
+/* Campo `clave` de la persona, o NULL si no hay persona o no lo tiene. */
+static const double *vm_persona_field(const Vm *vm, const char *clave)
+{
+    const VmCollection *coll = vm_collection_of(vm, vm->persona);
+    if (coll == NULL || !coll->is_dict) return NULL;
+    for (size_t i = 0; i < coll->len; ++i) {
+        const VmText *k = vm_text_of(vm, coll->keys[i]);
+        if (k != NULL && strcmp(k->data, clave) == 0) return &coll->vals[i];
+    }
+    return NULL;
+}
+
+/* Bloque persona (nativas 45 y 46).
+ *   45 (la emite el compilador al empezar): fija el diccionario de la
+ *     persona y configura la voz de decir con voz, velocidad y tono.
+ *   46 persona(clave): el valor de ese campo, "" si la persona no lo
+ *     tiene (o no hay persona). */
+static int vm_native_persona(Vm *vm, long fn, long argc)
+{
+    if (fn == 46) {
+        if (argc != 1) return vm_fail(vm, "persona necesita una clave");
+        const char *clave;
+        if (vm_pop_text(vm, &clave, NULL) != 0) return -1;
+        const double *v = vm_persona_field(vm, clave);
+        return v != NULL ? vm_push_value(vm, *v) : vm_push_text(vm, "", 0);
+    }
+    double dict;
+    if (argc != 1 || vm_pop_value(vm, &dict) != 0) return -1;
+    const VmCollection *coll = vm_collection_of(vm, dict);
+    if (coll == NULL || !coll->is_dict) {
+        return vm_fail(vm, "persona necesita un diccionario");
+    }
+    vm->persona = dict;
+    const double *voz = vm_persona_field(vm, "voz");
+    const double *vel = vm_persona_field(vm, "velocidad");
+    const double *tono = vm_persona_field(vm, "tono");
+    const VmText *voz_t = voz != NULL ? vm_text_of(vm, *voz) : NULL;
+    if (voz != NULL && voz_t == NULL) {
+        return vm_fail(vm, "persona: voz debe ser un texto");
+    }
+    if ((vel != NULL && (vm_is_text(*vel) || vm_is_collection(*vel))) ||
+        (tono != NULL && (vm_is_text(*tono) || vm_is_collection(*tono)))) {
+        return vm_fail(vm, "persona: velocidad y tono deben ser numeros");
+    }
+    char err[256] = "";
+    if (voz_configurar(voz_t != NULL ? voz_t->data : NULL,
+                       vel != NULL ? (int)*vel : 0,
+                       tono != NULL ? (int)*tono : -1,
+                       err, sizeof(err)) != 0) {
+        snprintf(vm->error, sizeof(vm->error), "persona: %.110s", err);
+        return -1;
+    }
+    return vm_push(vm, 1.0);
+}
+
+/* Memoria episodica (nativas 47..50): quien dijo cada recuerdo y cuando.
+ * Las fechas de engrams.creado_en son UTC ISO 8601; SQLite las pasa a la
+ * hora local del equipo ('localtime'). Las filas de antes de diciembre de
+ * 2026 guardaban tiempo simulado y no casan con el LIKE: no tienen fecha.
+ *   47 interlocutor([nombre]): con nombre, fija con quien se habla ("" =
+ *      nadie) y devuelve 1; sin el, devuelve el actual ("" si nadie).
+ *   48 recuerdos(quien [, cuando]): lista de contenidos, del mas reciente
+ *      al mas antiguo (hasta 100). quien "" = cualquiera; cuando: "" (todo),
+ *      "hoy", "ayer", "semana" (7 dias) o "mes" (30 dias).
+ *   49 quien_dijo(texto): quien dijo el recuerdo mas reciente con ese
+ *      contenido exacto, o "".
+ *   50 cuando(texto): su fecha local "AAAA-MM-DD HH:MM", o "". */
+#define VM_ISO_LIKE " creado_en LIKE '____-__-__T%'"
+
+static int vm_native_episodic(Vm *vm, long fn, long argc)
+{
+    if (fn == 47) {
+        if (argc > 1) return vm_fail(vm, "interlocutor admite un nombre");
+        if (argc == 0) {
+            const char *who = vm->interlocutor != NULL ? vm->interlocutor
+                                                       : "";
+            return vm_push_text(vm, who, strlen(who));
+        }
+        const char *who;
+        if (vm_pop_text(vm, &who, NULL) != 0) return -1;
+        char *copy = NULL;
+        if (who[0] != '\0') {
+            copy = (char *)malloc(strlen(who) + 1);
+            if (copy == NULL) return vm_fail(vm, "sin memoria");
+            strcpy(copy, who);
+        }
+        free(vm->interlocutor);
+        vm->interlocutor = copy;
+        return vm_push(vm, 1.0);
+    }
+    if (vm->db == NULL) return vm_fail(vm, "memoria episodica sin base de datos");
+    if (fn == 48) {
+        if (argc < 1 || argc > 2) {
+            return vm_fail(vm, "recuerdos necesita quien y, si acaso, cuando");
+        }
+        const char *cuando = "";
+        const char *quien;
+        if (argc == 2 && vm_pop_text(vm, &cuando, NULL) != 0) return -1;
+        if (vm_pop_text(vm, &quien, NULL) != 0) return -1;
+        static const struct { const char *nombre, *sql; } ventanas[] = {
+            {"", "1"},
+            {"hoy", "date(creado_en, 'localtime') = date('now', 'localtime')"},
+            {"ayer", "date(creado_en, 'localtime') ="
+                     " date('now', 'localtime', '-1 day')"},
+            {"semana", "julianday(creado_en) >= julianday('now', '-7 days')"},
+            {"mes", "julianday(creado_en) >= julianday('now', '-30 days')"},
+        };
+        const char *ventana = NULL;
+        for (size_t i = 0; i < sizeof(ventanas) / sizeof(ventanas[0]); ++i) {
+            if (strcmp(cuando, ventanas[i].nombre) == 0) {
+                ventana = ventanas[i].sql;
+            }
+        }
+        if (ventana == NULL) {
+            return vm_fail(vm, "recuerdos: cuando es \"\", \"hoy\", "
+                               "\"ayer\", \"semana\" o \"mes\"");
+        }
+        char sql[512];
+        snprintf(sql, sizeof(sql),
+                 "SELECT contenido FROM engrams WHERE brain_id=?1"
+                 " AND (?2 = '' OR quien = ?2)"
+                 " AND (?3 = '' OR (%s AND %s))"
+                 " ORDER BY id DESC LIMIT 100;", VM_ISO_LIKE, ventana);
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
+            stmt == NULL) {
+            return vm_fail(vm, "sqlite: recuerdos");
+        }
+        sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, quien, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, cuando, -1, VM_SQLITE_TRANSIENT);
+        double value;
+        VmCollection *out = vm_new_collection(vm, 0, 0, &value);
+        if (out == NULL) {
+            sqlite3_finalize(stmt);
+            return -1;
+        }
+        while (sqlite3_step(stmt) == VM_SQLITE_ROW) {
+            const char *t = sqlite3_column_text(stmt, 0);
+            if (t == NULL) continue;
+            if (vm_append_piece(vm, out, t, strlen(t)) != 0) {
+                sqlite3_finalize(stmt);
+                return -1;
+            }
+        }
+        sqlite3_finalize(stmt);
+        return vm_push_value(vm, value);
+    }
+    if (argc != 1) {
+        return vm_fail(vm, fn == 49 ? "quien_dijo necesita un texto"
+                                    : "cuando necesita un texto");
+    }
+    const char *texto;
+    if (vm_pop_text(vm, &texto, NULL) != 0) return -1;
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = fn == 49
+        ? "SELECT quien FROM engrams WHERE brain_id=?1 AND contenido=?2"
+          " ORDER BY id DESC LIMIT 1;"
+        : "SELECT strftime('%Y-%m-%d %H:%M', creado_en, 'localtime')"
+          " FROM engrams WHERE brain_id=?1 AND contenido=?2"
+          " AND" VM_ISO_LIKE " ORDER BY id DESC LIMIT 1;";
+    if (sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
+        stmt == NULL) {
+        return vm_fail(vm, "sqlite: memoria episodica");
+    }
+    sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, texto, -1, VM_SQLITE_TRANSIENT);
+    const char *t = NULL;
+    if (sqlite3_step(stmt) == VM_SQLITE_ROW) t = sqlite3_column_text(stmt, 0);
+    int rc = vm_push_text(vm, t != NULL ? t : "", t != NULL ? strlen(t) : 0);
+    sqlite3_finalize(stmt);
+    return rc;
+}
+
 /* Funciones nativas sobre colecciones (indices 14..23 de NATIVE_CALL). */
 static int vm_native_collection(Vm *vm, long fn, long argc)
 {
@@ -7527,6 +7720,14 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             if (fn == 43 || fn == 44) {
                 if (vm_native_voice(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn == 45 || fn == 46) {
+                if (vm_native_persona(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn >= 47 && fn <= 50) {
+                if (vm_native_episodic(vm, fn, argc) != 0) return -1;
                 break;
             }
             if (fn >= 32 && fn <= 37) {

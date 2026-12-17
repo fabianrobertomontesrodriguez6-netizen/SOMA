@@ -6,12 +6,22 @@
 neuron LIF { i_ext: 0pA }
 launch { dt 0.1 }
 
+# Quien habla: nombre, voz de espeak-ng (es+f3: femenina), palabras por
+# minuto y tono (0-100). decir() usa esta voz; persona("nombre") lo da.
+persona {
+    nombre: "Ada"
+    voz: "es+f3"
+    velocidad: 165
+    tono: 55
+    estilo: "cercano"
+}
+
 fn es_pregunta(frase: texto) {
     f = minusculas(frase)
     retorna contiene(f, "?") o contiene(f, "¿") o contiene(f, "qué") o contiene(f, "cuál") o contiene(f, "dónde") o contiene(f, "cuándo") o contiene(f, "quién")
 }
 
-decir("Hola. Cuéntame algo o pregúntame lo que me hayas contado.")
+decir("Hola, soy " + persona("nombre") + ". Cuéntame algo o pregúntame lo que me hayas contado.")
 seguir = 1
 mientras seguir {
     oido = escuchar()
@@ -23,7 +33,10 @@ mientras seguir {
             decir("Hasta luego.")
             seguir = 0
         } sino {
-            si es_pregunta(oido) {
+            f = minusculas(oido)
+            si contiene(f, "te llamas") o contiene(f, "quién eres") o contiene(f, "quien eres") {
+                decir("Me llamo " + persona("nombre") + ".")
+            } sino si es_pregunta(oido) {
                 recuerdo = recuperar_similar(oido)
                 si recuerdo == "" {
                     decir("No recuerdo nada sobre eso.")

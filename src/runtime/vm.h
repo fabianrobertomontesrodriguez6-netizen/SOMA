@@ -191,7 +191,13 @@ extern "C" {
  *                        segun el lexico, 0..1: ver vm_native_similar;
  *                        43 escuchar([wav]): texto oido (microfono o
  *                        WAV), 44 decir(x [, wav]): habla (altavoz o
- *                        WAV), push(1): ver vm_native_voice y voz.h)
+ *                        WAV), push(1): ver vm_native_voice y voz.h;
+ *                        45 (interna) fija la persona: pop un diccionario
+ *                        (bloque persona), push(1); 46 persona(clave):
+ *                        ese campo, "" si no esta: ver vm_native_persona;
+ *                        47 interlocutor([nombre]), 48 recuerdos(quien
+ *                        [, cuando]), 49 quien_dijo(texto), 50
+ *                        cuando(texto): ver vm_native_episodic)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)

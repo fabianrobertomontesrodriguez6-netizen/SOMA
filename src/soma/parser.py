@@ -110,7 +110,9 @@ class Parser:
         "crear_neurona": (0, 1), "desconectar": 1, "podar": 1, "brotar": 4,
         "plasticidad": 1, "fijar_plasticidad": 2, "calibrar": 1,
         "aprender_caso": (4, 5), "parecido": (2, 2),
-        "escuchar": (0, 1), "decir": (1, 2),
+        "escuchar": (0, 1), "decir": (1, 2), "persona": 1,
+        "interlocutor": (0, 1), "recuerdos": (1, 2), "quien_dijo": 1,
+        "cuando": 1,
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 
@@ -169,6 +171,13 @@ class Parser:
             
             elif self._at_word("fn"):
                 self._parse_function_header()
+
+            elif (self._at_word("persona") and self._peek_at(1) is not None
+                  and self._peek_at(1).type == "LBRACE"):
+                if program.persona is not None:
+                    raise SyntaxError("solo puede haber un bloque persona",
+                                      tok.line, tok.column)
+                program.persona = self._parse_persona(program)
 
             # Sentencia del cuerpo (pensar/recordar/...) tras las declaraciones
             elif self._at_body_statement():
@@ -416,6 +425,70 @@ class Parser:
     # ------------------------------------------------------------------
     # Parsing de launch
     # ------------------------------------------------------------------
+
+    # Campos de persona con tipo fijo (los demas son libres: texto o numero).
+    PERSONA_TEXTS = {"nombre", "voz", "estilo"}
+    PERSONA_NUMBERS = {"velocidad": (80, 450), "tono": (0, 100)}
+
+    def _parse_persona(self, program):
+        """persona { nombre: "Ada", voz: "es+f3", velocidad: 150, ... }
+
+        Cada campo es `clave: valor` (texto o numero, comas opcionales). Se
+        compila como la primera sentencia del cuerpo: la nativa interna
+        `_persona` con un diccionario, que fija la voz de decir y lo que
+        devuelve persona(clave)."""
+        start = self._consume("IDENT")
+        self._expect("LBRACE", "se esperaba '{' tras persona")
+        fields = {}
+        pairs = []
+        while self._peek() is not None and self._peek().type != "RBRACE":
+            key_tok = self._peek()
+            if key_tok.type not in ("IDENT", "KEYWORD"):
+                raise SyntaxError(
+                    f"se esperaba el nombre de un campo de persona, "
+                    f"recibido {key_tok.value}", key_tok.line,
+                    key_tok.column)
+            self._consume()
+            key = key_tok.value
+            if key in fields:
+                raise SyntaxError(f"campo de persona repetido: {key}",
+                                  key_tok.line, key_tok.column)
+            self._expect("COLON", f"se esperaba ':' tras {key}")
+            val_tok = self._peek()
+            if val_tok is not None and val_tok.type == "NUMBER":
+                value = float(self._consume("NUMBER").value)
+            elif val_tok is not None and (
+                    val_tok.type == "STRING" or (val_tok.type == "UNKNOWN"
+                                                 and val_tok.value == '"')):
+                value = self._parse_string_value()
+            else:
+                at = val_tok or key_tok
+                raise SyntaxError(
+                    f"persona: {key} necesita un texto o un numero",
+                    at.line, at.column)
+            if key in self.PERSONA_TEXTS and not isinstance(value, str):
+                raise SyntaxError(f"persona: {key} debe ser un texto",
+                                  val_tok.line, val_tok.column)
+            if key in self.PERSONA_NUMBERS:
+                lo, hi = self.PERSONA_NUMBERS[key]
+                if isinstance(value, str) or not lo <= value <= hi:
+                    raise SyntaxError(
+                        f"persona: {key} debe ser un numero de {lo} a {hi}",
+                        val_tok.line, val_tok.column)
+            fields[key] = value
+            at = (val_tok.line, val_tok.column)
+            pairs += [Expr("texto", text=key, pos=at),
+                      Expr("texto", text=value, pos=at)
+                      if isinstance(value, str) else value]
+            if self._peek() is not None and self._peek().type == "COMMA":
+                self._consume("COMMA")
+        self._expect("RBRACE", "falta '}' al final de persona")
+        at = (start.line, start.column)
+        program.body.insert(0, BodyStatement(
+            kind="expresion", pos=at,
+            value=Expr("llamada", [Expr("diccionario", pairs, pos=at)],
+                       name="_persona", pos=at)))
+        return fields
 
     def _parse_launch(self) -> Launch:
         """Parsea LAUNCH { duration 100 dt 0.1 solver euler mode spikes inject 250pA }"""

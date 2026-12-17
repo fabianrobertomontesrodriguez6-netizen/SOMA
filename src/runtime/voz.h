@@ -47,6 +47,14 @@ int voz_transcribir(const float *pcm, size_t n, char **texto,
 int voz_sintetizar(const char *texto, float **pcm, size_t *n, int *rate,
                    char *err, size_t errlen);
 
+/* Voz con la que habla voz_sintetizar a partir de ahora (bloque persona):
+ * nombre de voz de espeak-ng (NULL o "" = SOMA_VOZ o "es"), velocidad en
+ * palabras por minuto (0 = SOMA_VOZ_VELOCIDAD o la de la voz; si no, 80-450)
+ * y tono 0-100 (-1 = el de la voz). Comprueba ya que espeak-ng tenga esa
+ * voz; se aplica en la siguiente sintesis. */
+int voz_configurar(const char *voz, int velocidad, int tono,
+                   char *err, size_t errlen);
+
 /* Libera el modelo cargado (opcional: al salir del proceso da igual). */
 void voz_cerrar(void);
 
