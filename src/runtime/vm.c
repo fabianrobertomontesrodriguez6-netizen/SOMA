@@ -7,6 +7,7 @@
 #include "synapse.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <signal.h>
@@ -389,6 +390,24 @@ static int vm_set_global(Vm *vm, const char *name, double value)
  * etapas (§5.5): candidatos por indice, reordenamiento por score. */
 #define VM_EMB_DIM 64
 #define VM_EMB_ALGO_VERSION "3"
+
+/* Fecha y hora reales en UTC, ISO 8601 con milisegundos
+ * ("2026-12-17T15:04:05.123Z"): se ordena como texto y la entienden las
+ * funciones de fecha de SQLite (date(creado_en, 'localtime')...). Las filas
+ * escritas antes de diciembre de 2026 guardan el tiempo simulado en ms. */
+static void vm_now_text(char *buf, size_t size)
+{
+    struct timespec now;
+    struct tm parts;
+    char base[32];
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0 ||
+        gmtime_r(&now.tv_sec, &parts) == NULL ||
+        strftime(base, sizeof(base), "%Y-%m-%dT%H:%M:%S", &parts) == 0) {
+        snprintf(buf, size, "1970-01-01T00:00:00.000Z");
+        return;
+    }
+    snprintf(buf, size, "%s.%03ldZ", base, now.tv_nsec / 1000000L);
+}
 
 /* Copia sin distincion de mayusculas (ver lex_lowercase), o NULL. */
 static char *vm_fold_case(const char *text)
@@ -1655,11 +1674,12 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
         /* Registro de migraciones aplicadas (INV6). */
         {
             char *merr2 = NULL;
-            double now = vm->time_ms;
+            char now[40];
             char sqlbuf[256];
+            vm_now_text(now, sizeof(now));
             snprintf(sqlbuf, sizeof(sqlbuf),
                      "INSERT OR IGNORE INTO schema_migrations(version,"
-                     " aplicada_en) VALUES(1, %f), (2, %f);", now, now);
+                     " aplicada_en) VALUES(1, '%s'), (2, '%s');", now, now);
             sqlite3_exec(vm->db, sqlbuf, NULL, NULL, &merr2);
             if (merr2 != NULL) sqlite3_free(merr2);
         }
@@ -1689,6 +1709,30 @@ Vm *vm_create_readonly(const char *db_path)
     return vm_create_internal(db_path, 1);
 }
 
+/* Marca como abortada la sesion que este Vm deja abierta al terminar (el
+ * programa fallo o no llamo a cerrar_sesion): si no, bloquearia el cuerpo
+ * para siempre. */
+static void vm_abort_open_session(Vm *vm)
+{
+    if (vm->db == NULL || vm->session_id == 0) return;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(vm->db,
+            "UPDATE sessions SET estado='abortada', fin=?2"
+            " WHERE id=?1 AND estado='abierta';", -1, &stmt, NULL)
+            != VM_SQLITE_OK || stmt == NULL) {
+        return;
+    }
+    char id_text[32];
+    char fin_text[40];
+    snprintf(id_text, sizeof(id_text), "%ld", vm->session_id);
+    vm_now_text(fin_text, sizeof(fin_text));
+    sqlite3_bind_text(stmt, 1, id_text, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, fin_text, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    vm->session_id = 0;
+}
+
 void vm_destroy(Vm *vm)
 {
     if (vm == NULL) {
@@ -1700,6 +1744,7 @@ void vm_destroy(Vm *vm)
             sqlite3_exec(vm->db, "ROLLBACK;", NULL, NULL, &err);
             if (err != NULL) sqlite3_free(err);
         }
+        vm_abort_open_session(vm);
         sqlite3_close(vm->db);
     }
     for (size_t i = 0; i < vm->n_colls; ++i) {
@@ -2035,6 +2080,13 @@ static const char *const VM_ENGRAM_TIPOS[6] = {
     "asociativa", "identidad", "emocional"
 };
 
+/* Cuerpo al que pertenece la memoria que se guarda y se busca: el de la
+ * sesion abierta o "default". Cada cuerpo solo ve sus propios recuerdos. */
+static const char *vm_brain(const Vm *vm)
+{
+    return vm->session_brain != NULL ? vm->session_brain : "default";
+}
+
 static int vm_mem_store(Vm *vm, const char *text, double score,
                         const char *tipo)
 {
@@ -2055,10 +2107,7 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
     }
     sqlite3_bind_text(stmt, 1, text, -1, VM_SQLITE_TRANSIENT);
     sqlite3_bind_double(stmt, 2, score);
-    sqlite3_bind_text(stmt, 3,
-                      vm->session_brain != NULL ? vm->session_brain
-                                                : "default",
-                      -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, tipo, -1, VM_SQLITE_TRANSIENT);
     if (proc != NULL) {
         sqlite3_bind_text(stmt, 5, proc, -1, VM_SQLITE_TRANSIENT);
@@ -2067,7 +2116,7 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
     }
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 6, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     rc = sqlite3_step(stmt);
@@ -2092,7 +2141,7 @@ static void vm_touch_engram(Vm *vm, long long id)
     sqlite3_bind_double(stmt, 1, (double)id);
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 2, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     sqlite3_step(stmt);
@@ -2106,7 +2155,7 @@ static void vm_log_recall(Vm *vm, const char *query, long limite,
                           int usado)
 {
     char tbuf[64];
-    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+    vm_now_text(tbuf, sizeof(tbuf));
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
         "INSERT INTO recalls(session_id, consulta, limite,"
@@ -2162,11 +2211,13 @@ static long vm_find_literal(Vm *vm, const char *query, long max,
     sqlite3_stmt *stmt = NULL;
     if (folded == NULL) return vm_fail(vm, "sin memoria al recuperar");
     if (sqlite3_prepare_v2(vm->db,
-            "SELECT id, saliencia, contenido FROM engrams ORDER BY id DESC;",
+            "SELECT id, saliencia, contenido FROM engrams WHERE brain_id=?1"
+            " ORDER BY id DESC;",
             -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
         free(folded);
         return vm_fail(vm, "sqlite: prepare SELECT");
     }
+    sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     long n = 0;
     int rc = VM_SQLITE_DONE;
     while (n < max && (rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
@@ -2216,7 +2267,7 @@ static int vm_mem_recall(Vm *vm, const char *query, double *out,
 static void vm_ensure_brain(Vm *vm, const char *brain)
 {
     char tbuf[64];
-    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+    vm_now_text(tbuf, sizeof(tbuf));
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
         "INSERT OR IGNORE INTO brains(id, nombre, version,"
@@ -2245,7 +2296,7 @@ static void vm_audit_event(Vm *vm, const char *actor, const char *accion,
     if (rc != VM_SQLITE_OK || stmt == NULL) return;
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 1, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     if (vm->session_id != 0) {
@@ -2294,7 +2345,7 @@ static void vm_record_metric(Vm *vm, const char *nombre, double valor,
     }
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 5, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     sqlite3_step(stmt);
@@ -2333,7 +2384,7 @@ static int vm_audit2(Vm *vm, long merged, long forgotten, long replayed)
     sqlite3_bind_double(stmt, 6, (double)forgotten);
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 7, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     sqlite3_bind_text(stmt, 8, detalle, -1, VM_SQLITE_TRANSIENT);
@@ -2503,14 +2554,18 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         if (mlen > 0) {
             sqlite3_stmt *stmt = NULL;
             int rc = sqlite3_prepare_v2(vm->db,
-                "SELECT rowid FROM engrams_fts "
-                "WHERE engrams_fts MATCH ?1 ORDER BY rank LIMIT 1000;",
+                "SELECT engrams_fts.rowid FROM engrams_fts"
+                " JOIN engrams e ON e.id=engrams_fts.rowid"
+                " WHERE engrams_fts MATCH ?1 AND e.brain_id=?2"
+                " ORDER BY rank LIMIT 1000;",
                 -1, &stmt, NULL);
             if (rc != VM_SQLITE_OK || stmt == NULL) {
                 indexed_ok = 0;
                 if (stmt != NULL) sqlite3_finalize(stmt);
             } else {
                 sqlite3_bind_text(stmt, 1, match, -1, VM_SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, vm_brain(vm), -1,
+                                  VM_SQLITE_TRANSIENT);
                 rc = sqlite3_step(stmt);
                 while (rc == VM_SQLITE_ROW) {
                     if (vm_cand_push(&cand, &n_cand, &cap_cand,
@@ -2593,10 +2648,12 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         cap_cand = 0;
         sqlite3_stmt *stmt = NULL;
         int rc = sqlite3_prepare_v2(vm->db,
-            "SELECT id FROM engrams ORDER BY id;", -1, &stmt, NULL);
+            "SELECT id FROM engrams WHERE brain_id=?1 ORDER BY id;", -1,
+            &stmt, NULL);
         if (rc != VM_SQLITE_OK || stmt == NULL) {
             return vm_fail(vm, "sqlite: prepare hibrida");
         }
+        sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
         rc = sqlite3_step(stmt);
         while (rc == VM_SQLITE_ROW) {
             if (vm_cand_push(&cand, &n_cand, &cap_cand,
@@ -2614,12 +2671,14 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
         "SELECT e.contenido, v.vec FROM engrams e "
-        "LEFT JOIN engram_vectors v ON v.engram_id=e.id WHERE e.id=?1;",
+        "LEFT JOIN engram_vectors v ON v.engram_id=e.id"
+        " WHERE e.id=?1 AND e.brain_id=?2;", /* vec0 no filtra por cuerpo */
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         free(cand);
         return vm_fail(vm, "sqlite: prepare hibrida");
     }
+    sqlite3_bind_text(stmt, 2, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     char *folded = vm_fold_case(query);
     if (folded == NULL) {
         sqlite3_finalize(stmt);
@@ -2701,6 +2760,10 @@ static int vm_cand_sql(Vm *vm, const char *sql, const char *arg,
         return 1;
     }
     if (arg != NULL) sqlite3_bind_text(stmt, 1, arg, -1, VM_SQLITE_TRANSIENT);
+    /* ?2, si la consulta lo usa, es el cuerpo actual */
+    if (strstr(sql, "?2") != NULL) {
+        sqlite3_bind_text(stmt, 2, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
+    }
     int rc;
     while ((rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
         if (vm_cand_push(cand, n, cap, sqlite3_column_int64(stmt, 0)) != 0) {
@@ -2776,7 +2839,9 @@ static int vm_cand_related(Vm *vm, const LexQuery *query, long long **cand,
     for (int i = 0; i < 2 && result == 0; ++i) {
         if (match[i] == NULL) continue;
         result = vm_cand_sql(vm,
-            "SELECT rowid FROM engrams_fts WHERE engrams_fts MATCH ?1"
+            "SELECT engrams_fts.rowid FROM engrams_fts"
+            " JOIN engrams e ON e.id=engrams_fts.rowid"
+            " WHERE engrams_fts MATCH ?1 AND e.brain_id=?2"
             " ORDER BY rank LIMIT 1000;", match[i], cand, n_cand, cap_cand);
     }
     free(match[0]);
@@ -2823,7 +2888,8 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
     }
     if (scan) {
         n_cand = 0;
-        int rc = vm_cand_sql(vm, "SELECT id FROM engrams;", NULL,
+        int rc = vm_cand_sql(vm, "SELECT id FROM engrams WHERE brain_id=?2;",
+                             NULL,
                              &cand, &n_cand, &cap_cand);
         if (rc != 0) {
             if (rc > 0) error = "sqlite: leer engramas";
@@ -2839,11 +2905,13 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
     }
     if (sqlite3_prepare_v2(vm->db,
             "SELECT e.contenido, v.vec FROM engrams e "
-            "LEFT JOIN engram_vectors v ON v.engram_id=e.id WHERE e.id=?1;",
+            "LEFT JOIN engram_vectors v ON v.engram_id=e.id"
+            " WHERE e.id=?1 AND e.brain_id=?2;", /* vec0 no filtra */
             -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
         error = "sqlite: prepare SELECT";
         goto fail;
     }
+    sqlite3_bind_text(stmt, 2, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     for (size_t ci = 0; ci < n_cand; ++ci) {
         if (ci > 0 && cand[ci] == cand[ci - 1]) continue;
         sqlite3_bind_int64(stmt, 1, cand[ci]);
@@ -3040,7 +3108,7 @@ int vm_script_save_ex(Vm *vm, const char *name, const char *body,
     sqlite3_bind_text(stmt, 6, author_eff, -1, VM_SQLITE_TRANSIENT);
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 7, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     rc = sqlite3_step(stmt);
@@ -3372,7 +3440,7 @@ static int vm_snapshot_register(Vm *vm, const char *brain)
     sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 2, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     rc = sqlite3_step(stmt);
@@ -4017,6 +4085,52 @@ int vm_registry_info(Vm *vm, const char *brain, VmRegistryInfo *out)
     return 0;
 }
 
+/* Una sesion abierta por un proceso de esta maquina que ya no existe (se
+ * cayo sin pasar por vm_destroy, p. ej. con kill -9) no puede cerrarse
+ * nunca: se marca como abortada para que no bloquee el cuerpo. Las de otra
+ * maquina o de un proceso vivo se respetan. */
+static void vm_abort_dead_sessions(Vm *vm, const char *brain)
+{
+    char host[256];
+    if (gethostname(host, sizeof(host)) != 0) return;
+    host[sizeof(host) - 1] = '\0';
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(vm->db,
+            "SELECT id, pid FROM sessions WHERE brain_id=?1"
+            " AND estado='abierta' AND host=?2;", -1, &stmt, NULL)
+            != VM_SQLITE_OK || stmt == NULL) {
+        return;
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, host, -1, VM_SQLITE_TRANSIENT);
+    char dead[64][32];
+    int n_dead = 0;
+    while (n_dead < 64 && sqlite3_step(stmt) == VM_SQLITE_ROW) {
+        long pid = (long)sqlite3_column_int64(stmt, 1);
+        if (pid <= 0 || (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) {
+            continue; /* vivo, o no se puede saber: se respeta */
+        }
+        const char *id = (const char *)sqlite3_column_text(stmt, 0);
+        snprintf(dead[n_dead++], sizeof(dead[0]), "%s",
+                 id != NULL ? id : "");
+    }
+    sqlite3_finalize(stmt);
+    char fin_text[40];
+    vm_now_text(fin_text, sizeof(fin_text));
+    for (int i = 0; i < n_dead; ++i) {
+        if (sqlite3_prepare_v2(vm->db,
+                "UPDATE sessions SET estado='abortada', fin=?2 WHERE id=?1;",
+                -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+            return;
+        }
+        sqlite3_bind_text(stmt, 1, dead[i], -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, fin_text, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        vm_audit_event(vm, "vm", "session_abort", brain, "{\"motivo\":\"proceso muerto\"}");
+    }
+}
+
 static int vm_session_open(Vm *vm, const char *brain)
 {
     if (vm->session_id != 0) {
@@ -4026,6 +4140,7 @@ static int vm_session_open(Vm *vm, const char *brain)
      * cuerpo sigue abierta (estado='abierta'); se falla antes de nada.
      * El bloqueo optimista al commitear sigue protegiendo la carrera
      * entre la apertura y el commit. */
+    vm_abort_dead_sessions(vm, brain);
     {
         sqlite3_stmt *chk = NULL;
         int crc = sqlite3_prepare_v2(vm->db,
@@ -4050,7 +4165,7 @@ static int vm_session_open(Vm *vm, const char *brain)
      * version actual y TX_COMMIT solo avanza si nadie la movio. */
     sqlite3_stmt *stmt = NULL;
     char time_text[64];
-    snprintf(time_text, sizeof(time_text), "%.6f", vm->time_ms);
+    vm_now_text(time_text, sizeof(time_text));
     int rc = sqlite3_prepare_v2(vm->db,
         "INSERT INTO brains(id, nombre, version, dim_embedding,"
         " creado_en, actualizado_en) VALUES(?1, ?1, 0, 64, ?2, ?2) "
@@ -4149,7 +4264,7 @@ static int vm_session_close(Vm *vm)
         char id_text[32];
         char fin_text[64];
         snprintf(id_text, sizeof(id_text), "%ld", vm->session_id);
-        snprintf(fin_text, sizeof(fin_text), "%.6f", vm->time_ms);
+        vm_now_text(fin_text, sizeof(fin_text));
         sqlite3_bind_text(stmt, 1, id_text, -1, VM_SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, fin_text, -1, VM_SQLITE_TRANSIENT);
     }
@@ -6324,11 +6439,13 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_pop(vm, &a) != 0) return -1;
             sqlite3_stmt *stmt = NULL;
             int rc = sqlite3_prepare_v2(vm->db,
-                "DELETE FROM engrams WHERE saliencia < ?1;", -1, &stmt, NULL);
+                "DELETE FROM engrams WHERE saliencia < ?1 AND brain_id=?2;",
+                -1, &stmt, NULL);
             if (rc != VM_SQLITE_OK || stmt == NULL) {
                 return vm_fail(vm, "sqlite: prepare FORGET");
             }
             sqlite3_bind_double(stmt, 1, a);
+            sqlite3_bind_text(stmt, 2, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
             rc = sqlite3_step(stmt);
             long deleted = (long)sqlite3_changes(vm->db);
             sqlite3_finalize(stmt);
@@ -6346,7 +6463,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             long merged = 0;
             if (vm_exec_count(vm,
                     "DELETE FROM engrams WHERE id NOT IN "
-                    "(SELECT MAX(id) FROM engrams GROUP BY contenido);",
+                    "(SELECT MAX(id) FROM engrams GROUP BY brain_id, contenido);",
                     &merged) != 0) {
                 return -1;
             }
@@ -6596,7 +6713,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 sqlite3_bind_double(stmt, 2, (double)vm->session_version);
                 {
                     char tbuf[64];
-                    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+                    vm_now_text(tbuf, sizeof(tbuf));
                     sqlite3_bind_text(stmt, 3, tbuf, -1,
                                       VM_SQLITE_TRANSIENT);
                 }

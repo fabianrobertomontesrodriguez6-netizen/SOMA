@@ -325,7 +325,7 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | `consolidar` | fusiona duplicados exactos (conserva el más reciente) | `MEM_CONSOLIDATE`, `POP` |
 | `guardar "cuerpo"` | guarda el snapshot de la red (neuronas, sinapsis, pesos, plasticidad); los recuerdos ya están en la base de datos | `SNAPSHOT_SAVE` |
 | `cargar "cuerpo"` | carga el snapshot | `SNAPSHOT_LOAD` |
-| `abrir_sesion "cuerpo"` | abre sesión (conflicto si ya hay una abierta; la versión del cuerpo sube al confirmar una transacción) | `SESSION_OPEN` |
+| `abrir_sesion "cuerpo"` | abre sesión (conflicto si otro programa vivo la tiene abierta; la versión del cuerpo sube al confirmar una transacción) | `SESSION_OPEN` |
 | `cerrar_sesion` | cierra (rollback si hay transacción abierta) | `SESSION_CLOSE` |
 | `ejecutar "script"` | ejecuta un script guardado en sandbox (BD readonly) e imprime su salida | `RUN_SCRIPT`, `POP` |
 | `fn nombre(params) { ... }` | define una función (solo en el nivel superior) | código tras `HALT` |
@@ -342,6 +342,21 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 
 Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asociativa` (3),
 `identidad` (4), `emocional` (5).
+
+#### Memoria por cuerpo y fechas
+
+- **Cada cuerpo tiene su memoria.** Sin sesión, `recordar` guarda en el cuerpo `default` y
+  las búsquedas (`recuperar`, `recuperar_texto`, `recuperar_similar`, `recuperar_hibrido`)
+  solo miran ahí; con `abrir_sesion "x"`, en `x`. `consolidar` no funde recuerdos de cuerpos
+  distintos. Para que dos programas compartan memoria, que abran el mismo cuerpo.
+- **Fechas reales.** La base de datos guarda la fecha y hora reales en UTC con formato ISO
+  8601 (`2026-12-17T15:04:05.123Z`) en `creado_en`, `ultimo_acceso`, sesiones, auditoría...
+  Se ordenan como texto y SQLite las entiende: `date(creado_en, 'localtime')` da el día local.
+- **Sesiones que nadie cierra.** Si un programa termina, o falla, sin `cerrar_sesion`, su
+  sesión queda `abortada` y el cuerpo se puede volver a abrir. Si el proceso murió de golpe
+  (`kill -9`, un apagón), la sesión se aborta la próxima vez que alguien abre ese cuerpo
+  desde la misma máquina. Solo da «conflicto al abrir» la sesión de un programa que sigue
+  vivo, o la de otra máquina.
 
 ### Variables, expresiones y control de flujo
 
@@ -622,8 +637,7 @@ nueva = aprender_caso(esperado, [0, 1], salidas, 1)      # 1 si acertó, -1 si n
 
 - **Calibrar** necesita que las entradas hayan disparado hace poco, para saber a qué ritmo lo
   hacen; supone que empiezan a la vez. Prueba en una copia, sin alterar la red, y deja esas
-  conexiones fijas. Funciona con los cinco modelos, aunque Hodgkin-Huxley responde con muy
-  pocos spikes.
+  conexiones fijas. Funciona con los cinco modelos.
 - **Guardar**: `guardar` conserva la plasticidad y las neuronas de cada caso, y no las
   duplica al continuar. El diccionario `casos` no se guarda.
 
@@ -976,15 +990,12 @@ Declaradas y verificadas en el repo:
   operador). La consolidación por replay de episodios completa (§5.5) también está
   pendiente.
 - Fallos conocidos, sin arreglar todavía:
-  - Una sesión que no se cierra (el programa falla o acaba sin `cerrar_sesion`) bloquea
-    ese cuerpo: cada `abrir_sesion` posterior da «conflicto al abrir».
-  - Las fechas que guarda la base de datos (`creado_en`, `ts`...) son el tiempo simulado
-    en ms, no la fecha real.
-  - `recuperar` y sus variantes buscan en los recuerdos de todos los cuerpos de la base
-    de datos, no solo en los del cuerpo actual.
-  - Hodgkin-Huxley pierde spikes con `dt` mayor que 0.025 ms (19 en vez de 69 en 1 s con
-    10 µA/cm² y `dt` 0.1): solo detecta el cruce de 0 mV en su último subpaso.
   - `cargar` puede cambiar los números de las conexiones (las lee ordenadas por pareja).
+  - Una sinapsis básica y una química entre la misma pareja de neuronas impiden `guardar`.
+  - Un script de `ejecutar` que escribe más de 64 KB se da por agotado (`timeout`).
+- Las filas que guardaron versiones anteriores a diciembre de 2026 tienen como fecha el
+  tiempo simulado en ms, no la fecha real; las nuevas, la fecha real (ver «Memoria por
+  cuerpo y fechas»).
 - Sin backend GPU/Loihi/SpiNNaker ni salida HDF5; el formato documentado es CSV.
 - El motor es tick-driven por defecto; el kernel de eventos (`event_driven: 1`, vía C) solo
   cubre redes LIF químicas con plasticidad pairwise.

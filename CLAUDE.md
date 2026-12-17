@@ -192,21 +192,35 @@ que aprende») y en el informe §27.
 - Coste: cada `ensenar` repasa; con 16 frases una conversación del
   benchmark (3 rondas + examen) tarda ~15 min de CPU.
 
-**Fallos previos encontrados al escribir la explicación de la VM, sin
-arreglar** (detalle en `SOMA_VM_explicada.md` §13 del repo de docs y §15 de
-la guía): sesión sin cerrar bloquea el cuerpo para siempre; fechas de la BD
-en tiempo simulado (choca con la memoria episódica de la ola siguiente);
-`MEM_RECALL*` no filtra por `brain_id`; HH pierde spikes con dt > 0.025
-(`hh_integrate_i`/`hh_check_spike`, solo mira el último subpaso);
-`cargar` renumera sinapsis; basic + química en la misma pareja rompen
-`guardar`; sandbox da timeout con salida > 64 KB.
+**Fallos previos arreglados después (2026-12-17, misma rama)**:
+
+- HH: `crossed` marca el cruce de 0 mV en cualquier subpaso (antes solo el
+  último: 19 spikes/s con dt 0.1 frente a 69). `example_hh.soma` da 14 en
+  200 ms por las dos vías; la HH calibrada ya responde (29 spikes, antes 1).
+- Sesiones: `vm_destroy` aborta la sesión abierta (`vm_abort_open_session`)
+  y `abrir_sesion` aborta las abiertas de un pid muerto del mismo host
+  (`vm_abort_dead_sessions`, `kill(pid, 0)`/ESRCH). La de un proceso vivo
+  o de otro host sigue dando conflicto.
+- Fechas: `vm_now_text` escribe UTC ISO 8601 con ms en todas las columnas
+  de fecha. Las filas viejas conservan el tiempo simulado (no se puede
+  recuperar la fecha real): al consultar por día, filtrar `LIKE '____-%'`.
+- Memoria por cuerpo: `vm_brain` (sesión o "default"). Filtran por cuerpo
+  la búsqueda literal, FTS (JOIN con engrams), el respaldo completo y la
+  etapa 2 de híbrida y similar (vec0 y engram_dims no pueden: se descartan
+  ahí). `MEM_FORGET` por saliencia y `consolidar` (GROUP BY brain_id,
+  contenido) no cruzan cuerpos. `vm_cand_sql` enlaza ?2 al cuerpo si la
+  consulta lo usa.
+
+**Fallos previos aún sin arreglar**: `cargar` renumera sinapsis; basic +
+química en la misma pareja rompen `guardar`; sandbox da timeout con salida
+> 64 KB (detalle en `SOMA_VM_explicada.md` §13 del repo de docs).
 
 ## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 
 Asistente en el propio lenguaje (objetivo: algo como JARVIS). El usuario la
 quiere **después** de terminar lo pendiente de la ola `dialogo-aprende` (ya
-cerrada). Antes conviene arreglar los fallos previos de arriba que la
-afectan: sesiones bloqueadas y fechas en tiempo simulado. Patrón: primitivas que
+cerrada). Los fallos previos que la afectaban (sesiones bloqueadas, fechas
+simuladas, memoria compartida entre cuerpos) ya están arreglados. Patrón: primitivas que
 llaman a programas externos por variable de entorno, como `SOMA_EMBED_CMD`,
 con programas falsos en los tests para que `make test` no necesite modelos.
 

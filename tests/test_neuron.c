@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -268,7 +269,26 @@ static void test_hh_rest_and_spikes(void)
         hh_integrate(&n, 0.1);
         spikes += hh_check_spike(&n, (double)k * 0.1);
     }
-    CHECK(spikes >= 4);
+    CHECK(spikes == 14);
+
+    /* El conteo no depende del dt: el cruce de 0 mV se busca en todos los
+     * subpasos (antes, con dt 0.1, 19 spikes en 1 s frente a 69). */
+    const double dts[] = {0.1, 0.05, 0.01};
+    int counts[3];
+    for (int d = 0; d < 3; ++d) {
+        HodgkinHuxley m;
+        hh_init(&m);
+        m.i_ext = 10.0;
+        counts[d] = 0;
+        long steps = (long)(1000.0 / dts[d] + 0.5);
+        for (long k = 1; k <= steps; ++k) {
+            hh_integrate(&m, dts[d]);
+            counts[d] += hh_check_spike(&m, (double)k * dts[d]);
+        }
+    }
+    CHECK(counts[2] >= 68 && counts[2] <= 71);
+    CHECK(abs(counts[0] - counts[2]) <= 1);
+    CHECK(abs(counts[1] - counts[2]) <= 1);
 }
 
 static void test_multi2_soma_vs_dendrite(void)

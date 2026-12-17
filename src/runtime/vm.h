@@ -37,6 +37,10 @@ extern "C" {
  *   tampoco en las letras latinas con tilde
  *   MEM_STORE, MEM_RECALL*, MEM_LIST y MEM_RECALL_HYBRID sin "txt" toman
  *   el texto del tope de la pila (MEM_STORE, antes que el score)
+ *   Toda la memoria es del cuerpo actual (el de la sesion abierta, o
+ *   "default"): guardar, buscar, MEM_FORGET y MEM_CONSOLIDATE no ven los
+ *   recuerdos de otros cuerpos. Las fechas de la BD son reales (UTC, ISO
+ *   8601).
  *   PUSH_CONST x     -> push(x)
  *   POP              -> pop
  *   ADD/SUB/MUL/DIV  -> pop b, pop a, push(a op b)   (DIV por 0: error)
@@ -77,8 +81,11 @@ extern "C" {
  *                        nombre de cuerpo b (sustituye snapshot previo)
  *   SNAPSHOT_LOAD "b" -> reemplaza neuronas/sinapsis por el snapshot b
  *                        (error si no existe; pendientes no se persisten)
- *   SESSION_OPEN "b" -> abre sesion sobre el cuerpo b (conflicto si ya
- *                       tiene una abierta; la version sube en TX_COMMIT)
+ *   SESSION_OPEN "b" -> abre sesion sobre el cuerpo b (conflicto si la
+ *                       tiene abierta un proceso vivo; las de procesos
+ *                       muertos de esta maquina se abortan; la version
+ *                       sube en TX_COMMIT). vm_destroy aborta la que
+ *                       quede abierta.
  *   SESSION_CLOSE    -> cierra (rollback si hay tx abierta) y marca fin
  *   TX_BEGIN/COMMIT/ROLLBACK -> transaccion SQLite de la sesion VM
  *   NEW_NEURON_PARAMS -> pop r_m, pop v_reset, pop v_thresh, pop v_rest,

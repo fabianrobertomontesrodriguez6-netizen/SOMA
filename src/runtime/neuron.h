@@ -63,12 +63,15 @@ int  adex_check_spike(AdEx *n, double t_now);
 /* Unidades propias del modelo: V en mV (absoluto, reposo ~-65),
  * I en uA/cm2, conductancias en mS/cm2, Cm=1 uF/cm2. Constantes clasicas
  * del axon gigante (E_Na=50, E_K=-77, E_L=-54.387). Integracion con
- * subpasos internos de <=0.025 ms. Spike: cruce ascendente de 0 mV. */
+ * subpasos internos de <=0.025 ms. Spike: cruce ascendente de 0 mV en
+ * cualquiera de esos subpasos (crossed); prev_v es el voltaje al empezar
+ * el paso. */
 typedef struct {
     double v, m, h, n;
     double g_na, g_k, g_l;
     double prev_v;
     double i_ext, t_last_spike;
+    int crossed;
 } HodgkinHuxley;
 
 void hh_init(HodgkinHuxley *n);

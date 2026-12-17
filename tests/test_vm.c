@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "vm.h"
@@ -682,6 +683,92 @@ static void test_hybrid_replay_optimistic(void)
     unlink(tmpl);
 }
 
+/* Ejecuta SQL suelto sobre la BD de un test. */
+static void exec_sql(const char *db_path, const char *sql)
+{
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(db_path, &db) == 0);
+    if (db == NULL) return;
+    char *err = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
+    if (rc != 0) fprintf(stderr, "exec_sql: %s\n", err != NULL ? err : "?");
+    CHECK(rc == 0);
+    sqlite3_close(db);
+}
+
+/* Una sesion que no se cierra no bloquea el cuerpo para siempre: se aborta
+ * al terminar el programa, y al abrir se aborta la de un proceso de esta
+ * maquina que ya no existe (kill -9). La de un proceso vivo si bloquea. */
+static void test_vm_sessions_dont_block(void)
+{
+    char tmpl[] = "/tmp/soma_vm_ses_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm, "SESSION_OPEN \"c\"\nHALT\n") == 0);
+    vm_destroy(vm); /* sin SESSION_CLOSE */
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM sessions"
+                            " WHERE estado='abortada';") == 1);
+
+    /* Proceso muerto de esta maquina con la sesion abierta. */
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    CHECK(child > 0);
+    waitpid(child, NULL, 0);
+    char host[256];
+    CHECK(gethostname(host, sizeof(host)) == 0);
+    host[sizeof(host) - 1] = '\0';
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO sessions(id, brain_id, inicio, estado,"
+             " version_inicio, pid, host) VALUES('muerta', 'c', 'x', 'abierta',"
+             " 0, %ld, '%s');", (long)child, host);
+    exec_sql(tmpl, sql);
+    vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm, "SESSION_OPEN \"c\"\nSESSION_CLOSE\nHALT\n") == 0);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM sessions WHERE id='muerta'"
+                            " AND estado='abortada';") == 1);
+
+    /* Proceso vivo (este) con la sesion abierta: conflicto. */
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO sessions(id, brain_id, inicio, estado,"
+             " version_inicio, pid, host) VALUES('viva', 'c', 'x', 'abierta',"
+             " 0, %ld, '%s');", (long)getpid(), host);
+    exec_sql(tmpl, sql);
+    CHECK(run_text(vm, "SESSION_OPEN \"c\"\nHALT\n") == -1);
+    CHECK(strstr(vm_error(vm), "conflicto al abrir") != NULL);
+    vm_destroy(vm);
+
+    /* Olvidar por saliencia solo borra en el cuerpo actual. */
+    vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm, "PUSH_CONST 0.1\nMEM_STORE \"debil default\"\n"
+                       "SESSION_OPEN \"c2\"\n"
+                       "PUSH_CONST 0.1\nMEM_STORE \"debil c2\"\n"
+                       "PUSH_CONST 0.5\nMEM_FORGET\nSESSION_CLOSE\nHALT\n")
+          == 0);
+    vm_destroy(vm);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM engrams"
+                            " WHERE contenido='debil default';") == 1);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM engrams"
+                            " WHERE contenido='debil c2';") == 0);
+
+    /* Las fechas son reales (UTC, ISO 8601), no el tiempo simulado. */
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM sessions WHERE id='1'"
+        " AND inicio GLOB '20[0-9][0-9]-[01][0-9]-[0-3][0-9]T*Z'"
+        " AND abs(julianday('now') - julianday(inicio)) < 1;") == 1);
+    unlink(tmpl);
+}
+
 /* Triplet: una sinapsis quieta sigue haciendo decaer sus trazas. La post
  * dispara (sube r_post) y calla 1 s; un spike pre ya no debe deprimir. Antes
  * la traza se quedaba congelada en 1 y el peso bajaba de 0.5 a 0.488. */
@@ -748,7 +835,9 @@ static void test_vm_new_models_and_dt(void)
         CHECK_NEAR(top, 2.0, 1e-12);
         vm_destroy(vm);
     }
-    /* Hodgkin-Huxley: i_ext=10 uA/cm2 -> 4 spikes en 200 ms. */
+    /* Hodgkin-Huxley: i_ext=10 uA/cm2 -> 14 spikes en 200 ms (~70 Hz, igual
+     * con cualquier dt; antes solo se veia el cruce del ultimo subpaso y con
+     * dt 0.1 salian 4). */
     {
         Vm *vm = vm_create(NULL);
         CHECK(vm != NULL);
@@ -758,7 +847,7 @@ static void test_vm_new_models_and_dt(void)
             "PUSH_CONST 2000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
         double top = 0.0;
         CHECK(vm_stack_top(vm, &top) == 0);
-        CHECK_NEAR(top, 4.0, 1e-12);
+        CHECK_NEAR(top, 14.0, 1e-12);
         vm_destroy(vm);
     }
     /* Multi2: entrada somatica 250 pA -> 2 spikes en 100 ms. */
@@ -1392,10 +1481,20 @@ static void test_vm_engram_metadata(void)
     CHECK(run_text(vm,
         "PUSH_CONST 0.5\nMEM_STORE \"mal\" 9\nHALT\n") == -1);
 
+    /* Cada cuerpo solo ve sus recuerdos: sin sesion (cuerpo default) no
+     * encuentra "uno", que es de cuerpo1. */
+    {
+        double top = 0.0;
+        CHECK(run_text(vm, "MEM_RECALL \"uno\"\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, -1.0, 1e-12);
+        CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    }
     /* Cada recuperacion incrementa veces_acceso. */
+    CHECK(run_text(vm, "SESSION_OPEN \"cuerpo1\"\nHALT\n") == 0);
     CHECK(run_text(vm, "MEM_RECALL \"uno\"\nHALT\n") == 0);
     CHECK(run_text(vm, "POP\nMEM_RECALL \"uno\"\nHALT\n") == 0);
-    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    CHECK(run_text(vm, "POP\nSESSION_CLOSE\nHALT\n") == 0);
     CHECK(query_count(tmpl,
         "SELECT COUNT(*) FROM engrams WHERE contenido='uno'"
         " AND veces_acceso>=2;") == 1);
@@ -1406,7 +1505,7 @@ static void test_vm_engram_metadata(void)
         "SELECT COUNT(*) FROM engrams WHERE saliencia>0.8;") == 1);
     CHECK(query_count(tmpl,
         "SELECT COUNT(*) FROM sessions WHERE brain_id='cuerpo1'"
-        " AND estado='cerrada';") == 1);
+        " AND estado='cerrada';") == 2);
     CHECK(query_count(tmpl,
         "SELECT COUNT(*) FROM sessions WHERE id='1';") == 1);
     vm_destroy(vm);
@@ -1590,6 +1689,7 @@ int main(void)
     test_bad_program();
 
     test_vm_triplet_quiet_traces_decay();
+    test_vm_sessions_dont_block();
     if (failures != 0) {
         fprintf(stderr, "%d test(s) fallaron\n", failures);
         return 1;

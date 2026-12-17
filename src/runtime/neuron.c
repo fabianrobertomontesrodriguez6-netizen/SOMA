@@ -210,6 +210,7 @@ void hh_init(HodgkinHuxley *n)
     n->g_l = 0.3;
     n->v = -65.0;
     n->prev_v = n->v;
+    n->crossed = 0;
     double am, bm, ah, bh, an, bn;
     hh_rates(n->v, &am, &bm, &ah, &bh, &an, &bn);
     n->m = am / (am + bm);
@@ -228,6 +229,11 @@ void hh_integrate_i(HodgkinHuxley *n, double dt, double i_total)
     const double e_na = 50.0;
     const double e_k = -77.0;
     const double e_l = -54.387;
+    /* El cruce de 0 mV puede caer en cualquier subpaso, no solo en el
+     * ultimo: antes solo se miraba ese y con dt 0.1 se perdian casi 3 de
+     * cada 4 spikes. */
+    n->prev_v = n->v;
+    n->crossed = 0;
     for (long s = 0; s < sub; ++s) {
         double am, bm, ah, bh, an, bn;
         hh_rates(n->v, &am, &bm, &ah, &bh, &an, &bn);
@@ -239,8 +245,9 @@ void hh_integrate_i(HodgkinHuxley *n, double dt, double i_total)
         double i_ion = n->g_na * m3 * n->h * (n->v - e_na)
                      + n->g_k * n4 * (n->v - e_k)
                      + n->g_l * (n->v - e_l);
-        n->prev_v = n->v;
+        double before = n->v;
         n->v += h * (i_total - i_ion); /* Cm = 1 uF/cm2 */
+        if (before < 0.0 && n->v >= 0.0) n->crossed = 1;
     }
 }
 
@@ -253,7 +260,8 @@ void hh_integrate(HodgkinHuxley *n, double dt)
 int hh_check_spike(HodgkinHuxley *n, double t_now)
 {
     if (n == 0) return 0;
-    if (n->prev_v < 0.0 && n->v >= 0.0) {
+    if (n->crossed) {
+        n->crossed = 0;
         n->t_last_spike = t_now;
         return 1;
     }

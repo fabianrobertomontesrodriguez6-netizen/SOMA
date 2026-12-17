@@ -219,7 +219,7 @@ class TestSomaRun(unittest.TestCase):
         # AdEx/HH/Multi ya corren en la VM: mismo conteo que la via C.
         expected = {
             "example_adex.soma": "2",
-            "example_hh.soma": "4",
+            "example_hh.soma": "14",  # ~70 Hz con cualquier dt
             "example_multi.soma": "2",
         }
         for name, count in expected.items():
@@ -1305,6 +1305,34 @@ recuperar "ÑANDÚ" limite = 5""",
                   "¿cómo te llamas?": "me llamo Ana",
                   "¿dónde trabajabas?": "trabajo en un banco",
                   "¿y el barco?": ""})
+
+    def test_each_body_sees_only_its_memories(self):
+        # Sin sesion se guarda y se busca en el cuerpo "default"; con sesion,
+        # en el suyo. Antes las busquedas veian los recuerdos de todos.
+        r = self.run_body("""
+recordar "el gato de ana es gris"
+recordar "un gato blanco"
+abrir_sesion "otro"
+recordar "el gato de luis es negro"
+imprimir("[" + recuperar_texto("gato") + "]", "[" + recuperar_similar("gatos") + "]", recuperar("gris"))
+recuperar_hibrido "gato" limite = 5
+cerrar_sesion
+imprimir("[" + recuperar_texto("gato") + "]", "[" + recuperar_similar("gatos de ana") + "]", recuperar("negro"))
+recuperar_hibrido "gato" limite = 5
+recordar "el gato de luis es negro"
+consolidar
+abrir_sesion "otro"
+imprimir("[" + recuperar_texto("luis") + "]")
+cerrar_sesion""", db=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[:3], ["[el gato de luis es negro]"] * 2 + ["-1"])
+        self.assertEqual(out[4], "1")          # un solo candidato: el suyo
+        self.assertEqual(out[5:8], ["[un gato blanco]",
+                                    "[el gato de ana es gris]", "-1"])
+        self.assertEqual(out[10], "2")         # los dos de default
+        # consolidar no funde el recuerdo de "otro" con su copia en default.
+        self.assertEqual(out[-1], "[el gato de luis es negro]")
 
     def test_parecido_relates_two_words(self):
         self.assertOutput(
