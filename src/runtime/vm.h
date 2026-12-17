@@ -188,7 +188,10 @@ extern "C" {
  *                        41 aprender_caso(casos, entradas, salidas, r
  *                        [, nS]): ver vm_learn_case;
  *                        42 parecido(a, b): relacion de dos palabras
- *                        segun el lexico, 0..1: ver vm_native_similar)
+ *                        segun el lexico, 0..1: ver vm_native_similar;
+ *                        43 escuchar([wav]): texto oido (microfono o
+ *                        WAV), 44 decir(x [, wav]): habla (altavoz o
+ *                        WAV), push(1): ver vm_native_voice y voz.h)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)

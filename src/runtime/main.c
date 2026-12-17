@@ -6,6 +6,7 @@
 #include "neuron.h"
 #include "sim.h"
 #include "vm.h"
+#include "voz.h"
 
 static void usage(FILE *out)
 {
@@ -25,6 +26,8 @@ static void usage(FILE *out)
         "  soma_sim script-save DB NOMBRE PROGRAMA.txt [AUTOR]  guardar script en BD (autor: $SOMA_AUTHOR si se omite)\n"
         "  soma_sim script-info DB NOMBRE               version/hash/padre/autor del script\n"
         "  soma_sim script-run DB NOMBRE [TIMEOUT_S]    ejecutar script recuperado en sandbox (proceso hijo, BD solo lectura)\n"
+        "  soma_sim escuchar [WAV]                      escribir lo que se dice al microfono (o en el WAV)\n"
+        "  soma_sim decir TEXTO [WAV]                   decir TEXTO por el altavoz (o escribirlo en el WAV)\n"
         "\n"
         "Opciones comunes:\n"
         "  --duration MS   duracion de la simulacion en ms\n"
@@ -995,6 +998,50 @@ static int cmd_script_run(int argc, char **argv)
     return 0;
 }
 
+static int cmd_escuchar(int argc, char **argv)
+{
+    char err[512] = "";
+    float *pcm = NULL;
+    size_t n = 0;
+    int rc = argc >= 3 ? voz_leer_wav(argv[2], &pcm, &n, err, sizeof(err))
+                       : voz_grabar(10.0, 30.0, &pcm, &n, err, sizeof(err));
+    char *texto = NULL;
+    if (rc == 0 && n > 0) rc = voz_transcribir(pcm, n, &texto, err, sizeof(err));
+    free(pcm);
+    if (rc != 0) {
+        fprintf(stderr, "error: %s\n", err);
+        return 1;
+    }
+    puts(texto != NULL ? texto : "");
+    free(texto);
+    voz_cerrar();
+    return 0;
+}
+
+static int cmd_decir(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "Uso: soma_sim decir TEXTO [WAV]\n");
+        return 2;
+    }
+    char err[512] = "";
+    float *pcm = NULL;
+    size_t n = 0;
+    int rate = 0;
+    int rc = voz_sintetizar(argv[2], &pcm, &n, &rate, err, sizeof(err));
+    if (rc == 0) {
+        rc = argc >= 4 ? voz_escribir_wav(argv[3], pcm, n, rate, err, sizeof(err))
+                       : voz_reproducir(pcm, n, rate, err, sizeof(err));
+    }
+    free(pcm);
+    voz_cerrar();
+    if (rc != 0) {
+        fprintf(stderr, "error: %s\n", err);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -1040,6 +1087,12 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "script-run") == 0) {
         return cmd_script_run(argc, argv);
+    }
+    if (strcmp(argv[1], "escuchar") == 0) {
+        return cmd_escuchar(argc, argv);
+    }
+    if (strcmp(argv[1], "decir") == 0) {
+        return cmd_decir(argc, argv);
     }
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         usage(stdout);

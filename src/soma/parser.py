@@ -110,6 +110,7 @@ class Parser:
         "crear_neurona": (0, 1), "desconectar": 1, "podar": 1, "brotar": 4,
         "plasticidad": 1, "fijar_plasticidad": 2, "calibrar": 1,
         "aprender_caso": (4, 5), "parecido": (2, 2),
+        "escuchar": (0, 1), "decir": (1, 2),
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 

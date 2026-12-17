@@ -2,6 +2,7 @@
 
 #include "vm.h"
 #include "lexicon.h"
+#include "voz.h"
 
 #include "neuron.h"
 #include "synapse.h"
@@ -6087,6 +6088,71 @@ static int vm_native_similar(Vm *vm, long argc)
     return vm_push(vm, best);
 }
 
+/* Voz (nativas 43 y 44, ver voz.h).
+ *   escuchar([wav]): texto dicho por el microfono (espera hasta 10 s a que
+ *     se hable y graba hasta 30 s) o, con argumento, en ese WAV; "" si nadie
+ *     habla o no se entiende nada.
+ *   decir(texto [, wav]): lo dice por el altavoz o, con argumento, lo
+ *     escribe en ese WAV; devuelve 1. */
+static int vm_native_voice(Vm *vm, long fn, long argc)
+{
+    char err[512] = "";
+    const char *path = NULL;
+    if (fn == 43) {
+        if (argc > 1) return vm_fail(vm, "escuchar admite como mucho un WAV");
+        if (argc == 1 && vm_pop_text(vm, &path, NULL) != 0) return -1;
+        float *pcm = NULL;
+        size_t n = 0;
+        int rc = path != NULL
+            ? voz_leer_wav(path, &pcm, &n, err, sizeof(err))
+            : voz_grabar(10.0, 30.0, &pcm, &n, err, sizeof(err));
+        char *texto = NULL;
+        if (rc == 0 && n > 0) {
+            rc = voz_transcribir(pcm, n, &texto, err, sizeof(err));
+        }
+        free(pcm);
+        if (rc != 0) {
+            snprintf(vm->error, sizeof(vm->error), "escuchar: %.110s", err);
+            return -1;
+        }
+        if (texto == NULL) return vm_push_text(vm, "", 0);
+        return vm_push_text_owned(vm, texto, strlen(texto));
+    }
+    if (argc < 1 || argc > 2) {
+        return vm_fail(vm, "decir necesita un texto y, si acaso, un WAV");
+    }
+    if (argc == 2 && vm_pop_text(vm, &path, NULL) != 0) return -1;
+    double value;
+    if (vm_pop_value(vm, &value) != 0) return -1;
+    /* como imprimir: un numero se dice tal cual */
+    char num[64];
+    const char *texto = num;
+    if (vm_is_text(value)) {
+        const VmText *t = vm_text_of(vm, value);
+        if (t == NULL) return vm_fail(vm, "texto no valido");
+        texto = t->data;
+    } else if (vm_is_collection(value)) {
+        return vm_fail(vm, "decir necesita un texto o un numero");
+    } else {
+        snprintf(num, sizeof(num), "%g", value);
+    }
+    float *pcm = NULL;
+    size_t n = 0;
+    int rate = 0;
+    int rc = voz_sintetizar(texto, &pcm, &n, &rate, err, sizeof(err));
+    if (rc == 0) {
+        rc = path != NULL
+            ? voz_escribir_wav(path, pcm, n, rate, err, sizeof(err))
+            : voz_reproducir(pcm, n, rate, err, sizeof(err));
+    }
+    free(pcm);
+    if (rc != 0) {
+        snprintf(vm->error, sizeof(vm->error), "decir: %.110s", err);
+        return -1;
+    }
+    return vm_push(vm, 1.0);
+}
+
 /* Funciones nativas sobre colecciones (indices 14..23 de NATIVE_CALL). */
 static int vm_native_collection(Vm *vm, long fn, long argc)
 {
@@ -7386,6 +7452,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             if (fn == 42) {
                 if (vm_native_similar(vm, argc) != 0) return -1;
+                break;
+            }
+            if (fn == 43 || fn == 44) {
+                if (vm_native_voice(vm, fn, argc) != 0) return -1;
                 break;
             }
             if (fn >= 32 && fn <= 37) {

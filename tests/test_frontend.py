@@ -2340,5 +2340,83 @@ class TestLearningDialogue(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout)
             self.assertIn("voltaje imposible", r.stderr)
 
+
+def _whisper_model():
+    env = os.environ.get("SOMA_WHISPER_MODEL")
+    path = Path(env) if env else ROOT / "modelos" / "ggml-small-q5_1.bin"
+    return path if path.is_file() and path.stat().st_size > 0 else None
+
+
+class TestVoice(TestTextBase):
+    """escuchar()/decir(): voz dentro del runtime (whisper.cpp y espeak-ng).
+    Con un WAV como argumento no hacen falta microfono ni altavoz."""
+
+    def _wav_info(self, path):
+        data = Path(path).read_bytes()
+        self.assertEqual(data[:4], b"RIFF")
+        self.assertEqual(data[8:12], b"WAVE")
+        channels, rate = struct.unpack("<HI", data[22:28])
+        return channels, rate, len(data) - 44
+
+    def test_decir_writes_wav(self):
+        with tempfile.TemporaryDirectory(prefix="soma_voz_") as tmp:
+            a, b, c = (str(Path(tmp) / x) for x in ("a.wav", "b.wav", "c.wav"))
+            self.assertOutput(
+                f'imprimir(decir("Hola, soy Soma.", "{a}"))\n'
+                f'decir(42, "{b}")\n'
+                f'decir("", "{c}")', ["1"])
+            channels, rate, size = self._wav_info(a)
+            self.assertEqual((channels, rate), (1, 22050))
+            self.assertGreater(size, 22050)       # mas de medio segundo
+            self.assertGreater(self._wav_info(b)[2], 0)  # un numero se dice
+            self.assertEqual(self._wav_info(c)[2], 0)
+        self.assertFails('decir([1, 2], "/tmp/x.wav")', "texto o un numero")
+        self.assertFails('decir("hola", "/no/existe/x.wav")',
+                         "decir: no se puede crear")
+        self.assertRejected('decir()', "decir")
+        self.assertRejected('x = escuchar("a.wav", 2)', "escuchar")
+
+    def test_escuchar_errors_and_silence(self):
+        self.assertFails('imprimir(escuchar("/no/existe.wav"))',
+                         "escuchar: no se puede abrir")
+        with tempfile.TemporaryDirectory(prefix="soma_voz_") as tmp:
+            bad = Path(tmp) / "malo.wav"
+            bad.write_bytes(b"no es audio")
+            self.assertFails(f'imprimir(escuchar("{bad}"))', "no es un WAV")
+            # Silencio: "" sin llegar a cargar el modelo (si no, whisper
+            # se inventa «[Musica]»).
+            quiet = Path(tmp) / "silencio.wav"
+            header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 64000,
+                                 b"WAVE", b"fmt ", 16, 1, 1, 16000, 32000, 2,
+                                 16, b"data", 64000)
+            quiet.write_bytes(header + bytes(64000))
+            with unittest.mock.patch.dict(os.environ,
+                                          SOMA_WHISPER_MODEL="/no/existe"):
+                self.assertOutput(f'imprimir("[" + escuchar("{quiet}") + "]")',
+                                  ["[]"])
+                # Con voz si hace falta: el error lo dice.
+                talk = Path(tmp) / "voz.wav"
+                self.assertOutput(f'decir("hola", "{talk}")', [])
+                self.assertFails(f'escuchar("{talk}")',
+                                 "falta el modelo de voz")
+
+    @unittest.skipIf(_whisper_model() is None,
+                     "sin modelo de whisper (make modelos)")
+    def test_decir_then_escuchar_round_trip(self):
+        # Voz de espeak-ng (robotica): una frase clara y larga se entiende
+        # entera; las cortas pueden perder alguna palabra.
+        with tempfile.TemporaryDirectory(prefix="soma_voz_") as tmp:
+            wav = Path(tmp) / "frase.wav"
+            r = self.run_body(
+                f'decir("Recuérdame mañana que tengo que llamar a mi hermana '
+                f'por la tarde.", "{wav}")\n'
+                f'oido = minusculas(escuchar("{wav}"))\n'
+                f'imprimir(oido)\n'
+                f'imprimir(contiene(oido, "hermana"), '
+                f'contiene(oido, "mañana"))')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[1:], ["1", "1"], r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
