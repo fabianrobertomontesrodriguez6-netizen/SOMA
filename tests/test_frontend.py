@@ -2204,6 +2204,55 @@ estimula([0, 1], 1000)
 imprimir(aprender_caso({"[0]": 0.9, "[1]": 0.9}, [0, 1], [2, 3], -1),
          neuronas())""", ["4", "0", "1", "-1", "5"], db=True)
 
+    def test_snapshot_keeps_synapse_numbers(self):
+        # Antes, al cargar, las sinapsis se reordenaban por (pre, post).
+        self.assertOutput("""
+a = conectar(1, 0, 10) b = conectar(0, 1, 10)
+guardar "c" cargar "c"
+imprimir(a, b, conexion(1, 0), conexion(0, 1))""",
+                          ["0", "1", "0", "1"], db=True)
+
+    def test_old_snapshot_table_is_migrated(self):
+        # Una BD con la clave vieja (brain, pre, post) se migra al abrirla y
+        # se carga con la numeracion de antes: ordenada por (pre, post).
+        with tempfile.TemporaryDirectory(prefix="soma_idx_") as tmp:
+            db = str(Path(tmp) / "v.db")
+            src = Path(tmp) / "p.soma"
+
+            def run(body):
+                src.write_text(self.HEAD + body, encoding="utf-8")
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                    capture_output=True, text=True, cwd=ROOT, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.split()
+            run('conectar(1, 0, 10) conectar(0, 1, 10) guardar "c"')
+            con = sqlite3.connect(db)
+            cols = [r[1] for r in con.execute(
+                "PRAGMA table_info(snapshot_synapses)") if r[1] != "syn_idx"]
+            con.executescript(
+                "CREATE TABLE viejo AS SELECT * FROM snapshot_synapses;"
+                "DROP TABLE snapshot_synapses;")
+            con.execute(
+                "CREATE TABLE snapshot_synapses (brain TEXT NOT NULL, "
+                "pre_idx INTEGER NOT NULL, post_idx INTEGER NOT NULL, "
+                "delay REAL NOT NULL, conductance REAL NOT NULL, "
+                "tau_rise REAL NOT NULL, tau_decay REAL NOT NULL, "
+                "reversal REAL NOT NULL, w REAL NOT NULL, g REAL NOT NULL, "
+                "g_rise REAL NOT NULL, is_basic INTEGER DEFAULT 0, "
+                "active INTEGER DEFAULT 1, nmda INTEGER DEFAULT 0, "
+                "rigidez REAL DEFAULT 0.0, "
+                "PRIMARY KEY(brain, pre_idx, post_idx))")
+            lista = ", ".join(cols)
+            con.execute(f"INSERT INTO snapshot_synapses({lista}) "
+                        f"SELECT {lista} FROM viejo")
+            con.execute("DROP TABLE viejo")
+            con.commit()
+            con.close()
+            self.assertEqual(
+                run('cargar "c" imprimir(conexion(0, 1), conexion(1, 0))'),
+                ["0", "1"])
+
     def test_old_snapshots_get_the_new_column(self):
         with tempfile.TemporaryDirectory(prefix="soma_rig_") as tmp:
             db = str(Path(tmp) / "v.db")

@@ -256,9 +256,12 @@ que aprende») y en el informe §27.
   escribiendo y se informaba timeout. Ahora sigue leyendo, descarta lo que no
   cabe y termina con `[salida recortada]` (caso en `test_cli.sh`).
 
-**Fallos previos aún sin arreglar**: `cargar` renumera sinapsis; basic +
-química en la misma pareja rompen `guardar` (detalle en
-`SOMA_VM_explicada.md` §13 del repo de docs).
+- Snapshot: `snapshot_synapses` tiene clave `(brain, syn_idx)` (antes
+  `(brain, pre, post)`), así que `cargar` conserva los números y una pareja
+  puede tener básica + química. Las DBs viejas se migran al abrir
+  (`vm_migrate_snapshot_syn_idx`) con la numeración que les daba la carga
+  antigua. El registro `synapses` del Apéndice B sigue con `UNIQUE (pre,
+  post)`: se inserta con `OR IGNORE` y guarda la primera de la pareja.
 
 ## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 

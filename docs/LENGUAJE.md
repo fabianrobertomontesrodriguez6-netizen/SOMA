@@ -600,8 +600,8 @@ La red puede cambiar de tamaño mientras funciona.
   recompensa.
 - **Números de conexión**: el de una conexión eliminada deja de valer y puede pasar a otra
   nueva. Los de las neuronas no cambian; las neuronas no se eliminan.
-- **Guardar**: `guardar` y `cargar` conservan la red crecida. `conexion(pre, post)` vuelve a
-  dar el número tras cargar.
+- **Guardar**: `guardar` y `cargar` conservan la red crecida, y cada conexión conserva su
+  número.
 - **Límites de la VM**: 100 000 neuronas y un millón de conexiones; cada paso las recorre
   todas, así que el tiempo crece con ellas.
 
@@ -1047,10 +1047,11 @@ Declaradas y verificadas en el repo:
   determinista por hashing (o el comando externo configurado con `SOMA_EMBED_CMD`, del
   operador). La consolidación por replay de episodios completa (§5.5) también está
   pendiente.
-- Fallos conocidos, sin arreglar todavía:
-  - `cargar` puede cambiar los números de las conexiones (las lee ordenadas por pareja).
-  - Una sinapsis básica y una química entre la misma pareja de neuronas impiden `guardar`.
-  - Un script de `ejecutar` que escribe más de 64 KB se da por agotado (`timeout`).
+- Un script de `ejecutar` que escribe más de 64 KB termina bien, pero solo se muestran los
+  primeros 64 KB, con `[salida recortada]` al final.
+- El registro declarativo de la tesis (tabla `synapses`) admite una sinapsis por pareja:
+  si una pareja tiene una básica y una química, solo se registra la primera. El snapshot
+  (`guardar`/`cargar`) sí las conserva todas.
 - Las filas que guardaron versiones anteriores a diciembre de 2026 tienen como fecha el
   tiempo simulado en ms, no la fecha real; las nuevas, la fecha real (ver «Memoria por
   cuerpo y fechas»).

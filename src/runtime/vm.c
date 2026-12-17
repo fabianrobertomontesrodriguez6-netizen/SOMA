@@ -1268,6 +1268,41 @@ static int vm_migrate_prototype_tables(sqlite3 *db)
     return 0;
 }
 
+/* snapshot_synapses: clave (brain, pre, post) -> (brain, syn_idx). Con
+ * la clave por pareja no cabian dos sinapsis entre las mismas neuronas
+ * (basica + quimica) y al cargar se renumeraban por (pre, post). Las filas
+ * viejas reciben el numero que les daba la carga antigua: cargar una BD
+ * vieja da la misma red que antes. */
+static int vm_migrate_snapshot_syn_idx(sqlite3 *db)
+{
+    if (vm_table_column(db, "snapshot_synapses", "syn_idx", NULL)) return 0;
+    static const char script[] =
+        "BEGIN;"
+        "CREATE TABLE snapshot_synapses_new ("
+        " brain TEXT NOT NULL, pre_idx INTEGER NOT NULL,"
+        " post_idx INTEGER NOT NULL, delay REAL NOT NULL,"
+        " conductance REAL NOT NULL, tau_rise REAL NOT NULL,"
+        " tau_decay REAL NOT NULL, reversal REAL NOT NULL,"
+        " w REAL NOT NULL, g REAL NOT NULL, g_rise REAL NOT NULL,"
+        " is_basic INTEGER DEFAULT 0,"
+        " active INTEGER DEFAULT 1,"
+        " nmda INTEGER DEFAULT 0,"
+        " rigidez REAL DEFAULT 0.0,"
+        " syn_idx INTEGER NOT NULL,"
+        " PRIMARY KEY(brain, syn_idx));"
+        "INSERT INTO snapshot_synapses_new"
+        " SELECT brain, pre_idx, post_idx, delay, conductance, tau_rise,"
+        " tau_decay, reversal, w, g, g_rise, is_basic, active, nmda,"
+        " rigidez,"
+        " ROW_NUMBER() OVER (PARTITION BY brain"
+        "  ORDER BY pre_idx, post_idx) - 1"
+        " FROM snapshot_synapses;"
+        "DROP TABLE snapshot_synapses;"
+        "ALTER TABLE snapshot_synapses_new RENAME TO snapshot_synapses;"
+        "COMMIT;";
+    return vm_exec_script(db, script);
+}
+
 /* schema_migrations.aplicada_en REAL -> TEXT (ultimo ts REAL). */
 static int vm_migrate_aplicada_en(sqlite3 *db)
 {
@@ -1423,7 +1458,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " active INTEGER DEFAULT 1,"
             " nmda INTEGER DEFAULT 0,"
             " rigidez REAL DEFAULT 0.0,"
-            " PRIMARY KEY(brain, pre_idx, post_idx));"
+            " syn_idx INTEGER NOT NULL,"
+            " PRIMARY KEY(brain, syn_idx));"
             "CREATE TABLE IF NOT EXISTS sessions ("
             " id TEXT PRIMARY KEY,"
             " brain_id TEXT NOT NULL REFERENCES brains(id),"
@@ -1620,7 +1656,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             }
         }
         if (vm_migrate_prototype_tables(vm->db) != 0 ||
-            vm_migrate_aplicada_en(vm->db) != 0) {
+            vm_migrate_aplicada_en(vm->db) != 0 ||
+            vm_migrate_snapshot_syn_idx(vm->db) != 0) {
             sqlite3_close(vm->db);
             free(vm);
             return NULL;
@@ -3642,9 +3679,12 @@ static int vm_snapshot_register(Vm *vm, const char *brain)
     }
     sqlite3_finalize(stmt);
 
-    /* synapses: pre/post como filas de neurons (FK, invariante I1). */
+    /* synapses: pre/post como filas de neurons (FK, invariante I1). El
+     * Apendice B admite una sinapsis por pareja (UNIQUE (pre, post)): si una
+     * pareja tiene dos (basica + quimica), aqui queda la primera; la red
+     * completa esta en snapshot_synapses, que es lo que carga `cargar`. */
     rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO synapses(brain_id, pre, post, peso, retardo_ms,"
+        "INSERT OR IGNORE INTO synapses(brain_id, pre, post, peso, retardo_ms,"
         " regla, params_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
@@ -3824,8 +3864,10 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
     sqlite3_finalize(stmt);
 
     rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO snapshot_synapses VALUES"
-        "(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15);",
+        "INSERT INTO snapshot_synapses(brain, pre_idx, post_idx, delay,"
+        " conductance, tau_rise, tau_decay, reversal, w, g, g_rise,"
+        " is_basic, active, nmda, rigidez, syn_idx) VALUES"
+        "(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
@@ -3850,6 +3892,7 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
         sqlite3_bind_double(stmt, 14,
                             (is_basic == 0 && s->nmda) ? 1.0 : 0.0);
         sqlite3_bind_double(stmt, 15, vm->syn_rigid[e]);
+        sqlite3_bind_double(stmt, 16, (double)e);
         if (sqlite3_step(stmt) != VM_SQLITE_DONE) {
             sqlite3_finalize(stmt);
             if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
@@ -4007,7 +4050,7 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
         "SELECT pre_idx,post_idx,delay,conductance,tau_rise,tau_decay,"
         "reversal,w,g,g_rise,is_basic,active,nmda,rigidez "
         "FROM snapshot_synapses WHERE brain=?1 "
-        "ORDER BY pre_idx,post_idx;",
+        "ORDER BY syn_idx;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare carga");

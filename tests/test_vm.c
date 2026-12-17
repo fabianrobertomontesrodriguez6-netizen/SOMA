@@ -412,6 +412,56 @@ static void test_vm_synapse(void)
     vm_destroy(vm);
 }
 
+/* Snapshot con el numero de cada sinapsis: una pareja puede tener una
+ * basica y una quimica (antes `guardar` fallaba: la clave era la pareja) y
+ * cargar conserva los numeros (antes se reordenaban por (pre, post)). */
+static void test_snapshot_keeps_synapse_numbers(void)
+{
+    char tmpl[] = "/tmp/soma_vm_synidx_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm,
+        "PUSH_CONST 0\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 0\nNEW_NEURON\nPOP\n"
+        /* 0: 1->0 quimica; 1: 0->1 quimica; 2: 0->1 basica */
+        "PUSH_CONST 1\nPUSH_CONST 0\nPUSH_CONST 5\nPUSH_CONST 1\n"
+        "NEW_SYNAPSE\n"
+        "PUSH_CONST 0\nPUSH_CONST 1\nPUSH_CONST 7\nPUSH_CONST 1\n"
+        "NEW_SYNAPSE\n"
+        "PUSH_CONST 0\nPUSH_CONST 1\nPUSH_CONST 3\nPUSH_CONST 2\n"
+        "NEW_SYNAPSE_BASIC\n"
+        "SNAPSHOT_SAVE \"num\"\n"
+        "HALT\n") == 0);
+    vm_destroy(vm);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM snapshot_synapses WHERE brain='num';") == 3);
+
+    /* Cargar y volver a guardar con otro nombre: mismos numeros. */
+    vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm, "SNAPSHOT_LOAD \"num\"\nSNAPSHOT_SAVE \"num2\"\n"
+                       "HALT\n") == 0);
+    vm_destroy(vm);
+    CHECK(query_count(tmpl,
+        "SELECT pre_idx FROM snapshot_synapses"
+        " WHERE brain='num2' AND syn_idx=0;") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT CAST(conductance AS INTEGER) FROM snapshot_synapses"
+        " WHERE brain='num2' AND syn_idx=1;") == 7);
+    CHECK(query_count(tmpl,
+        "SELECT is_basic FROM snapshot_synapses"
+        " WHERE brain='num2' AND syn_idx=2;") == 1);
+    unlink(tmpl);
+}
+
 static void test_snapshot_session_tx_list(void)
 {
     char tmpl[] = "/tmp/soma_vm_m3b_XXXXXX";
@@ -1672,6 +1722,7 @@ int main(void)
     test_memory_persists();
     test_forget_consolidate_and_scripts();
     test_snapshot_session_tx_list();
+    test_snapshot_keeps_synapse_numbers();
     test_vm_v2_ops();
     test_hybrid_replay_optimistic();
     test_vm_new_models_and_dt();
