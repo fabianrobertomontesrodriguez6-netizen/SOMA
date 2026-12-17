@@ -961,7 +961,7 @@ Módulos que trae Soma en `lib/`:
 
 | Módulo | Qué da |
 |---|---|
-| `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `apuntar`/`leer_apunte`, `limpiar` y `FIN` (ver «Un diálogo que aprende») |
+| `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `apuntar`/`leer_apunte`, `limpiar`, `FIN`, y para planes `PASO`, `pasos` y `conoce` (ver «Un diálogo que aprende» y «El asistente») |
 
 ### El asistente
 
@@ -992,6 +992,37 @@ Acciones: `!hora`, `!fecha`, `!espacio` (herramientas), `!nombre` (de la persona
 declara la herramienta y añade su caso en la función `accion`. Lo que entiende lo decide
 la red, no reglas escritas: entender es aprender qué acción va con cada frase. Con
 `VOZ = verdadero` escucha por el micrófono y habla.
+
+**Planes.** Una respuesta con `;` es un plan de varios pasos. Al cumplirlo, cada paso
+cuyas palabras ya conoce la red se hace como si se lo dijeras (y puede ser otro plan); el
+que no entiende, o lleva una acción `!x`, se dice tal cual. Un paso que repite el propio
+objetivo («compra te» → `ve a la tienda ; compra te`) se dice, y un plan nunca se expande
+dentro de sí mismo (máximo 5 niveles).
+
+```
+empieza el dia
+no: hola !tu ; que hora es
+Entendido.
+buenos dias
+no: empieza el dia ; y sonrie
+Entendido.
+buenos dias
+hola Fabian                  ← «empieza el dia» es otro plan
+son las 15:02                ← «que hora es» lo hace: dice la hora
+y sonrie                     ← no lo entiende: lo dice
+```
+
+En los planes la posición de cada palabra cuenta **dentro de su paso** (`lib/aprende`:
+`ranura(paso, k)`), así que el objeto de «echa te» y el de «compra te» caen en el mismo
+sitio aunque los pasos de antes sean de distinto largo. Eso le deja deducir planes que no
+ha visto: tras `haz te`, `haz cafe`, `compra te` y `compra pan`, a «haz pan» contesta
+`hierve agua ; echa pan ; sirve la taza`. Medido con `benchmarks/bench_planes.py` (4
+verbos × 4 objetos, 8 planes enseñados en 3 rondas, se piden los 8 restantes enteros, 12
+semillas nuevas 110–121): 100 % de los vistos y **76 %** de los nunca vistos (mínimo 50 %;
+azar 6 %), frente a 9 % con la posición contada desde el principio de la respuesta. Lo que
+falla es casi siempre el último paso cuando en ese sitio unos verbos ponen el objeto
+(«seca X», «dame X») y otros una palabra fija («sirve la taza», «cierra»): esa
+interacción verbo×objeto no la deduce. Las respuestas sin `;` no cambian.
 
 ### Funciones
 
@@ -1256,8 +1287,9 @@ Declaradas y verificadas en el repo:
   funciones no admiten argumentos por nombre ni reasignan globales. `import` no admite
   `como alias`, y un módulo no tiene espacio de nombres propio.
 - El asistente entiende lo que se le ha enseñado y lo que comparte palabras o sinónimos con
-  eso; con pocas lecciones contesta lo único que sabe a cualquier frase. Aún no planifica
-  varios pasos.
+  eso; con pocas lecciones contesta lo único que sabe a cualquier frase. Planifica pasos
+  que se le enseñan (y deduce combinaciones verbo-objeto), pero no busca un plan para una
+  meta nueva ni comprueba si un paso salió bien antes del siguiente.
 - `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
 - Memoria: la búsqueda vectorial indexada existe (sqlite-vec, `extensions/vec0.so`, si
   carga), pero falta un modelo semántico propio: el vectorizador por defecto es

@@ -243,6 +243,23 @@ reciben `path` para resolver imports (sin él, el directorio actual).
 - Detalle: el apunte de la red se guarda con `interlocutor("")`, o saldría
   en `recuerdos` de la persona.
 
+## Planes (rama `voz`, 2026-12-17; paso 6)
+
+`no: A ; B ; C` enseña un plan (respuesta con la palabra `PASO` = `;`).
+`cumplir`/`hacer` en `examples/asistente.soma`: cada paso que `conoce` (todas
+sus palabras con neurona, sin crear ninguna) y sin acción `!x` se pasa por la
+red como una frase; el resto se dice. Sin bucles: `vistos` (camino) y máx. 5
+niveles; un paso igual a su objetivo se dice. Test `TestAssistant.test_plans`;
+benchmark `benchmarks/bench_planes.py` (`LIB=` cambia la biblioteca, `VER=1`).
+
+- `lib/aprende`: `ranuras` es ahora un diccionario por `ranura(paso, k)`:
+  `"k"` en el primer paso (las respuestas sin `;` y los apuntes viejos `rK`
+  quedan igual, suite entera verde sin tocar nada) y `"paso.k"` después.
+- Resultado (4×4, semillas 110–121): nunca vistos 76 % (mín. 50) frente a 9 %
+  con posición absoluta; azar 6 %. Falla el último paso cuando ese sitio es el
+  objeto para unos verbos y una palabra fija para otros (interacción).
+- `s` no vale como variable (unidad): por eso `np`.
+
 ## Ola EN CURSO: voz (rama `voz`, 2026-12-17)
 
 Paso 1 de la ola SIGUIENTE. Decisión: voz **dentro del proceso** (whisper.cpp
@@ -341,11 +358,11 @@ que aprende») y en el informe §27.
 
 ## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 
-**Dónde seguir (2026-12-17, fin de sesión):** todo en commits locales de la
-rama `voz`, nada subido. Pendiente: que Fabian pruebe el asistente
-(`dist/soma_0.4.0_amd64.deb`, `soma vmrun …/examples/asistente.soma
-asistente.db`) y la voz con el micro externo; después, el paso 6
-(planificación, solo con Soma).
+**Dónde seguir (2026-12-17):** todo en commits locales de la rama `voz`,
+nada subido. Paso 6 (planificación) hecho, ver «Planes» arriba; falta su
+sección en el informe del repo de docs y subir versión/`.deb`. Sigue
+pendiente que Fabian pruebe el asistente (`soma vmrun
+…/examples/asistente.soma asistente.db`) y la voz con el micro externo.
 
 Asistente en el propio lenguaje (objetivo: algo como JARVIS). El usuario la
 quiere **después** de terminar lo pendiente de la ola `dialogo-aprende` (ya
@@ -363,8 +380,8 @@ con programas falsos en los tests para que `make test` no necesite modelos.
    «todo se tiene que hacer con soma, nada externo o híbrido». Nada de LLM
    (`pensar()` vía `SOMA_LLM_CMD`) ni híbrido: se construye con la red y el
    lenguaje de Soma, sin preentrenar. No volver a proponerlo.
-6. **Planificación**: el orden de la entrada ya se distingue; falta generar
-   secuencias de pasos (la respuesta por posiciones es la base).
+6. **Planificación**: hecho lo enseñado + deducido (ver «Planes»). Falta
+   buscar un plan para una meta nueva y comprobar cada paso.
 7. **Aprendizaje de correcciones**: hecho, conectado en
    `examples/asistente.soma` (ver «import y asistente»).
 

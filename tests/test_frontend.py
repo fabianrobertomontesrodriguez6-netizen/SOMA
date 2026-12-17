@@ -2808,6 +2808,56 @@ class TestAssistant(unittest.TestCase):
                 "me dijiste dime la hora; como te llamas; como te llamas; "
                 "que hora es", "Hasta luego."])
 
+    def test_plans(self):
+        """«no: A ; B» enseña un plan: hace cada paso que entiende (que a su
+        vez puede ser un plan) y dice el resto; deduce planes no vistos."""
+        demo = str(EXAMPLES / "asistente.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_asi_") as tmp:
+            def talk(*lines):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "a.db")], capture_output=True, text=True,
+                    input="\n".join(lines) + "\n", cwd=ROOT, timeout=300,
+                    start_new_session=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.splitlines()[1:]
+            out = talk("soy Fabian", "que hora es", "no: son las !hora",
+                       "empieza el dia", "no: hola !tu; que hora es",
+                       "buenos dias", "no: empieza el dia ; y sonrie",
+                       "buenos dias", "bucle", "no: bucle ; que hora es",
+                       "bucle", "adios")
+            hora = r"^son las \d\d:\d\d$"
+            # Un plan dentro de otro; «y sonrie» no lo entiende: lo dice.
+            self.assertEqual(out[8:10], ["hola Fabian", out[9]])
+            self.assertRegex(out[9], hora)
+            self.assertEqual(out[10], "y sonrie")
+            # Un plan que se contiene a si mismo dice ese paso, sin bucle.
+            self.assertEqual(out[13], "bucle")
+            self.assertRegex(out[14], hora)
+            self.assertEqual(out[15:], ["Hasta luego."])
+            # Otra sesion: los planes se guardan.
+            out = talk("buenos dias", "adios")
+            self.assertEqual(out[0], "hola alguien")
+            self.assertRegex(out[1], hora)
+            self.assertEqual(out[2:], ["y sonrie", "Hasta luego."])
+        with tempfile.TemporaryDirectory(prefix="soma_asi_") as tmp:
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", demo,
+                 str(Path(tmp) / "a.db")], capture_output=True, text=True,
+                input="\n".join([
+                    "haz te", "no: hierve agua ; echa te ; sirve la taza",
+                    "haz cafe", "no: hierve agua ; echa cafe ; sirve la taza",
+                    "compra te", "no: ve a la tienda ; compra te",
+                    "compra pan", "no: ve a la tienda ; compra pan",
+                    "haz pan", "compra te", "adios"]) + "\n",
+                cwd=ROOT, timeout=300, start_new_session=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # Nunca le enseñaron «haz pan»: el objeto va en su sitio del
+            # paso. «compra te» dice su paso «compra te» una sola vez.
+            self.assertEqual(r.stdout.splitlines()[-6:], [
+                "hierve agua", "echa pan", "sirve la taza",
+                "ve a la tienda", "compra te", "Hasta luego."])
+
 
 class TestVoice(TestTextBase):
     """escuchar()/decir(): voz dentro del runtime (whisper.cpp y espeak-ng).

@@ -4,7 +4,9 @@
 #   - cada palabra de la entrada enciende su neurona (y, si el orden de las
 #     palabras llego a cambiar alguna respuesta, cada pareja seguida «a>b»);
 #   - cada palabra de la respuesta es otra neurona, distinta segun su
-#     posicion; la que mas dispara en cada posicion es la que se dice;
+#     posicion; la que mas dispara en cada posicion es la que se dice. Una
+#     respuesta con «;» es un plan: la posicion cuenta dentro de cada paso
+#     («echa te» y «compra te» ponen «te» en el mismo sitio de su paso);
 #   - ensenar(secuencia, respuesta) la entrena con recompensa (R-STDP) hasta
 #     saberla con holgura y repasa lo que pudo estropear; si no basta, la red
 #     crece (aprender_caso).
@@ -25,13 +27,32 @@
 
 palabras = {}               # palabra o pareja "a>b" -> neurona de entrada
 entradas = []               # todas las neuronas de entrada, sin repetir
-ranuras = []                # por posicion: {palabra de la respuesta: neurona}
+ranuras = {}                # por posicion ("k", o "paso.k" desde el 2.º paso):
+                            #   {palabra de la respuesta: neurona}
 salidas = []                # todas las neuronas de respuesta
 lecciones = {}              # lo enseñado: [entradas, respuesta, palabras en orden]
 con_orden = {}              # conjuntos de palabras cuyo orden cambia la respuesta
 esperado = {}
 HOLGURA = 6                 # spikes de ventaja con los que da algo por sabido
 FIN = "."                   # marca el final de la respuesta
+PASO = ";"                  # separa los pasos de un plan
+
+# Nombre de la posicion k del paso np. El primer paso usa solo k: una respuesta
+# sin «;» queda igual que antes de que hubiera planes.
+fn ranura(np, k) {
+    si np == 0 { retorna texto(k) }
+    retorna texto(np) + "." + texto(k)
+}
+
+# La posicion de cada palabra de la respuesta (el «;» cierra su paso).
+fn lugares(respuesta) {
+    lista = [] np = 0 k = 0
+    para p en respuesta {
+        agregar(lista, ranura(np, k))
+        si p == PASO { np = np + 1 k = 0 } sino { k = k + 1 }
+    }
+    retorna lista
+}
 
 # --- Memoria: la red va en el snapshot y los nombres, en un recuerdo ------
 
@@ -44,10 +65,9 @@ fn numeros(lista) {
 fn apuntar() {
     partes = ["nombres"]
     para p en palabras { agregar(partes, "p=" + texto(palabras[p]) + "=" + p) }
-    k = 0
-    para r en ranuras {
-        para p en r { agregar(partes, "r" + texto(k) + "=" + texto(r[p]) + "=" + p) }
-        k = k + 1
+    para clave en ranuras {
+        r = ranuras[clave]
+        para p en r { agregar(partes, "r" + clave + "=" + texto(r[p]) + "=" + p) }
     }
     para c en con_orden { agregar(partes, "o=" + numeros(con_orden[c]) + "=") }
     para c en lecciones {
@@ -71,9 +91,9 @@ fn leer_apunte(apunte) {
                 lecciones[texto(lista)] = [entradas_de(lista), dividir(dato), lista]
             }
         } sino {
-            k = numero(trozo(campos[0], 1))
-            mientras longitud(ranuras) <= k { agregar(ranuras, {}) }
-            ranuras[k][dato] = numero(campos[1])
+            clave = trozo(campos[0], 1)
+            si no contiene(ranuras, clave) { ranuras[clave] = {} }
+            ranuras[clave][dato] = numero(campos[1])
             agregar(salidas, numero(campos[1]))
         }
     }
@@ -152,12 +172,14 @@ fn entradas_de(sec) {
 # Crea las neuronas de respuesta que falten; devuelve si ha creado alguna.
 fn preparar(respuesta) {
     creadas = falso k = 0
+    sitios = lugares(respuesta)
     para p en respuesta {
-        si k == longitud(ranuras) { agregar(ranuras, {}) }
-        si no contiene(ranuras[k], p) {
+        r = sitios[k]
+        si no contiene(ranuras, r) { ranuras[r] = {} }
+        si no contiene(ranuras[r], p) {
             n = crear_neurona(0)
             para q en entradas { unir_floja(q, n) }
-            ranuras[k][p] = n
+            ranuras[r][p] = n
             agregar(salidas, n)
             creadas = verdadero
         }
@@ -185,8 +207,9 @@ fn activar(lista, buenas) {
 
 # La palabra con mas spikes de cada posicion, hasta el final.
 fn leer_respuesta(cuenta) {
-    dicho = []
-    para r en ranuras {
+    dicho = [] np = 0 k = 0
+    mientras contiene(ranuras, ranura(np, k)) {
+        r = ranuras[ranura(np, k)]
         mejor = FIN maximo = 0
         para p en r {
             si cuenta[r[p]] == maximo { mejor = FIN }
@@ -194,6 +217,7 @@ fn leer_respuesta(cuenta) {
         }
         si mejor == FIN { retorna dicho }
         agregar(dicho, mejor)
+        si mejor == PASO { np = np + 1 k = 0 } sino { k = k + 1 }
     }
     retorna dicho
 }
@@ -201,12 +225,14 @@ fn leer_respuesta(cuenta) {
 # Ventaja de la respuesta correcta sobre la segunda, en su peor posicion.
 fn ventaja(cuenta, respuesta) {
     peor = 1000 k = 0
+    sitios = lugares(respuesta)
     para p en respuesta {
+        r = ranuras[sitios[k]]
         rival = 0
-        para q en ranuras[k] {
-            si q != p { rival = max(rival, cuenta[ranuras[k][q]]) }
+        para q en r {
+            si q != p { rival = max(rival, cuenta[r[q]]) }
         }
-        peor = min(peor, cuenta[ranuras[k][p]] - rival)
+        peor = min(peor, cuenta[r[p]] - rival)
         k = k + 1
     }
     retorna peor
@@ -216,7 +242,8 @@ fn ventaja(cuenta, respuesta) {
 # permite separar que palabra causa que, y deducir lo que no ha visto.
 fn practicar(lista, respuesta, tope) {
     buenas = [] k = 0
-    para p en respuesta { agregar(buenas, ranuras[k][p]) k = k + 1 }
+    sitios = lugares(respuesta)
+    para p en respuesta { agregar(buenas, ranuras[sitios[k]][p]) k = k + 1 }
     para vez en rango(tope) {
         v = ventaja(activar(lista, []), respuesta)
         si v >= HOLGURA { retorna vez }
@@ -271,4 +298,26 @@ fn ensenar(sec, respuesta) {
         }
         si correcciones == 0 { retorna 0 }
     }
+}
+
+# --- Planes ---------------------------------------------------------------
+
+# Los pasos de un plan, en orden (cada uno, una lista de palabras).
+fn pasos(respuesta) {
+    lista = [[]]
+    para p en respuesta {
+        si p == PASO { agregar(lista, []) } sino { agregar(lista[longitud(lista) - 1], p) }
+    }
+    hechos = []
+    para paso en lista { si paso { agregar(hechos, paso) } }
+    retorna hechos
+}
+
+# Si todas las palabras de la frase ya tienen neurona (sin crear ninguna):
+# solo entonces tiene sentido preguntarle a la red por ella.
+fn conoce(frase) {
+    lista = limpiar(frase)
+    si no lista { retorna falso }
+    para p en lista { si no contiene(palabras, p) { retorna falso } }
+    retorna verdadero
 }
