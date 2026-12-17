@@ -111,4 +111,16 @@ void chemical_bcm_post(ChemicalSynapse *s, double r_pre,
 }
 #endif
 
+/* Un decaimiento exponencial nunca llega a 0: tras unos segundos quieta,
+ * una conductancia o una traza cae a numeros desnormales, que la CPU opera
+ * unas 100 veces mas lento (era el 90 % del tiempo del dialogo de la VM).
+ * Por debajo de SYN_FLUSH se da por terminado. Es tan pequeño que no mueve
+ * ni un bit de un voltaje o de un peso, y una sinapsis que vuelve a 0 entra
+ * en el atajo de las que estan quietas. */
+#define SYN_FLUSH 1e-200
+static inline double syn_flush(double x)
+{
+    return (x < SYN_FLUSH && x > -SYN_FLUSH) ? 0.0 : x;
+}
+
 #endif /* SOMA_SYNAPSE_H */

@@ -4270,8 +4270,8 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                 !syn->pending_scheduled) {
                 continue; /* nunca activada: sin coste (como sim.c) */
             }
-            syn->g *= vm->syn_decay_g[e];
-            syn->g_rise *= vm->syn_decay_rise[e];
+            syn->g = syn_flush(syn->g * vm->syn_decay_g[e]);
+            syn->g_rise = syn_flush(syn->g_rise * vm->syn_decay_rise[e]);
             chemical_deliver(syn, t);
             vm->i_syn[post] += chemical_current_pa_peak(
                 syn, vpost, vm->syn_peak[e]);
@@ -4371,7 +4371,7 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                 if (by_reward) {
                     /* Mismos pares que el pairwise, pero van a la traza:
                      * el peso espera a la recompensa. */
-                    vm->syn_elig[e] *= elig_decay;
+                    vm->syn_elig[e] = syn_flush(vm->syn_elig[e] * elig_decay);
                     if (vm->spiked[post]) {
                         vm->syn_elig[e] += chemical_stdp_delta(
                             &vm->synapses[e], vm->last_pre[pre], t);

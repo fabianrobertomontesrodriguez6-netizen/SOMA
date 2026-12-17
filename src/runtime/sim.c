@@ -755,8 +755,8 @@ static void net_ev_eval_syn(NetEvCtx *ctx, long e, double t)
                                      : ctx->cfg->tau_decay_ms;
     double tau_r = ctx->syn_inhib[e] ? ctx->cfg->inhibitory_tau_rise_ms
                                      : ctx->cfg->tau_rise_ms;
-    s->g *= exp(-d / tau_d);
-    s->g_rise *= exp(-d / tau_r);
+    s->g = syn_flush(s->g * exp(-d / tau_d));
+    s->g_rise = syn_flush(s->g_rise * exp(-d / tau_r));
     ctx->syn_last[e] = t;
 }
 
@@ -1545,14 +1545,14 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
                     continue; /* nunca activada: sin coste */
                 }
                 if (syn_inhib[e]) {
-                    s->g *= decay_g_inh;
-                    s->g_rise *= decay_rise_inh;
+                    s->g = syn_flush(s->g * decay_g_inh);
+                    s->g_rise = syn_flush(s->g_rise * decay_rise_inh);
                     chemical_deliver(s, t);
                     i_syn[post] += chemical_current_pa_peak(
                         s, neurons[post].v, chem_peak_inh);
                 } else {
-                    s->g *= decay_g;
-                    s->g_rise *= decay_rise;
+                    s->g = syn_flush(s->g * decay_g);
+                    s->g_rise = syn_flush(s->g_rise * decay_rise);
                     chemical_deliver(s, t);
                     i_syn[post] += chemical_current_pa_peak(
                         s, neurons[post].v, chem_peak);

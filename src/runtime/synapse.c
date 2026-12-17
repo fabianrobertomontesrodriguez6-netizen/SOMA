@@ -137,8 +137,8 @@ void chemical_decay(ChemicalSynapse *s, double dt)
     if (s == 0 || dt <= 0.0 || s->tau_rise <= 0.0 || s->tau_decay <= 0.0) {
         return;
     }
-    s->g *= exp(-dt / s->tau_decay);
-    s->g_rise *= exp(-dt / s->tau_rise);
+    s->g = syn_flush(s->g * exp(-dt / s->tau_decay));
+    s->g_rise = syn_flush(s->g_rise * exp(-dt / s->tau_rise));
 }
 
 static double chemical_peak_raw(double tau_rise, double tau_decay)
@@ -258,9 +258,9 @@ double chemical_stdp_delta(const ChemicalSynapse *s, double t_pre,
 void chemical_trace_decay(ChemicalSynapse *s, double dt)
 {
     if (s == 0 || dt <= 0.0) return;
-    s->r_pre *= exp(-dt / s->tau_plus);
-    s->r_post *= exp(-dt / s->tau_minus);
-    s->r_post2 *= exp(-dt / 100.0); /* tau_slow del triplet */
+    s->r_pre = syn_flush(s->r_pre * exp(-dt / s->tau_plus));
+    s->r_post = syn_flush(s->r_post * exp(-dt / s->tau_minus));
+    s->r_post2 = syn_flush(s->r_post2 * exp(-dt / 100.0)); /* tau_slow del triplet */
 }
 
 static void chemical_clamp_w(ChemicalSynapse *s)
