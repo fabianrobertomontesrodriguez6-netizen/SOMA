@@ -341,6 +341,12 @@ que aprende») y en el informe §27.
 
 ## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 
+**Dónde seguir (2026-12-17, fin de sesión):** todo en commits locales de la
+rama `voz`, nada subido. Pendiente: que Fabian pruebe el asistente
+(`dist/soma_0.4.0_amd64.deb`, `soma vmrun …/examples/asistente.soma
+asistente.db`) y la voz con el micro externo; después, el paso 6
+(planificación, solo con Soma).
+
 Asistente en el propio lenguaje (objetivo: algo como JARVIS). El usuario la
 quiere **después** de terminar lo pendiente de la ola `dialogo-aprende` (ya
 cerrada). Los fallos previos que la afectaban (sesiones bloqueadas, fechas
