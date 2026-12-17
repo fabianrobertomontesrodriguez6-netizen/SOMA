@@ -1,6 +1,6 @@
 # Lenguaje Soma — guía de uso
 
-**Estado:** diciembre 2026 · refleja el repo en la ola de voz (`escuchar`/`decir`).
+**Estado:** diciembre 2026 · refleja el repo en la ola de voz (`escuchar`/`decir`/`grabar`).
 Este documento es **vivo**: se actualiza con cada ola que toque el lenguaje, la VM o el CLI.
 La referencia de diseño completa está en la tesis (`Documentos/TESIS.md`) y el plan en
 [`NOTAS_COMPLETAS.md`](../NOTAS_COMPLETAS.md).
@@ -768,6 +768,17 @@ si oido != "" {
   `SOMA_VOZ_VELOCIDAD` (palabras por minuto).
 - Demo: `examples/vm_voz_demo.soma`, una conversación que recuerda lo que le cuentas y lo
   responde de viva voz.
+- `soma_sim grabar "salida.wav"` graba igual que `escuchar()` (desde que hablas hasta
+  0,8 s de silencio) pero guarda el audio en vez de transcribirlo. Con eso,
+  `bash benchmarks/grabar_voz.sh` graba las frases de `benchmarks/frases_voz.txt` y
+  `python3 benchmarks/bench_voz.py [modelo.bin…]` compara modelos de whisper sobre esa
+  misma voz: exactitud, parecido y tiempo por modelo (`DETALLE=1` lista cada frase).
+- Para clonar una voz: `python3 tools/voz_dataset.py GRABACION [SALIDA]` corta una
+  grabación larga por sus pausas, la deja en mono a 22 050 Hz y la transcribe en formato
+  LJSpeech (`wavs/0001.wav`, `metadata.csv` con `0001.wav|texto`), que es lo que entrena
+  una voz Piper. Necesita ffmpeg y `make build/bench_voz`. Revisar el texto del
+  `metadata.csv` antes de entrenar. `decir` sigue usando espeak-ng: Piper se entrena
+  aparte y no está integrado.
 
 ### Funciones
 
@@ -866,6 +877,7 @@ PYTHONPATH=src python3 -m soma repl                 # reservado (aún no impleme
 ./build/soma_sim script-info DB NOMBRE
 ./build/soma_sim script-run  DB NOMBRE [TIMEOUT_S]
 ./build/soma_sim escuchar [WAV]       # escribe lo que oye (micrófono o WAV)
+./build/soma_sim grabar WAV           # graba del micrófono sin transcribir
 ./build/soma_sim decir TEXTO [WAV]    # lo dice (altavoz o WAV)
 ```
 
