@@ -172,9 +172,12 @@ partir de la Fase 3»): fiarse del código y de esa guía.
 Paso 1 de la ola SIGUIENTE. Decisión: voz **dentro del proceso** (whisper.cpp
 como submódulo y libespeak-ng), no programas externos por variable de
 entorno como `SOMA_EMBED_CMD`. Hecho y en verde (`make test` + ASan):
-`escuchar([wav])`, `decir(x [, wav])`, `soma_sim escuchar|decir`,
+`escuchar([wav])`, `decir(x [, wav])`, `soma_sim escuchar|decir|grabar`,
 `TestVoice`, demo `examples/vm_voz_demo.soma`, CI con submódulo y paquetes,
-docs en `LENGUAJE.md` («Voz»).
+docs en `LENGUAJE.md` («Voz»), banco de voz (`benchmarks/frases_voz.txt`,
+`grabar_voz.sh`, `bench_voz.c`/`bench_voz.py` compara modelos) y
+`tools/voz_dataset.py` (corta una grabación por pausas y la transcribe en
+LJSpeech a 22 050 Hz para entrenar una voz Piper).
 
 - Velocidad: el codificador de whisper trabaja sobre 30 s; recortar
   `audio_ctx` a la duración + 64 da ~3 s por frase frente a ~21 s (small,
@@ -187,8 +190,9 @@ docs en `LENGUAJE.md` («Voz»).
 - espeak-ng es robótico: con su voz, palabras sueltas («adiós») se oyen mal;
   los tests usan frases largas. Piper sonaría mejor (no instalado).
 - Falta: probarlo con voz real por micrófono (solo se comprobó que el
-  micrófono abre y devuelve "" en silencio), informe en el repo de docs y
-  publicar.
+  micrófono abre y devuelve "" en silencio), entrenar/probar la voz Piper y
+  publicar. El informe está escrito: §29 de
+  `SOMA_modelos_sinapsis_topologias.md` en el repo de docs.
 
 ## Ola: palabras, combinaciones y secuencias (2026-12-17)
 
