@@ -766,6 +766,11 @@ si oido != "" {
   actual), `SOMA_VOZ_IDIOMA` (`es`), `SOMA_VOZ_HILOS`, `SOMA_VOZ_COMPLETO=1` (más preciso
   en frases muy cortas y unas 7 veces más lento), `SOMA_VOZ` (voz de espeak-ng, `es`) y
   `SOMA_VOZ_VELOCIDAD` (palabras por minuto).
+- Si `escuchar()` devuelve siempre `""`, `SOMA_VOZ_DEBUG=1 soma_sim escuchar` cuenta por
+  la salida de errores el nivel de cada trozo de 100 ms, el umbral, el pico y lo que
+  entendió whisper antes de filtrarlo. Un nivel cercano a 1 en silencio es un micrófono
+  saturado: bajar su ganancia (`pactl set-source-volume @DEFAULT_SOURCE@ 30%`); muchos
+  micrófonos saturan al 100 %.
 - Demo: `examples/vm_voz_demo.soma`, una conversación que recuerda lo que le cuentas y lo
   responde de viva voz.
 - `soma_sim grabar "salida.wav"` graba igual que `escuchar()` (desde que hablas hasta

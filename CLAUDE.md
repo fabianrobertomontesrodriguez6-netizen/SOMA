@@ -182,7 +182,8 @@ LJSpeech a 22 050 Hz para entrenar una voz Piper).
 - Velocidad: el codificador de whisper trabaja sobre 30 s; recortar
   `audio_ctx` a la duración + 64 da ~3 s por frase frente a ~21 s (small,
   4 núcleos), a cambio de algo de precisión en frases muy cortas
-  (`SOMA_VOZ_COMPLETO=1` lo desactiva). Modelos base: más rápidos pero
+  (`SOMA_VOZ_COMPLETO=1` lo desactiva). `SOMA_VOZ_DEBUG=1` muestra por
+  stderr nivel, umbral, pico y el texto crudo de whisper. Modelos base: más rápidos pero
   entienden bastante peor; se descartaron.
 - Alucinaciones: whisper devuelve «[Música]»/«[Silencio]» con silencio o
   ruido. Se filtra por energía (pico < 0.003 → "" sin cargar el modelo),

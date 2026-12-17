@@ -182,6 +182,14 @@ static double voz_rms(const float *x, size_t n)
     return n > 0 ? sqrt(s / (double)n) : 0.0;
 }
 
+/* SOMA_VOZ_DEBUG=1: escuchar cuenta por stderr el nivel del microfono, el
+ * umbral y por que devuelve "" (para ajustar la ganancia o el umbral). */
+static int voz_debug(void)
+{
+    const char *d = getenv("SOMA_VOZ_DEBUG");
+    return d != NULL && d[0] != '\0' && strcmp(d, "0") != 0;
+}
+
 int voz_grabar(double max_espera_s, double max_s, float **pcm, size_t *n,
                char *err, size_t errlen)
 {
@@ -226,6 +234,10 @@ int voz_grabar(double max_espera_s, double max_s, float **pcm, size_t *n,
             floor_n++;
         }
         double thr = fmax(0.015, 3.0 * floor_sum / floor_n);
+        if (voz_debug()) {
+            fprintf(stderr, "voz: rms %.4f umbral %.4f%s\n", rms, thr,
+                    started ? "" : " (esperando voz)");
+        }
         if (!started) {
             if (rms > thr && floor_n >= 3) {
                 started = 1;
@@ -252,8 +264,15 @@ int voz_grabar(double max_espera_s, double max_s, float **pcm, size_t *n,
                         pa_strerror(pe));
     }
     if (!started) {
+        if (voz_debug()) {
+            fprintf(stderr, "voz: nadie supero el umbral en %.0f s\n",
+                    max_espera_s);
+        }
         free(buf);
         return 0;
+    }
+    if (voz_debug()) {
+        fprintf(stderr, "voz: grabados %.1f s\n", (double)len / VOZ_RATE);
     }
     *pcm = buf;
     *n = len;
@@ -430,7 +449,9 @@ int voz_transcribir(const float *pcm, size_t n, char **texto,
         float a = fabsf(pcm[i]);
         if (a > peak) peak = a;
     }
+    if (voz_debug()) fprintf(stderr, "voz: pico %.4f\n", peak);
     if (peak < 0.003f) {
+        if (voz_debug()) fprintf(stderr, "voz: pico < 0.003, sin voz\n");
         *texto = (char *)calloc(1, 1);
         return *texto != NULL ? 0 : voz_fail(err, errlen, "sin memoria");
     }
@@ -502,10 +523,12 @@ int voz_transcribir(const float *pcm, size_t n, char **texto,
     int segs = whisper_full_n_segments(voz_ctx);
     for (int i = 0; i < segs; ++i) {
         /* lo que whisper cree que no es habla (ruido, musica) no cuenta */
-        if (whisper_full_get_segment_no_speech_prob(voz_ctx, i) > 0.6f) {
-            continue;
-        }
         const char *t = whisper_full_get_segment_text(voz_ctx, i);
+        float nsp = whisper_full_get_segment_no_speech_prob(voz_ctx, i);
+        if (voz_debug()) {
+            fprintf(stderr, "voz: whisper «%s» (no_speech %.2f)\n", t, nsp);
+        }
+        if (nsp > 0.6f) continue;
         size_t tl = strlen(t);
         char *grown = (char *)realloc(out, len + tl + 1);
         if (grown == NULL) {
