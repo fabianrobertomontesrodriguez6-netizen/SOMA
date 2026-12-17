@@ -132,3 +132,6 @@ class Program:
     # Bloque persona: clave -> texto o numero, en el orden escrito (None si
     # no hay). El parser lo pone tambien al principio del cuerpo.
     persona: Optional[Dict[str, Any]] = None
+    # Bloques herramienta: nombre -> {cmd, permiso, tiempo}. Como persona,
+    # el parser los pone tambien al principio del cuerpo.
+    herramientas: Dict[str, Dict[str, Any]] = field(default_factory=dict)

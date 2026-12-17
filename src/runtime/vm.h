@@ -197,7 +197,9 @@ extern "C" {
  *                        ese campo, "" si no esta: ver vm_native_persona;
  *                        47 interlocutor([nombre]), 48 recuerdos(quien
  *                        [, cuando]), 49 quien_dijo(texto), 50
- *                        cuando(texto): ver vm_native_episodic)
+ *                        cuando(texto): ver vm_native_episodic;
+ *                        51 (interna) declara una herramienta, 52
+ *                        usar(nombre [, args]): ver vm_native_tool)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)

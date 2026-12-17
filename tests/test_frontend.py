@@ -2594,6 +2594,130 @@ imprimir(recuerdos("Ana"), quien_dijo("viejo") == "")"""),
                 self.assertRejected(body, message)
 
 
+class TestTools(TestTextBase):
+    """herramienta nombre { cmd, permiso, tiempo } y usar(nombre, args)."""
+
+    def _run(self, body, db=None):
+        # Sin terminal de control (nueva sesion): «confirmar» no puede
+        # preguntar y se deniega, en vez de esperar una respuesta.
+        with tempfile.TemporaryDirectory(prefix="soma_her_") as tmp:
+            path = Path(tmp) / "p.soma"
+            path.write_text(self.HEAD + body, encoding="utf-8")
+            args = [sys.executable, "-m", "src.soma", "vmrun", str(path)]
+            if db is not None:
+                args.append(db)
+            return subprocess.run(args, capture_output=True, text=True,
+                                  cwd=ROOT, timeout=60, stdin=subprocess.DEVNULL,
+                                  start_new_session=True)
+
+    def test_whitelist_without_shell(self):
+        r = self._run("""
+r = usar("eco", ["mundo", 3, "$(whoami); ls"])
+imprimir(r["ok"], r["salida"], r["codigo"])
+herramienta eco { cmd: "echo hola", permiso: "libre" }
+herramienta falla { cmd: "false", permiso: "libre" }
+herramienta nada { cmd: "programa-que-no-existe-xyz", permiso: "libre" }
+herramienta lenta { cmd: "sleep 5", permiso: "libre", tiempo: 0.5 }
+herramienta borrar { cmd: "rm --" }
+imprimir(usar("falla")["codigo"], usar("nada")["codigo"])
+imprimir(usar("lenta")["codigo"], usar("borrar", ["/tmp/x"])["codigo"])
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "1", "hola mundo 3 $(whoami); ls", "0", "1", "127", "-2", "-1"])
+
+    def test_each_use_is_audited(self):
+        with tempfile.TemporaryDirectory(prefix="soma_her_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            r = self._run('herramienta eco { cmd: "echo", permiso: "libre" }\n'
+                          'herramienta rm { cmd: "rm" }\n'
+                          'usar("eco") usar("rm", ["x"])', db)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            con = sqlite3.connect(db)
+            rows = con.execute("SELECT objeto, detalle_json FROM audit_log"
+                               " WHERE accion='herramienta' ORDER BY id"
+                               ).fetchall()
+            con.close()
+        self.assertEqual(rows, [
+            ("eco", '{"permitido":1,"codigo":0}'),
+            ("rm", '{"permitido":0,"codigo":-1}')])
+
+    def test_demo(self):
+        r = subprocess.run(
+            [sys.executable, "-m", "src.soma", "vmrun",
+             str(EXAMPLES / "vm_herramientas_demo.soma")],
+            input="que hora es\nque dia es\ncuanto espacio queda\n"
+                  "limpia la papelera\nvuela\nadios\n",
+            capture_output=True, text=True, cwd=ROOT, timeout=60,
+            start_new_session=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertRegex(lines[1], r"^Son las \d\d:\d\d\.$")
+        self.assertRegex(lines[2], r"^Hoy es \d\d/\d\d/\d{4}\.$")
+        self.assertRegex(lines[3], r"^Quedan \S+ libres\.$")
+        self.assertEqual(lines[4:], ["Vale, no la toco.",
+                                     "Eso no se hacerlo.", "Hasta luego."])
+
+    @unittest.skipUnless(shutil.which("script"), "falta script (util-linux)")
+    def test_confirm_asks_on_the_terminal(self):
+        # script(1) da al programa una terminal; se responde «s» y luego «n».
+        with tempfile.TemporaryDirectory(prefix="soma_her_") as tmp:
+            path = Path(tmp) / "p.soma"
+            path.write_text(self.HEAD + """
+herramienta eco { cmd: "echo", permiso: "confirmar", descripcion: "repite" }
+imprimir(usar("eco", ["uno"])["salida"], usar("eco", ["dos"])["codigo"])
+""", encoding="utf-8")
+            cmd = f"{sys.executable} -m src.soma vmrun {path}"
+            feeder = subprocess.Popen(
+                ["script", "-qec", cmd, "/dev/null"], cwd=ROOT,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                start_new_session=True)
+            out = ""
+            for answer in ("s", "n"):
+                while "(s/n)" not in out[out.rfind("Soma quiere"):]:
+                    line = feeder.stdout.read(1)
+                    self.assertTrue(line, out)
+                    out += line
+                feeder.stdin.write(answer + "\n")
+                feeder.stdin.flush()
+                out = out.replace("(s/n)", "(respondido)")
+            rest, _ = feeder.communicate(timeout=60)
+        out += rest
+        self.assertIn('usar la herramienta "eco" (repite): echo uno', out)
+        self.assertIn("\nuno", out.replace("\r", ""))
+        self.assertTrue(out.replace("\r", "").rstrip().endswith("-1"), out)
+
+    def test_errors(self):
+        for body, message in {
+            'herramienta x { permiso: "libre" }': "falta cmd",
+            'herramienta x { cmd: "" }': "falta cmd",
+            'herramienta x { cmd: "ls", permiso: "siempre" }':
+                "permiso es",
+            'herramienta x { cmd: "ls", tiempo: 0 }': "de 0.1 a 600",
+            'herramienta x { cmd: "ls", tiempo: "mucho" }':
+                "numero de segundos",
+            'herramienta x { cmd: "ls", shell: "si" }':
+                "campo de herramienta desconocido",
+            'herramienta x { cmd: "ls", cmd: "pwd" }': "repetido",
+            'herramienta x { cmd: "ls" } herramienta x { cmd: "pwd" }':
+                "herramienta repetida",
+            "x = usar()": "usar",
+        }.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
+        for body, message in {
+            'usar("nada")': "herramienta no declarada: nada",
+            'herramienta e { cmd: "echo", permiso: "libre" } usar("e", 3)':
+                "lista",
+            'herramienta e { cmd: "echo", permiso: "libre" } '
+            'usar("e", [[1]])': "texto o un numero",
+        }.items():
+            with self.subTest(body=body):
+                r = self._run(body)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(message, r.stderr)
+
+
 class TestVoice(TestTextBase):
     """escuchar()/decir(): voz dentro del runtime (whisper.cpp y espeak-ng).
     Con un WAV como argumento no hacen falta microfono ni altavoz."""

@@ -102,8 +102,9 @@ neuron LIF { ... }
 synapse chemical { ... }
 network default { ... }
 
-# quién habla (opcional; ver «Persona» en la sección 9)
+# quién habla y qué comandos puede usar (opcional; ver la sección 9)
 persona { nombre: "Ada", voz: "es+f3" }
+herramienta hora { cmd: "date +%H:%M", permiso: "libre" }
 
 # motor de simulación (opcional; por defecto duration 100 ms, dt 0.1 ms)
 launch {
@@ -468,6 +469,7 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `interlocutor(nombre)` `interlocutor()` | fija o lee con quién se habla (ver «Quién y cuándo») |
 | `recuerdos(quien [, cuando])` | lista de recuerdos de esa persona en ese periodo |
 | `quien_dijo(texto)` `cuando(texto)` | autor y fecha local de ese recuerdo, o `""` |
+| `usar(nombre [, args])` | ejecuta una herramienta declarada (ver «Herramientas») |
 | `trozo(x, inicio, fin)` `dividir(t, sep)` `unir(lista, sep)` | partes de un texto o una lista (ver «Listas y diccionarios») |
 | `agregar` `quitar` `ordenar` `copiar` `claves` `obtener` | funciones de listas y diccionarios |
 | `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
@@ -882,6 +884,48 @@ decir("Hola, soy " + persona("nombre"))
   rechaza. `soma check` muestra el nombre al final del resumen.
 - No se guarda en la memoria: es parte del programa, como sus neuronas.
 - Demo: `examples/vm_voz_demo.soma` (Ada se presenta y responde a «¿cómo te llamas?»).
+
+### Herramientas
+
+Un programa puede usar comandos del sistema, pero **solo los que declara**. Es la forma
+de que el asistente actúe (mirar la hora, el espacio libre, mover un archivo…) sin poder
+hacer cualquier cosa.
+
+```soma
+herramienta hora   { cmd: "date +%H:%M", permiso: "libre" }
+herramienta borrar { cmd: "rm --", permiso: "confirmar", tiempo: 5,
+                     descripcion: "borra un archivo" }
+
+r = usar("hora")                     # {"ok": 1, "salida": "14:38", "codigo": 0}
+imprimir("Son las " + r["salida"])
+r = usar("borrar", ["notas.txt"])    # pregunta antes en la terminal
+si r["codigo"] == -1 { imprimir("No me dejaron.") }
+```
+
+- **Lista blanca.** `usar(nombre [, argumentos])` solo acepta herramientas declaradas con
+  `herramienta nombre { … }`; cualquier otra es un error. Las declaraciones rigen desde
+  el principio, como `persona`.
+- **Sin shell.** `cmd` es el programa y sus argumentos fijos, separados por espacios (se
+  busca en el `PATH`). La lista de `usar` se añade como argumentos sueltos: un `;`, un
+  `$(…)` o un `*` llegan tal cual al programa y no se ejecutan. Un argumento fijo con
+  espacios no cabe en `cmd`: pásalo en la lista.
+- **Permiso.** `"confirmar"` (lo que se aplica si no se dice nada) pregunta en la terminal
+  antes de cada uso, mostrando la `descripcion` y la orden completa; se acepta con `s` o
+  `si`. La pregunta va a la terminal (`/dev/tty`), no a la entrada estándar, para que un
+  texto del programa no pueda contestar por el usuario. Sin terminal (un servicio, una
+  tubería desde otra sesión), se deniega. `"libre"` no pregunta: resérvalo para lo que
+  solo mira.
+- **Límites.** `tiempo` (segundos, de 0.1 a 600; 10 si no se dice) corta la ejecución y
+  limita su CPU; la entrada del programa es `/dev/null` y su salida se guarda hasta
+  64 KB (con `[salida recortada]` si pasa). La salida de errores va a la tuya.
+- **Resultado.** Un diccionario: `"ok"` (1 si terminó con código 0), `"salida"` (sin el
+  salto de línea final) y `"codigo"`: el del programa, 127 si no existe, -1 si no se
+  permitió y -2 si se acabó el tiempo.
+- **Rastro.** Cada uso queda en `audit_log` (acción `herramienta`, con si se permitió y el
+  código), si el programa tiene base de datos.
+- Un script lanzado con `ejecutar` (sandbox) no puede usar herramientas.
+- Demo: `examples/vm_herramientas_demo.soma` (hora, fecha, espacio libre y una con
+  confirmación).
 
 ### Funciones
 

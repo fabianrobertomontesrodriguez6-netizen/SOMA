@@ -208,6 +208,21 @@ partir de la Fase 3»): fiarse del código y de esa guía.
 - Plan original: `recordar(texto, quien)` y `recuperar_de("ayer")`; se
   cambió a interlocutor fijo porque un asistente sabe con quién habla.
 
+## Herramientas (rama `voz`, 2026-12-17; paso 4)
+
+`herramienta nombre { cmd, permiso, tiempo, descripcion }` + `usar(nombre
+[, args])`: nativas 51 (interna, registra) y 52 (`vm_native_tool`). Tests en
+`TestTools` y `test_cli.sh` (sandbox); demo `vm_herramientas_demo.soma`.
+
+- Sin shell: `execvp` con `cmd` partido por espacios + args sueltos.
+- `confirmar` (por defecto) pregunta por `/dev/tty`; sin terminal, deniega.
+  Los tests corren con `start_new_session=True` para no quedarse esperando
+  si alguien pasa la suite desde una terminal; la confirmación se prueba con
+  `script(1)`.
+- `vm_child_collect` (lectura con tiempo límite y recorte a 64 KB) es común
+  al sandbox y a las herramientas.
+- `vm->readonly` marca el hijo del sandbox: ahí `usar` falla.
+
 ## Ola EN CURSO: voz (rama `voz`, 2026-12-17)
 
 Paso 1 de la ola SIGUIENTE. Decisión: voz **dentro del proceso** (whisper.cpp
@@ -317,13 +332,11 @@ con programas falsos en los tests para que `make test` no necesite modelos.
    comandos externos). Equipo: 7 GB RAM, 4 núcleos.
 2. **Persona**: hecho (ver «Persona» arriba).
 3. **Memoria episódica**: hecho (ver «Memoria episódica» arriba).
-4. **Herramientas**: bloque `herramienta { cmd, permiso }` + `usar(nombre,
-   args)`, con lista blanca y confirmación (correo, borrados), sobre el
-   sandbox de `RUN_SCRIPT`.
-5. **Comprensión y razonamiento**: decisión pendiente del usuario entre
-   nativo, LLM externo (`pensar()` vía `SOMA_LLM_CMD`) o híbrido (la red
-   decide y aprende; el LLM solo cuando no sabe). Choca con «sin
-   preentrenar» del objetivo AGI de abajo: preguntarle antes.
+4. **Herramientas**: hecho (ver «Herramientas» arriba).
+5. **Comprensión y razonamiento**: DECIDIDO (2026-12-17) por el usuario:
+   «todo se tiene que hacer con soma, nada externo o híbrido». Nada de LLM
+   (`pensar()` vía `SOMA_LLM_CMD`) ni híbrido: se construye con la red y el
+   lenguaje de Soma, sin preentrenar. No volver a proponerlo.
 6. **Planificación**: el orden de la entrada ya se distingue; falta generar
    secuencias de pasos (la respuesta por posiciones es la base).
 7. **Aprendizaje de correcciones**: ya cubierto por `aprender_caso` y el

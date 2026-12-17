@@ -44,6 +44,7 @@ class Parser:
         self._for_depth = 0
         self._max_for_depth = 0
         self._tx_depth = 0
+        self._n_decl = 0  # persona/herramienta ya puestas al principio
 
     def _peek(self):
         if self.pos < self.len:
@@ -112,7 +113,7 @@ class Parser:
         "aprender_caso": (4, 5), "parecido": (2, 2),
         "escuchar": (0, 1), "decir": (1, 2), "persona": 1,
         "interlocutor": (0, 1), "recuerdos": (1, 2), "quien_dijo": 1,
-        "cuando": 1,
+        "cuando": 1, "usar": (1, 2),
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 
@@ -178,6 +179,10 @@ class Parser:
                     raise SyntaxError("solo puede haber un bloque persona",
                                       tok.line, tok.column)
                 program.persona = self._parse_persona(program)
+
+            elif (self._at_word("herramienta") and self._peek_at(1) is not None
+                  and self._peek_at(1).type == "IDENT"):
+                self._parse_tool(program)
 
             # Sentencia del cuerpo (pensar/recordar/...) tras las declaraciones
             elif self._at_body_statement():
@@ -484,11 +489,89 @@ class Parser:
                 self._consume("COMMA")
         self._expect("RBRACE", "falta '}' al final de persona")
         at = (start.line, start.column)
-        program.body.insert(0, BodyStatement(
-            kind="expresion", pos=at,
-            value=Expr("llamada", [Expr("diccionario", pairs, pos=at)],
-                       name="_persona", pos=at)))
+        self._declare(program, "_persona",
+                      [Expr("diccionario", pairs, pos=at)], at)
         return fields
+
+    def _declare(self, program, native, args, at):
+        """Pone la declaracion (llamada a una nativa interna) al principio
+        del cuerpo, tras las anteriores: rige desde el principio."""
+        program.body.insert(self._n_decl, BodyStatement(
+            kind="expresion", pos=at,
+            value=Expr("llamada", args, name=native, pos=at)))
+        self._n_decl += 1
+
+    TOOL_PERMISOS = ("libre", "confirmar")
+
+    def _parse_tool(self, program):
+        """herramienta nombre { cmd: "date +%H:%M", permiso: "libre",
+        tiempo: 10 }
+
+        cmd: programa y argumentos fijos, separados por espacios (no pasa
+        por un shell). permiso: "confirmar" (por defecto: pregunta antes en
+        la terminal) o "libre". tiempo: segundos, de 0.1 a 600 (10)."""
+        start = self._consume("IDENT")
+        name_tok = self._consume("IDENT")
+        name = name_tok.value
+        if name in program.herramientas:
+            raise SyntaxError(f"herramienta repetida: {name}",
+                              name_tok.line, name_tok.column)
+        self._expect("LBRACE", f"se esperaba '{{' tras herramienta {name}")
+        fields = {}
+        while self._peek() is not None and self._peek().type != "RBRACE":
+            key_tok = self._peek()
+            if key_tok.type not in ("IDENT", "KEYWORD") or key_tok.value \
+                    not in ("cmd", "permiso", "tiempo", "descripcion"):
+                raise SyntaxError(
+                    f"campo de herramienta desconocido: {key_tok.value} "
+                    "(cmd, permiso, tiempo, descripcion)",
+                    key_tok.line, key_tok.column)
+            self._consume()
+            key = key_tok.value
+            if key in fields:
+                raise SyntaxError(f"campo de herramienta repetido: {key}",
+                                  key_tok.line, key_tok.column)
+            self._expect("COLON", f"se esperaba ':' tras {key}")
+            val_tok = self._peek()
+            if key == "tiempo":
+                if val_tok is None or val_tok.type != "NUMBER":
+                    at = val_tok or key_tok
+                    raise SyntaxError("tiempo debe ser un numero de segundos",
+                                      at.line, at.column)
+                value = float(self._consume("NUMBER").value)
+                if self._peek() is not None and self._peek().type == "UNIT":
+                    self._consume("UNIT")
+                if not 0.1 <= value <= 600:
+                    raise SyntaxError("tiempo va de 0.1 a 600 segundos",
+                                      val_tok.line, val_tok.column)
+            else:
+                value = self._parse_string_value()
+            fields[key] = value
+            if self._peek() is not None and self._peek().type == "COMMA":
+                self._consume("COMMA")
+        end = self._expect("RBRACE", f"falta '}}' al final de herramienta {name}")
+        if not fields.get("cmd", "").split():
+            raise SyntaxError(f"herramienta {name}: falta cmd",
+                              end.line, end.column)
+        fields.setdefault("permiso", "confirmar")
+        if fields["permiso"] not in self.TOOL_PERMISOS:
+            raise SyntaxError(
+                f"herramienta {name}: permiso es \"libre\" o \"confirmar\"",
+                start.line, start.column)
+        fields.setdefault("tiempo", 10.0)
+        program.herramientas[name] = fields
+        at = (start.line, start.column)
+        pairs = []
+        for key in ("cmd", "permiso", "tiempo", "descripcion"):
+            if key not in fields:
+                continue
+            value = fields[key]
+            pairs += [Expr("texto", text=key, pos=at),
+                      Expr("texto", text=value, pos=at)
+                      if isinstance(value, str) else value]
+        self._declare(program, "_herramienta",
+                      [Expr("texto", text=name, pos=at),
+                       Expr("diccionario", pairs, pos=at)], at)
 
     def _parse_launch(self) -> Launch:
         """Parsea LAUNCH { duration 100 dt 0.1 solver euler mode spikes inject 250pA }"""

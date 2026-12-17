@@ -180,6 +180,10 @@ struct Vm {
     /* Diccionario del bloque persona (nativa 45), o 0 si no hay: raiz del
      * recolector como las globales. */
     double persona;
+    /* Herramientas declaradas (nativa 51): diccionario nombre -> campos, o
+     * 0. Raiz del recolector. */
+    double herramientas;
+    int readonly;        /* BD en solo lectura: el hijo del sandbox */
     int vec0_loaded;
     Lexicon *lexicon;    /* se carga al primer MEM_RECALL_SIMILAR */
     /* Textos vivos; un valor los referencia por indice (vm_text_value). */
@@ -1387,6 +1391,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
     vm_seed(&vm->user_rng, 1.0);
     vm->elig_tau_ms = 500.0;
     const char *path = (db_path != NULL) ? db_path : ":memory:";
+    vm->readonly = readonly;
     int orc = readonly
         ? sqlite3_open_v2(path, &vm->db, VM_SQLITE_OPEN_READONLY, NULL)
         : sqlite3_open(path, &vm->db);
@@ -2065,6 +2070,7 @@ static void vm_collect(Vm *vm)
     vm_mark_values(vm, vm->locals, VM_MAX_LOCALS, &pending);
     vm_mark_values(vm, vm->global_values, (size_t)vm->n_globals, &pending);
     vm_mark_values(vm, &vm->persona, 1, &pending);
+    vm_mark_values(vm, &vm->herramientas, 1, &pending);
     while (pending >= 0) {
         const VmCollection *coll = vm->colls[pending];
         pending = coll->next_marked;
@@ -3346,6 +3352,47 @@ static void vm_sandbox_mark_truncated(char *out_buf, size_t out_cap,
     memcpy(out_buf + cut, mark, mark_len + 1);
 }
 
+/* Espera a un hijo leyendo su salida (fd, el extremo de lectura del tubo)
+ * en out_buf, como mucho timeout_sec segundos; al pasarse lo mata. Lo que
+ * no cabe se descarta y la salida acaba en «[salida recortada]». Devuelve 1
+ * si vencio el tiempo; en *status, el estado de waitpid. */
+static int vm_child_collect(pid_t pid, int fd, double timeout_sec,
+                            char *out_buf, size_t out_cap, int *status)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    size_t total = 0;
+    int timed_out = 0;
+    int truncated = 0;
+    out_buf[0] = '\0';
+    for (;;) {
+        vm_sandbox_read(fd, out_buf, out_cap, &total, &truncated);
+        pid_t done = waitpid(pid, status, WNOHANG);
+        if (done == pid) break;
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        double elapsed = (double)(now_ts.tv_sec - start_ts.tv_sec) +
+                         (double)(now_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
+        if (elapsed > timeout_sec) {
+            kill(pid, SIGKILL);
+            waitpid(pid, status, 0);
+            timed_out = 1;
+            break;
+        }
+        struct timespec pause_ts;
+        pause_ts.tv_sec = 0;
+        pause_ts.tv_nsec = 10000000L; /* 10 ms */
+        nanosleep(&pause_ts, NULL);
+    }
+    /* Drenar lo que quede en el tubo. */
+    while (vm_sandbox_read(fd, out_buf, out_cap, &total, &truncated) > 0) {
+    }
+    if (truncated) vm_sandbox_mark_truncated(out_buf, out_cap, total);
+    return timed_out;
+}
+
 /* share_stdin: el hijo hereda la entrada estandar. Un script lanzado desde
  * un programa no debe: le quitaria lineas al programa que lo llama. */
 static int vm_sandbox_run(const char *db_path, const char *name,
@@ -3432,40 +3479,10 @@ static int vm_sandbox_run(const char *db_path, const char *name,
         return -1;
     }
     close(pipefd[1]);
-    int flags = fcntl(pipefd[0], F_GETFL, 0);
-    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
-
-    struct timespec start_ts;
-    clock_gettime(CLOCK_MONOTONIC, &start_ts);
-    size_t total = 0;
     int status = 0;
-    int timed_out = 0;
-    int truncated = 0;
-    for (;;) {
-        vm_sandbox_read(pipefd[0], out_buf, out_cap, &total, &truncated);
-        pid_t done = waitpid(pid, &status, WNOHANG);
-        if (done == pid) break;
-        struct timespec now_ts;
-        clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        double elapsed = (double)(now_ts.tv_sec - start_ts.tv_sec) +
-                         (double)(now_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
-        if (elapsed > timeout_sec) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
-            timed_out = 1;
-            break;
-        }
-        struct timespec pause_ts;
-        pause_ts.tv_sec = 0;
-        pause_ts.tv_nsec = 10000000L; /* 10 ms */
-        nanosleep(&pause_ts, NULL);
-    }
-    /* Drenar lo que quede en el pipe. */
-    while (vm_sandbox_read(pipefd[0], out_buf, out_cap, &total,
-                           &truncated) > 0) {
-    }
+    int timed_out = vm_child_collect(pid, pipefd[0], timeout_sec, out_buf,
+                                     out_cap, &status);
     close(pipefd[0]);
-    if (truncated) vm_sandbox_mark_truncated(out_buf, out_cap, total);
     unlink(prog_tmpl);
     if (timed_out) return 1;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
@@ -6243,16 +6260,24 @@ static int vm_native_voice(Vm *vm, long fn, long argc)
     return vm_push(vm, 1.0);
 }
 
-/* Campo `clave` de la persona, o NULL si no hay persona o no lo tiene. */
-static const double *vm_persona_field(const Vm *vm, const char *clave)
+/* Valor de la clave de texto `clave` en el diccionario `dict`, o NULL si
+ * dict no es un diccionario o no la tiene. */
+static const double *vm_dict_field(const Vm *vm, double dict,
+                                   const char *clave)
 {
-    const VmCollection *coll = vm_collection_of(vm, vm->persona);
+    const VmCollection *coll = vm_collection_of(vm, dict);
     if (coll == NULL || !coll->is_dict) return NULL;
     for (size_t i = 0; i < coll->len; ++i) {
         const VmText *k = vm_text_of(vm, coll->keys[i]);
         if (k != NULL && strcmp(k->data, clave) == 0) return &coll->vals[i];
     }
     return NULL;
+}
+
+/* Campo `clave` de la persona, o NULL si no hay persona o no lo tiene. */
+static const double *vm_persona_field(const Vm *vm, const char *clave)
+{
+    return vm_dict_field(vm, vm->persona, clave);
 }
 
 /* Bloque persona (nativas 45 y 46).
@@ -6414,6 +6439,219 @@ static int vm_native_episodic(Vm *vm, long fn, long argc)
     if (sqlite3_step(stmt) == VM_SQLITE_ROW) t = sqlite3_column_text(stmt, 0);
     int rc = vm_push_text(vm, t != NULL ? t : "", t != NULL ? strlen(t) : 0);
     sqlite3_finalize(stmt);
+    return rc;
+}
+
+/* Pregunta por la terminal (/dev/tty, no la entrada estandar, que es del
+ * programa) si se permite usar una herramienta. Sin terminal: no. */
+static int vm_tool_confirm(const char *nombre, const char *descripcion,
+                           char *const *argv)
+{
+    FILE *tty = fopen("/dev/tty", "r+");
+    if (tty == NULL) return 0;
+    fprintf(tty, "Soma quiere usar la herramienta \"%s\"", nombre);
+    if (descripcion != NULL) fprintf(tty, " (%s)", descripcion);
+    fprintf(tty, ":");
+    for (char *const *a = argv; *a != NULL; ++a) fprintf(tty, " %s", *a);
+    fprintf(tty, "\n¿Permitir? (s/n) ");
+    fflush(tty);
+    char line[32];
+    int ok = 0;
+    if (fgets(line, sizeof(line), tty) != NULL) {
+        line[strcspn(line, "\r\n")] = '\0';
+        ok = strcmp(line, "s") == 0 || strcmp(line, "S") == 0 ||
+             strcmp(line, "si") == 0 || strcmp(line, "sí") == 0 ||
+             strcmp(line, "Si") == 0 || strcmp(line, "Sí") == 0;
+    }
+    fclose(tty);
+    return ok;
+}
+
+/* Diccionario {"ok": codigo == 0, "salida": texto, "codigo": codigo}. */
+static int vm_push_tool_result(Vm *vm, int codigo, const char *salida)
+{
+    double dict, k, v;
+    VmCollection *out = vm_new_collection(vm, 1, 3, &dict);
+    if (out == NULL) return -1;
+    if (vm_new_text(vm, "ok", 2, &k) != 0 ||
+        vm_dict_set(vm, out, k, codigo == 0 ? 1.0 : 0.0) != 0 ||
+        vm_new_text(vm, "salida", 6, &k) != 0 ||
+        vm_new_text(vm, salida, strlen(salida), &v) != 0 ||
+        vm_dict_set(vm, out, k, v) != 0 ||
+        vm_new_text(vm, "codigo", 6, &k) != 0 ||
+        vm_dict_set(vm, out, k, (double)codigo) != 0) {
+        return -1;
+    }
+    return vm_push_value(vm, dict);
+}
+
+/* Herramientas (nativas 51 y 52): programas del sistema que el programa
+ * declara con `herramienta nombre { cmd, permiso, tiempo }`.
+ *   51 (la emite el compilador): registra nombre -> {cmd, permiso, tiempo}.
+ *   52 usar(nombre [, args]): ejecuta cmd (partido por espacios) con args
+ *     como argumentos sueltos, sin shell. Devuelve {"ok", "salida",
+ *     "codigo"}: codigo es el de salida del programa, 127 si no existe, -1
+ *     si no se permitio y -2 si se acabo el tiempo. Con permiso
+ *     "confirmar" pregunta antes por la terminal. Cada uso va a audit_log.
+ * Solo existen las herramientas declaradas (lista blanca), y un script del
+ * sandbox (BD de solo lectura) no puede usarlas. */
+#define VM_TOOL_MAX_ARGS 64
+
+static int vm_native_tool(Vm *vm, long fn, long argc)
+{
+    if (fn == 51) {
+        double nombre, campos;
+        if (argc != 2 || vm_pop_value(vm, &campos) != 0 ||
+            vm_pop_value(vm, &nombre) != 0) {
+            return -1;
+        }
+        double tabla = vm->herramientas;
+        VmCollection *coll = vm_collection_of(vm, tabla);
+        if (coll == NULL) {
+            coll = vm_new_collection(vm, 1, 4, &tabla);
+            if (coll == NULL) return -1;
+            vm->herramientas = tabla;
+        }
+        if (vm_dict_set(vm, coll, nombre, campos) != 0) return -1;
+        return vm_push(vm, 1.0);
+    }
+    if (argc < 1 || argc > 2) {
+        return vm_fail(vm, "usar necesita una herramienta y, si acaso, una "
+                           "lista de argumentos");
+    }
+    double args_v = 0.0, nombre_v;
+    if (argc == 2 && vm_pop_value(vm, &args_v) != 0) return -1;
+    if (vm_pop_value(vm, &nombre_v) != 0) return -1;
+    const VmText *nombre = vm_text_of(vm, nombre_v);
+    if (nombre == NULL) return vm_fail(vm, "usar necesita el nombre como texto");
+    if (vm->readonly) {
+        return vm_fail(vm, "un script del sandbox no puede usar herramientas");
+    }
+    const VmCollection *tabla = vm_collection_of(vm, vm->herramientas);
+    long pos = tabla != NULL ? vm_dict_find(vm, tabla, nombre_v) : -1;
+    if (pos < 0) {
+        snprintf(vm->error, sizeof(vm->error),
+                 "herramienta no declarada: %.80s", nombre->data);
+        return -1;
+    }
+    double campos = tabla->vals[pos];
+    const double *cmd_v = vm_dict_field(vm, campos, "cmd");
+    const double *permiso_v = vm_dict_field(vm, campos, "permiso");
+    const double *tiempo_v = vm_dict_field(vm, campos, "tiempo");
+    const VmText *cmd = cmd_v != NULL ? vm_text_of(vm, *cmd_v) : NULL;
+    const VmText *permiso = permiso_v != NULL ? vm_text_of(vm, *permiso_v)
+                                              : NULL;
+    if (cmd == NULL || permiso == NULL || tiempo_v == NULL) {
+        return vm_fail(vm, "herramienta mal declarada");
+    }
+    const VmCollection *args = NULL;
+    if (argc == 2) {
+        args = vm_collection_of(vm, args_v);
+        if (args == NULL || args->is_dict) {
+            return vm_fail(vm, "usar: los argumentos van en una lista");
+        }
+    }
+
+    /* argv: las palabras de cmd y luego cada argumento, sin shell. */
+    char *cmd_copy = (char *)malloc(cmd->len + 1);
+    if (cmd_copy == NULL) return vm_fail(vm, "sin memoria");
+    memcpy(cmd_copy, cmd->data, cmd->len + 1);
+    char *argv[VM_TOOL_MAX_ARGS + 1];
+    char nums[VM_TOOL_MAX_ARGS][32];
+    int n = 0;
+    char *save = NULL;
+    for (char *w = strtok_r(cmd_copy, " \t", &save); w != NULL;
+         w = strtok_r(NULL, " \t", &save)) {
+        if (n == VM_TOOL_MAX_ARGS) break;
+        argv[n++] = w;
+    }
+    for (size_t i = 0; args != NULL && i < args->len; ++i) {
+        if (n == VM_TOOL_MAX_ARGS) {
+            free(cmd_copy);
+            return vm_fail(vm, "usar: demasiados argumentos");
+        }
+        const VmText *t = vm_text_of(vm, args->vals[i]);
+        if (t != NULL) {
+            argv[n++] = t->data;
+        } else if (!vm_is_collection(args->vals[i])) {
+            snprintf(nums[n], sizeof(nums[n]), "%g", args->vals[i]);
+            argv[n] = nums[n];
+            n++;
+        } else {
+            free(cmd_copy);
+            return vm_fail(vm, "usar: cada argumento es un texto o un numero");
+        }
+    }
+    argv[n] = NULL;
+
+    int codigo;
+    size_t cap = 65536;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) {
+        free(cmd_copy);
+        return vm_fail(vm, "sin memoria");
+    }
+    buf[0] = '\0';
+    const double *desc_v = vm_dict_field(vm, campos, "descripcion");
+    const VmText *desc = desc_v != NULL ? vm_text_of(vm, *desc_v) : NULL;
+    int permitido = strcmp(permiso->data, "libre") == 0 ||
+                    vm_tool_confirm(nombre->data,
+                                    desc != NULL ? desc->data : NULL, argv);
+    int pipefd[2];
+    if (!permitido) {
+        codigo = -1;
+    } else if (pipe(pipefd) != 0) {
+        free(buf);
+        free(cmd_copy);
+        return vm_fail(vm, "usar: no se pudo crear el tubo");
+    } else {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            struct rlimit lim;
+            lim.rlim_cur = lim.rlim_max = (rlim_t)(*tiempo_v + 1.0);
+            setrlimit(RLIMIT_CPU, &lim);
+            lim.rlim_cur = lim.rlim_max = 0;
+            setrlimit(RLIMIT_CORE, &lim);
+            int null_fd = open("/dev/null", O_RDONLY);
+            if (null_fd >= 0) {
+                dup2(null_fd, STDIN_FILENO);
+                close(null_fd);
+            }
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[0]);
+            close(pipefd[1]);
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        close(pipefd[1]);
+        if (pid < 0) {
+            close(pipefd[0]);
+            free(buf);
+            free(cmd_copy);
+            return vm_fail(vm, "usar: no se pudo lanzar el programa");
+        }
+        int status = 0;
+        int timed_out = vm_child_collect(pid, pipefd[0], *tiempo_v, buf, cap,
+                                         &status);
+        close(pipefd[0]);
+        codigo = timed_out ? -2
+               : WIFEXITED(status) ? WEXITSTATUS(status) : -2;
+    }
+    free(cmd_copy);
+    /* como una linea de leer_texto: sin el salto final */
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+        buf[--len] = '\0';
+    }
+    {
+        char detalle[96];
+        snprintf(detalle, sizeof(detalle),
+                 "{\"permitido\":%d,\"codigo\":%d}", permitido, codigo);
+        vm_audit_event(vm, "vm", "herramienta", nombre->data, detalle);
+    }
+    int rc = vm_push_tool_result(vm, codigo, buf);
+    free(buf);
     return rc;
 }
 
@@ -7728,6 +7966,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             if (fn >= 47 && fn <= 50) {
                 if (vm_native_episodic(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn == 51 || fn == 52) {
+                if (vm_native_tool(vm, fn, argc) != 0) return -1;
                 break;
             }
             if (fn >= 32 && fn <= 37) {
