@@ -33,6 +33,19 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          submodules: true   # third_party/whisper.cpp (voz)
+      # Voz: microfono/altavoz por PulseAudio y sintesis con espeak-ng. Sin
+      # modelo de whisper, la prueba de ida y vuelta de TestVoice se salta.
+      - name: Paquetes de voz
+        run: sudo apt-get update -q && sudo apt-get install -y -q cmake g++ libpulse-dev libespeak-ng1 espeak-ng-data
+      # whisper.cpp compilado (build-deps/) solo cambia con el submodulo.
+      - name: Version de whisper.cpp
+        id: whisper
+        run: echo "sha=$(git rev-parse HEAD:third_party/whisper.cpp)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: build-deps
+          key: whisper-${{ runner.os }}-${{ steps.whisper.outputs.sha }}
       # El Python del sistema: su sqlite3 puede cargar extensions/vec0.so.
       - name: Versiones
         run: |

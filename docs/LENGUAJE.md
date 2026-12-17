@@ -1,6 +1,6 @@
 # Lenguaje Soma — guía de uso
 
-**Estado:** diciembre 2026 · refleja el repo en la ola de esquema literal (HEAD `7890c11` + docs).
+**Estado:** diciembre 2026 · refleja el repo en la ola de voz (`escuchar`/`decir`).
 Este documento es **vivo**: se actualiza con cada ola que toque el lenguaje, la VM o el CLI.
 La referencia de diseño completa está en la tesis (`Documentos/TESIS.md`) y el plan en
 [`NOTAS_COMPLETAS.md`](../NOTAS_COMPLETAS.md).
@@ -40,7 +40,14 @@ persiste entre sesiones. Hay dos vías de ejecución del mismo programa:
 
 ## 1. Instalación y primeros pasos
 
-Requisitos: `gcc` (o `clang`), `make`, `bash`/`awk` para los tests y `python3`.
+Requisitos: `gcc` (o `clang`), `make`, `bash`/`awk` para los tests y `python3`. Para la
+voz (`escuchar`, `decir`) también `g++` y `cmake` (compilan whisper.cpp, una vez, en
+`build-deps/`), `libpulse-dev` y `libespeak-ng1`:
+
+```sh
+git submodule update --init   # third_party/whisper.cpp
+make modelos                  # modelo de whisper para escuchar (~190 MB, una vez)
+```
 
 ```sh
 make                        # compila build/soma_sim (runtime C + VM)
@@ -393,6 +400,8 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `texto(x)` `numero(t)` `es_numero(x)` | conversiones (ver «Textos») |
 | `longitud(t)` `contiene(donde, que)` `minusculas(t)` | funciones de texto |
 | `parecido(a, b)` | cuánto se relacionan dos palabras según el léxico, de 0 a 1 (ver «Textos») |
+| `escuchar()` `escuchar(wav)` | lo que se dice al micrófono (o en un WAV), como texto (ver «Voz») |
+| `decir(x)` `decir(x, wav)` | dice x por el altavoz (o lo escribe en un WAV); devuelve 1 |
 | `trozo(x, inicio, fin)` `dividir(t, sep)` `unir(lista, sep)` | partes de un texto o una lista (ver «Listas y diccionarios») |
 | `agregar` `quitar` `ordenar` `copiar` `claves` `obtener` | funciones de listas y diccionarios |
 | `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
@@ -730,6 +739,36 @@ rondas en las que el usuario corrige solo cuando falla:
   y «rojo» aparecen en otras respuestas, pero no sabe que un gato es un animal. Los
   sinónimos dependen del léxico.
 
+### Voz
+
+`escuchar()` y `decir(x)` dan voz al cuerpo sin programas externos: el reconocimiento
+(whisper.cpp) y la síntesis (espeak-ng) van dentro del runtime.
+
+```soma
+decir("Hola. ¿Qué quieres que recuerde?")
+oido = escuchar()            # espera hasta 10 s a que hables; "" si nadie habla
+si oido != "" {
+    recordar oido
+    decir("Lo recordaré.")
+}
+```
+
+- `escuchar()` graba del micrófono (PulseAudio/PipeWire) desde que empiezas a hablar hasta
+  0,8 s de silencio (como mucho 30 s) y devuelve el texto. `escuchar("frase.wav")`
+  transcribe un WAV (PCM de 16 bits o float de 32, cualquier frecuencia y canales).
+  Silencio, ruido o música dan `""`: whisper no llega a inventarse «[Música]».
+- `decir(x)` habla por el altavoz y espera a terminar; un número se dice tal cual.
+  `decir(x, "salida.wav")` lo escribe en un WAV (mono, 22 050 Hz) sin sonar.
+- Tarda unos 3 s en entender una frase de 4 s (modelo small, 4 núcleos, carga del modelo
+  incluida). La voz de espeak-ng es robótica pero inmediata.
+- Variables de entorno: `SOMA_WHISPER_MODEL` (otro modelo; por defecto
+  `modelos/ggml-small-q5_1.bin` junto al ejecutable, en el repo o en el directorio
+  actual), `SOMA_VOZ_IDIOMA` (`es`), `SOMA_VOZ_HILOS`, `SOMA_VOZ_COMPLETO=1` (más preciso
+  en frases muy cortas y unas 7 veces más lento), `SOMA_VOZ` (voz de espeak-ng, `es`) y
+  `SOMA_VOZ_VELOCIDAD` (palabras por minuto).
+- Demo: `examples/vm_voz_demo.soma`, una conversación que recuerda lo que le cuentas y lo
+  responde de viva voz.
+
 ### Funciones
 
 ```soma
@@ -826,6 +865,8 @@ PYTHONPATH=src python3 -m soma repl                 # reservado (aún no impleme
 ./build/soma_sim script-save DB NOMBRE PROGRAMA.txt [AUTOR]
 ./build/soma_sim script-info DB NOMBRE
 ./build/soma_sim script-run  DB NOMBRE [TIMEOUT_S]
+./build/soma_sim escuchar [WAV]       # escribe lo que oye (micrófono o WAV)
+./build/soma_sim decir TEXTO [WAV]    # lo dice (altavoz o WAV)
 ```
 
 `--out -` escribe el CSV a stdout (el resumen va a stderr). `soma_sim --help` lista todas
@@ -997,6 +1038,10 @@ Declaradas y verificadas en el repo:
   tiempo simulado en ms, no la fecha real; las nuevas, la fecha real (ver «Memoria por
   cuerpo y fechas»).
 - Sin backend GPU/Loihi/SpiNNaker ni salida HDF5; el formato documentado es CSV.
+- Voz: solo el idioma que se configure (español por defecto) y una persona hablando;
+  `escuchar` y `decir` bloquean el programa mientras graban, piensan o hablan. Las frases
+  de una o dos palabras se entienden peor (el recorte del contexto que lo hace rápido).
+  Sin modelo de whisper, `escuchar` falla con un error que lo dice; `decir` no lo necesita.
 - El motor es tick-driven por defecto; el kernel de eventos (`event_driven: 1`, vía C) solo
   cubre redes LIF químicas con plasticidad pairwise.
 - El sandbox por capacidades cubre `db:read`, no el diseño completo de §4.9.

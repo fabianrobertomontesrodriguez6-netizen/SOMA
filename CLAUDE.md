@@ -36,6 +36,11 @@ python3 -m src.soma check|run|vmrun examples/example1_neuron.soma [db]   # db so
 make clean && make test CFLAGS="-std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined"
 ```
 
+- Voz: `git submodule update --init` (whisper.cpp) y `make modelos`
+  (`modelos/ggml-small-q5_1.bin`, ~190 MB, ignorado por git). whisper.cpp
+  se compila una vez en `build-deps/` (`make clean` no lo borra;
+  `make distclean` sí). Tras cambiar el submódulo, `make distclean`: make
+  no detecta el cambio. Sin modelo, `make test` salta la ida y vuelta.
 - No hay linter: el C compila con `-Wall -Wextra -Werror`.
 - GitHub ejecuta `make test` y la pasada ASan/UBSan en cada subida
   (`.github/workflows/tests.yml`). Ver el resultado: `gh run list`.
@@ -104,12 +109,20 @@ Unidades: ms, mV, pA, MΩ, nS (HH usa µA/cm²).
   `sqlite3.h`; una función nueva de SQLite se declara al principio.
 - `RUN_SCRIPT` lanza el propio binario como hijo (`vm-sandbox-child`) con
   límites de CPU/memoria y la DB en solo lectura.
-- Entorno: `SOMA_VEC0_PATH` (extensión vec0), `SOMA_EMBED_CMD` (embedder:
+- Entorno: `SOMA_WHISPER_MODEL`, `SOMA_VOZ_*` (ver `voz.h`),
+  `SOMA_VEC0_PATH` (extensión vec0), `SOMA_EMBED_CMD` (embedder:
   texto por stdin, 64 floats por stdout; si falla, hashing interno),
   `SOMA_LEXICO_DIR` (carpeta del léxico, sin rutas de reserva),
   `SOMA_SIMILAR_MIN` (coseno mínimo de `recuperar_similar` con embedder),
   `SOMA_AUTHOR` (procedencia de scripts), `SOMA_SIM_BIN` (binario del
   sandbox cuando el proceso no es `soma_sim`).
+
+**`voz.c`** (nativas 43 `escuchar`, 44 `decir`): whisper.cpp enlazado
+estático (C++: `-lstdc++`, `-fopenmp`), micrófono/altavoz por
+`libpulse-simple` y síntesis con libespeak-ng **sin cabeceras**: sus
+prototipos están declarados a mano en `voz.c` (como SQLite) y se enlaza
+`-l:libespeak-ng.so.1`. Estado global (modelo y espeak cargados una vez por
+proceso).
 
 **Añadir un opcode** toca: enum y comentario de semántica en `vm.h`, `case`
 en `vm_run`, tabla de nombres del ensamblador al final de `vm.c` (y
@@ -153,6 +166,29 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   sqlite-vec (`extensions/vec0.so`, tabla `engram_vec`, KNN en la
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
+
+## Ola EN CURSO: voz (rama `voz`, 2026-12-17)
+
+Paso 1 de la ola SIGUIENTE. Decisión: voz **dentro del proceso** (whisper.cpp
+como submódulo y libespeak-ng), no programas externos por variable de
+entorno como `SOMA_EMBED_CMD`. Hecho y en verde (`make test` + ASan):
+`escuchar([wav])`, `decir(x [, wav])`, `soma_sim escuchar|decir`,
+`TestVoice`, demo `examples/vm_voz_demo.soma`, CI con submódulo y paquetes,
+docs en `LENGUAJE.md` («Voz»).
+
+- Velocidad: el codificador de whisper trabaja sobre 30 s; recortar
+  `audio_ctx` a la duración + 64 da ~3 s por frase frente a ~21 s (small,
+  4 núcleos), a cambio de algo de precisión en frases muy cortas
+  (`SOMA_VOZ_COMPLETO=1` lo desactiva). Modelos base: más rápidos pero
+  entienden bastante peor; se descartaron.
+- Alucinaciones: whisper devuelve «[Música]»/«[Silencio]» con silencio o
+  ruido. Se filtra por energía (pico < 0.003 → "" sin cargar el modelo),
+  `no_speech_prob` > 0.6 y quitando `[…]`, `(…)`, `*…*`.
+- espeak-ng es robótico: con su voz, palabras sueltas («adiós») se oyen mal;
+  los tests usan frases largas. Piper sonaría mejor (no instalado).
+- Falta: probarlo con voz real por micrófono (solo se comprobó que el
+  micrófono abre y devuelve "" en silencio), informe en el repo de docs y
+  publicar.
 
 ## Ola: palabras, combinaciones y secuencias (2026-12-17)
 
@@ -224,9 +260,8 @@ simuladas, memoria compartida entre cuerpos) ya están arreglados. Patrón: prim
 llaman a programas externos por variable de entorno, como `SOMA_EMBED_CMD`,
 con programas falsos en los tests para que `make test` no necesite modelos.
 
-1. **Voz**: `escuchar()` (`SOMA_STT_CMD`: whisper.cpp o Vosk) y
-   `decir(texto)` (`SOMA_TTS_CMD`: Piper o espeak-ng). Nada instalado aún;
-   hay `arecord`/`aplay`/`ffmpeg`. Equipo: 7 GB RAM, 4 núcleos.
+1. **Voz**: en curso, ver la ola de arriba (dentro del proceso, no por
+   comandos externos). Equipo: 7 GB RAM, 4 núcleos.
 2. **Persona**: bloque declarativo `persona { nombre, voz, estilo }`.
 3. **Memoria episódica**: quién y cuándo (`recordar(texto, quien)`,
    `recuperar_de("ayer")`) sobre los engramas que ya existen.
@@ -471,6 +506,10 @@ comprobado sobre la DB de la demo: 2 filas y vecino correcto).
   que lo cubra (pasó con INPUT no numérico; ya fijado en CLI).
 - El árbol debe quedar o verde entero o con la ola documentada como en
   curso (este fichero).
+- Respaldo: los hooks `post-commit`/`pre-push` copian el repo a la bóveda
+  cifrada del disco NAILY (`~/1GITPERSONAL/Soma.git`, script
+  `~/.local/bin/respaldo-git`) si está abierta. El usuario lo quiere sí o
+  sí: commitear en local a menudo, aunque sea «En curso».
 - Publicar solo lo que esté al 100 % (tests, ASan, medido con semillas
   nuevas y documentado), con la identidad git `Fabian` ya configurada en
   local: código en este repo y docs en la rama `documentacion-soma` de

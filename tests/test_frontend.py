@@ -2400,6 +2400,12 @@ class TestVoice(TestTextBase):
                 self.assertFails(f'escuchar("{talk}")',
                                  "falta el modelo de voz")
 
+    def test_voice_demo_parses(self):
+        asm = soma_vm_text((EXAMPLES / "vm_voz_demo.soma").read_text(
+            encoding="utf-8"))
+        self.assertIn("NATIVE_CALL 43 0 ", asm)   # escuchar()
+        self.assertIn("NATIVE_CALL 44 1 ", asm)   # decir(x)
+
     @unittest.skipIf(_whisper_model() is None,
                      "sin modelo de whisper (make modelos)")
     def test_decir_then_escuchar_round_trip(self):

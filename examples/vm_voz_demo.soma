@@ -1,0 +1,39 @@
+# Conversacion por voz: escucha por el microfono, recuerda lo que le cuentas
+# y contesta en voz alta con el recuerdo mas relacionado con la pregunta.
+# Necesita el modelo de whisper (make modelos). Con una base de datos
+# recuerda entre ejecuciones: soma vmrun examples/vm_voz_demo.soma voz.db
+# Di «adiós» para terminar. Whisper a veces quita tildes: se mira con y sin.
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+fn es_pregunta(frase: texto) {
+    f = minusculas(frase)
+    retorna contiene(f, "?") o contiene(f, "¿") o contiene(f, "qué") o contiene(f, "cuál") o contiene(f, "dónde") o contiene(f, "cuándo") o contiene(f, "quién")
+}
+
+decir("Hola. Cuéntame algo o pregúntame lo que me hayas contado.")
+seguir = 1
+mientras seguir {
+    oido = escuchar()
+    si oido == "" {
+        decir("No te he oído.")
+    } sino {
+        imprimir("oído: " + oido)
+        si contiene(minusculas(oido), "adiós") o contiene(minusculas(oido), "adios") {
+            decir("Hasta luego.")
+            seguir = 0
+        } sino {
+            si es_pregunta(oido) {
+                recuerdo = recuperar_similar(oido)
+                si recuerdo == "" {
+                    decir("No recuerdo nada sobre eso.")
+                } sino {
+                    decir("Me dijiste: " + recuerdo)
+                }
+            } sino {
+                recordar oido
+                decir("Lo recordaré.")
+            }
+        }
+    }
+}
