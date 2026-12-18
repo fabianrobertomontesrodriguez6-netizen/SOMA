@@ -43,6 +43,27 @@ class _Imports:
         self.loading = []
 
 
+def _own_names(tokens):
+    """Nombres que un modulo define en su nivel superior: sus fn, lo que
+    asigna (x = ...) y las variables de sus para."""
+    names = set()
+    depth = 0
+    for k, tok in enumerate(tokens):
+        depth += (tok.type == "LBRACE") - (tok.type == "RBRACE")
+        if depth != 0 or tok.type != "IDENT":
+            continue
+        nxt = tokens[k + 1] if k + 1 < len(tokens) else None
+        prev = tokens[k - 1] if k > 0 else None
+        if prev is not None and prev.type == "UNKNOWN" and prev.value == ".":
+            continue
+        if prev is not None and prev.type == "IDENT" and prev.value in (
+                "fn", "para"):
+            names.add(tok.value)
+        elif nxt is not None and nxt.type == "EQ":
+            names.add(tok.value)
+    return names
+
+
 class Parser:
     def __init__(self, tokens: list[Token], imports=None, module=None):
         self.tokens = tokens
@@ -61,6 +82,17 @@ class Parser:
         self._for_depth = 0
         self._max_for_depth = 0
         self._tx_depth = 0
+        # import ... como: los nombres propios del modulo (_own) se guardan
+        # como «alias.nombre» (_prefix = "alias."); _aliases son los alias
+        # que este programa o modulo ha importado.
+        self._prefix = ""
+        self._own = set()
+        self._aliases = set()
+
+    def _g(self, name):
+        """Nombre global con el que se guarda `name` (con espacio de nombres
+        si es propio de un modulo importado con como)."""
+        return self._prefix + name if name in self._own else name
 
     def _peek(self):
         if self.pos < self.len:
@@ -129,7 +161,7 @@ class Parser:
         "aprender_caso": (4, 5), "parecido": (2, 2),
         "escuchar": (0, 1), "decir": (1, 2), "configurar_voz": (1, 3),
         "fuente": (0, 1), "recuerdos_de": 3, "fuente_de": 1, "fecha_de": 1,
-        "fecha_local": (0, 1), "proceso": (4, 5),
+        "fecha_local": (0, 1), "proceso": (4, 5), "a_json": 1, "de_json": 1,
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 
@@ -468,17 +500,24 @@ class Parser:
         start = self._consume("IDENT")
         name_tok = self._expect("IDENT", "se esperaba el nombre del modulo")
         name = name_tok.value
+        alias = None
         if self._at_word("como"):
-            tok = self._peek()
-            raise SyntaxError("import ... como: aun no (falta el acceso con "
-                              "punto); usa import " + name,
-                              tok.line, tok.column)
+            self._consume("IDENT")
+            alias_tok = self._peek()
+            alias = self._parse_variable_name()
+            if (alias in self._aliases or alias in self._variables
+                    or alias in self._functions or alias in self.FUNCTIONS):
+                raise SyntaxError(f"{alias} ya es un nombre del programa",
+                                  alias_tok.line, alias_tok.column)
         if name in self._imports.loading:
             raise SyntaxError(
                 "import circular: " + " -> ".join(
                     self._imports.loading + [name]),
                 name_tok.line, name_tok.column)
-        if name in self._imports.done:
+        key = name if alias is None else f"{name} como {alias}"
+        if key in self._imports.done:
+            if alias is not None:
+                self._aliases.add(alias)
             return
         path = next((d / f"{name}.soma" for d in self._imports.dirs
                      if (d / f"{name}.soma").is_file()), None)
@@ -489,9 +528,13 @@ class Parser:
         fname = path.name
         tokens, _, _ = tokenize(path.read_text(encoding="utf-8"))
         sub = Parser(tokens, self._imports, fname)
-        # Un solo espacio de nombres: globales y funciones compartidas.
+        # Un solo espacio de nombres: globales y funciones compartidas. Con
+        # como, los nombres propios del modulo llevan delante «alias.».
         sub._variables = self._variables
         sub._functions = self._functions
+        if alias is not None:
+            sub._prefix = alias + "."
+            sub._own = _own_names(tokens)
         before = set(self._functions)
         self._imports.loading.append(name)
         try:
@@ -506,7 +549,9 @@ class Parser:
                               fname) from None
         finally:
             self._imports.loading.pop()
-        self._imports.done.add(name)
+        self._imports.done.add(key)
+        if alias is not None:
+            self._aliases.add(alias)
         own = [f for n, f in self._functions.items() if n not in before]
         _tag_positions(module.body, fname)
         for function in own:
@@ -719,16 +764,39 @@ class Parser:
             return Expr("**", [base, self._parse_unary()], pos=at)
         return base
 
+    def _at_dot(self, offset=0):
+        tok = self._peek_at(offset) if offset else self._peek()
+        return tok is not None and tok.type == "UNKNOWN" and tok.value == "."
+
+    def _parse_field_name(self):
+        """El nombre tras el punto: cualquier palabra, tambien las que el
+        lexer marca como clave o unidad (`x.dt`, `x.s`)."""
+        tok = self._peek()
+        if tok is None or tok.type not in ("IDENT", "KEYWORD", "UNIT"):
+            at = tok or self.tokens[-1]
+            raise SyntaxError("se esperaba un nombre de campo tras '.'",
+                              at.line, at.column)
+        self._consume()
+        return tok
+
     def _parse_primary(self):
         expr = self._parse_atom()
-        # El corchete va en la misma linea que lo que indexa: los saltos no
-        # son tokens, y en una lista [a\n [b]] es que falta una coma.
-        while (self._peek() is not None and self._peek().type == "LBRACKET"
-               and self._peek().line == self.tokens[self.pos - 1].line):
+        # El corchete y el punto van en la misma linea que lo que indexan:
+        # los saltos no son tokens, y en una lista [a\n [b]] falta una coma.
+        while self._peek() is not None and (
+                self._peek().type == "LBRACKET" or self._at_dot()) \
+                and self._peek().line == self.tokens[self.pos - 1].line:
             at = self._position()
-            self._consume("LBRACKET")
-            index = self._parse_expr()
-            self._expect_closing("RBRACKET", "]", at)
+            if self._at_dot():
+                # x.campo es x["campo"]
+                self._consume()
+                field = self._parse_field_name()
+                index = Expr("texto", text=field.value,
+                             pos=(field.line, field.column))
+            else:
+                self._consume("LBRACKET")
+                index = self._parse_expr()
+                self._expect_closing("RBRACKET", "]", at)
             expr = Expr("indice", [expr, index], pos=at)
         return expr
 
@@ -787,6 +855,10 @@ class Parser:
         name = tok.value
         if name in ("verdadero", "falso"):
             return 1.0 if name == "verdadero" else 0.0
+        if name == "nulo":
+            return Expr("nulo", pos=(tok.line, tok.column))
+        if name in self._aliases:
+            return self._parse_alias_member(tok)
         nxt = self._peek()
         if nxt is not None and nxt.type == "LPAREN":
             return self._parse_call(tok)
@@ -801,19 +873,39 @@ class Parser:
                     tok.line, tok.column)
             return Expr("local", name=name, slot=self._locals[name],
                         pos=at)
-        if name not in self._variables:
+        if self._g(name) not in self._variables:
             raise SyntaxError(f"variable no definida: {name}",
                               tok.line, tok.column)
-        return Expr("var", name=name, pos=at)
+        return Expr("var", name=self._g(name), pos=at)
 
-    def _parse_call(self, tok):
+    def _parse_alias_member(self, tok):
+        """`alias.f(...)` o `alias.VARIABLE`, de un import ... como alias."""
+        if not self._at_dot():
+            raise SyntaxError(
+                f"{tok.value} es un modulo: usa {tok.value}.nombre",
+                tok.line, tok.column)
+        self._consume()
+        field = self._parse_field_name()
+        full = Token(field.type, f"{tok.value}.{field.value}", tok.line,
+                     tok.column)
+        nxt = self._peek()
+        if nxt is not None and nxt.type == "LPAREN":
+            return self._parse_call(full, qualified=True)
+        if full.value not in self._variables:
+            raise SyntaxError(f"el modulo {tok.value} no tiene la variable "
+                              f"{field.value}", field.line, field.column)
+        return Expr("var", name=full.value, pos=(tok.line, tok.column))
+
+    def _parse_call(self, tok, qualified=False):
         name = tok.value
         at = (tok.line, tok.column)
         if name in self.RESERVED and name not in self.FUNCTIONS:
             raise SyntaxError(f"se esperaba una expresion, recibido {name}",
                               tok.line, tok.column)
         args, named = self._parse_args(named_ok=True)
-        if name not in self.FUNCTIONS:
+        if qualified or name not in self.FUNCTIONS:
+            if not qualified:
+                name = self._g(name)
             call = Expr("llamada", args, name=name, user=True, pos=at)
             self._user_calls.append((call, tok, named))
             return call
@@ -885,7 +977,8 @@ class Parser:
         nxt = self._peek_at(1)
         return (tok.value in self.BODY_KEYWORDS
                 or (nxt is not None and nxt.type in (
-                    "EQ", "LPAREN", "LBRACKET")))
+                    "EQ", "LPAREN", "LBRACKET"))
+                or self._at_dot(1))
 
     def _parse_block(self, owner):
         self._expect("LBRACE", f"se esperaba '{{' en {owner}")
@@ -902,11 +995,12 @@ class Parser:
         return block
 
     def _parse_index_assignment(self):
-        """`x[i] = valor`, `x[i][j] = valor`. No crea ni reasigna x."""
+        """`x[i] = valor`, `x[i][j] = valor`, `x.campo = valor`. No crea ni
+        reasigna x."""
         target = self._parse_primary()
         if target.op != "indice":
             tok = self._peek() or self.tokens[-1]
-            raise SyntaxError("se esperaba un elemento, como x[0]",
+            raise SyntaxError("se esperaba un elemento, como x[0] o x.campo",
                               tok.line, tok.column)
         self._expect("EQ", "se esperaba '=' tras el elemento")
         return BodyStatement(kind="asignar_indice", target=target,
@@ -918,12 +1012,16 @@ class Parser:
         value = self._parse_expr()
         # Despues de leer el valor: `x = x + 1` exige x previa.
         slot = self._define(name)
-        return BodyStatement(kind="asignar", text=name, value=value, slot=slot)
+        return BodyStatement(kind="asignar", value=value, slot=slot,
+                             text=name if slot is not None else self._g(name))
 
     def _define(self, name):
         """Da por asignada la variable; devuelve su hueco (None = global)."""
         if self._locals is None:
-            self._variables.add(name)
+            if name in self._aliases:
+                raise SyntaxError(f"{name} es un modulo importado: no se "
+                                  "puede asignar", 0, 0)
+            self._variables.add(self._g(name))
             return None
         self._assigned.add(name)
         return self._locals[name]
@@ -939,10 +1037,10 @@ class Parser:
             raise SyntaxError(f"nombre de funcion no valido: {tok.value}",
                               tok.line, tok.column)
         self._expect("IDENT", "se esperaba el nombre de la funcion")
-        if tok.value in self._functions:
+        if self._g(tok.value) in self._functions:
             raise SyntaxError(f"funcion ya definida: {tok.value}",
                               tok.line, tok.column)
-        function = Function(name=tok.value)
+        function = Function(name=self._g(tok.value))
         self._expect("LPAREN", f"se esperaba '(' tras fn {tok.value}")
         while self._peek() is not None and self._peek().type != "RPAREN":
             if function.params:
@@ -981,7 +1079,8 @@ class Parser:
             at = self._peek() or tok
             default = self._parse_expr()
             if not (isinstance(default, float)
-                    or (isinstance(default, Expr) and default.op == "texto")):
+                    or (isinstance(default, Expr)
+                        and default.op in ("texto", "nulo"))):
                 raise SyntaxError(
                     f"el valor por defecto de {name} debe ser una constante",
                     at.line, at.column)
@@ -1003,8 +1102,11 @@ class Parser:
             if depth == 0:
                 return names
             nxt = self.tokens[pos + 1]
+            prev = self.tokens[pos - 1]
             if tok.type == "IDENT" and tok.value == "para":
                 candidate = nxt
+            elif prev.type == "UNKNOWN" and prev.value == ".":
+                candidate = None    # x.campo = v: el campo no es una local
             elif parens > 0:    # `f(x = 1)`: argumento por nombre, no local
                 candidate = None
             else:
@@ -1166,14 +1268,17 @@ class Parser:
                 "el paso de rango debe ser una constante distinta de 0",
                 tok.line, tok.column)
         slot, block = self._parse_for_block(name)
+        if slot is None:
+            name = self._g(name)
         return BodyStatement(kind="para", text=name, value=start, value2=stop,
                              step=step, block=block, slot=slot)
 
     def _parse_for_each(self, name):
         value = self._parse_expr()
         slot, block = self._parse_for_block(name)
-        return BodyStatement(kind="para_en", text=name, value=value,
-                             block=block, slot=slot)
+        return BodyStatement(kind="para_en", value=value, block=block,
+                             slot=slot,
+                             text=name if slot is not None else self._g(name))
 
     def _parse_for_block(self, name):
         before = set(self._assigned)
@@ -1193,12 +1298,19 @@ class Parser:
 
     def _parse_statement_at_cursor(self) -> BodyStatement:
         tok = self._peek()
+        if tok.value in self._aliases:
+            expr = self._parse_expr()
+            if self._peek() is not None and self._peek().type == "EQ":
+                nxt = self._peek()
+                raise SyntaxError("no se puede asignar a un nombre de otro "
+                                  "modulo desde fuera", nxt.line, nxt.column)
+            return BodyStatement(kind="expresion", value=expr)
         if tok.value not in self.BODY_KEYWORDS:
             if self._peek_at(1).type == "LPAREN":
                 self._consume("IDENT")
                 return BodyStatement(kind="expresion",
                                      value=self._parse_call(tok))
-            if self._peek_at(1).type == "LBRACKET":
+            if self._peek_at(1).type == "LBRACKET" or self._at_dot(1):
                 return self._parse_index_assignment()
             return self._parse_assignment()
         kw = self._consume("IDENT").value

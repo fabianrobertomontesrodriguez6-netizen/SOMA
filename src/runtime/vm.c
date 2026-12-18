@@ -1868,6 +1868,9 @@ const char *vm_error_file(const Vm *vm)
  * falla con un mensaje claro. Las que aceptan ambos usan vm_pop_value. */
 #define VM_TEXT_TAG 0x7FFCULL
 #define VM_COLL_TAG 0x7FFDULL
+/* nulo: «ningun valor». Es falso en una condicion, solo es igual a si mismo
+ * y operar con el (sumar, ordenar, usarlo de clave) es un error. */
+#define VM_NULL_TAG 0x7FFEULL
 
 static unsigned long long vm_tag(double value)
 {
@@ -1884,6 +1887,19 @@ static int vm_is_text(double value)
 static int vm_is_collection(double value)
 {
     return vm_tag(value) == VM_COLL_TAG;
+}
+
+static int vm_is_null(double value)
+{
+    return vm_tag(value) == VM_NULL_TAG;
+}
+
+static double vm_null(void)
+{
+    unsigned long long bits = VM_NULL_TAG << 48;
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
 }
 
 static double vm_tagged(unsigned long long tag, size_t index)
@@ -1925,8 +1941,8 @@ static int vm_push_value(Vm *vm, double value)
 
 static int vm_push(Vm *vm, double value)
 {
-    return vm_push_value(vm, vm_is_text(value) || vm_is_collection(value)
-                                 ? (double)NAN : value);
+    return vm_push_value(vm, vm_is_text(value) || vm_is_collection(value) ||
+                                 vm_is_null(value) ? (double)NAN : value);
 }
 
 static int vm_pop_value(Vm *vm, double *out)
@@ -1948,6 +1964,9 @@ static int vm_pop(Vm *vm, double *out)
         return vm_fail(vm, "se esperaba un numero y se recibio una lista o "
                            "un diccionario");
     }
+    if (vm_is_null(*out)) {
+        return vm_fail(vm, "se esperaba un numero y se recibio nulo");
+    }
     return 0;
 }
 
@@ -1957,6 +1976,9 @@ static int vm_pop_text(Vm *vm, const char **out, size_t *out_len)
     double value;
     if (vm_pop_value(vm, &value) != 0) return -1;
     if (!vm_is_text(value)) {
+        if (vm_is_null(value)) {
+            return vm_fail(vm, "se esperaba un texto y se recibio nulo");
+        }
         return vm_fail(vm, vm_is_collection(value)
             ? "se esperaba un texto y se recibio una lista o un diccionario"
             : "se esperaba un texto y se recibio un numero");
@@ -1979,6 +2001,8 @@ static int vm_pop_truth(Vm *vm, int *out)
     } else if (vm_is_collection(value)) {
         const VmCollection *coll = vm_collection_of(vm, value);
         *out = (coll != NULL && coll->len > 0);
+    } else if (vm_is_null(value)) {
+        *out = 0;
     } else {
         *out = (value != 0.0);
     }
@@ -4947,6 +4971,7 @@ static VmCollection *vm_new_collection(Vm *vm, int is_dict, size_t reserve,
 
 static int vm_key_valid(Vm *vm, double key)
 {
+    if (vm_is_null(key)) return vm_fail(vm, "nulo no puede ser una clave");
     if (vm_is_collection(key) || (!vm_is_text(key) && isnan(key))) {
         return vm_fail(vm, "una clave debe ser un numero o un texto");
     }
@@ -4955,6 +4980,7 @@ static int vm_key_valid(Vm *vm, double key)
 
 static int vm_key_equal(const Vm *vm, double a, double b)
 {
+    if (vm_is_null(a) || vm_is_null(b)) return vm_is_null(a) && vm_is_null(b);
     if (vm_is_text(a) != vm_is_text(b)) return 0;
     if (!vm_is_text(a)) return a == b;
     const VmText *ta = vm_text_of(vm, a);
@@ -5003,6 +5029,35 @@ static void vm_dict_index(const Vm *vm, VmCollection *coll, size_t pos)
     size_t h = vm_key_hash(vm, coll->keys[pos]) & mask;
     while (coll->slots[h] != 0) h = (h + 1) & mask;
     coll->slots[h] = (unsigned)(pos + 1);
+}
+
+/* Quita la clave de la posicion `pos` del indice hash, sin volver a calcular
+ * ningun hash (antes se rehacia entero: quitar de un diccionario grande era
+ * lento). Borrado con desplazamiento hacia atras, el propio del sondeo lineal:
+ * las entradas siguientes del mismo grupo se adelantan si su hueco natural lo
+ * permite. Despues, las posiciones mayores que `pos` bajan uno, como las
+ * claves que memmove adelanta en vm_remove. */
+static void vm_dict_unindex(const Vm *vm, VmCollection *coll, size_t pos)
+{
+    size_t mask = coll->n_slots - 1;
+    size_t h = vm_key_hash(vm, coll->keys[pos]) & mask;
+    while (coll->slots[h] != (unsigned)(pos + 1)) h = (h + 1) & mask;
+    size_t hole = h;
+    for (size_t j = (hole + 1) & mask; coll->slots[j] != 0; j = (j + 1) & mask) {
+        size_t home = vm_key_hash(vm, coll->keys[coll->slots[j] - 1]) & mask;
+        /* j puede ocupar el hueco si su sitio natural no esta entre el hueco
+         * (exclusive) y j (inclusive), contando la vuelta. */
+        int between = (hole <= j) ? (home > hole && home <= j)
+                                  : (home > hole || home <= j);
+        if (!between) {
+            coll->slots[hole] = coll->slots[j];
+            hole = j;
+        }
+    }
+    coll->slots[hole] = 0;
+    for (size_t k = 0; k < coll->n_slots; ++k) {
+        if (coll->slots[k] > pos + 1) coll->slots[k]--;
+    }
 }
 
 /* Rehace el indice hash, con al menos el doble de huecos que de claves. */
@@ -5175,6 +5230,8 @@ static void vm_buffer_value(const Vm *vm, VmBuffer *b, double value, int depth)
     const VmCollection *coll = vm_collection_of(vm, value);
     if (text != NULL) {
         vm_buffer_quoted(b, text->data);
+    } else if (vm_is_null(value)) {
+        vm_buffer_add(b, "nulo", 4);
     } else if (coll == NULL) {
         char num[64];
         vm_format_number(value, num);
@@ -5212,6 +5269,9 @@ static char *vm_collection_text(Vm *vm, double value, size_t *len)
 /* ADD con algun texto: une los dos del tope. */
 static int vm_concat(Vm *vm)
 {
+    if (vm_is_null(vm->stack[vm->sp - 1]) || vm_is_null(vm->stack[vm->sp - 2])) {
+        return vm_fail(vm, "no se puede sumar nulo");
+    }
     if (!vm_is_text(vm->stack[vm->sp - 1]) ||
         !vm_is_text(vm->stack[vm->sp - 2])) {
         return vm_fail(vm, "no se puede sumar un texto y un numero "
@@ -5242,6 +5302,14 @@ static int vm_compare(Vm *vm, int op, double *out)
     if (vm_pop_value(vm, &vb) != 0 || vm_pop_value(vm, &va) != 0) return -1;
     double x = va;
     double y = vb;
+    if (vm_is_null(va) || vm_is_null(vb)) {
+        if (op != VM_EQ && op != VM_NE) {
+            return vm_fail(vm, "no se puede ordenar nulo con < o >");
+        }
+        int same = vm_is_null(va) && vm_is_null(vb);
+        *out = (same == (op == VM_EQ)) ? 1.0 : 0.0;
+        return 0;
+    }
     if (vm_is_collection(va) || vm_is_collection(vb)) {
         if (op != VM_EQ && op != VM_NE) {
             return vm_fail(vm, "no se puede ordenar una lista o un "
@@ -5469,11 +5537,11 @@ static int vm_remove(Vm *vm, VmCollection *coll, double index)
         return -1;
     }
     double value = coll->vals[pos];
+    if (coll->slots != NULL) vm_dict_unindex(vm, coll, pos);
     size_t after = (coll->len - pos - 1) * sizeof(double);
     memmove(coll->vals + pos, coll->vals + pos + 1, after);
     if (coll->is_dict) memmove(coll->keys + pos, coll->keys + pos + 1, after);
     coll->len--;
-    if (coll->slots != NULL && vm_dict_reindex(vm, coll) != 0) return -1;
     return vm_push_value(vm, value);
 }
 
@@ -6652,6 +6720,310 @@ static int vm_native_memory_source(Vm *vm, long fn, long argc)
     return rc;
 }
 
+/* --- JSON: listas y diccionarios como texto ---------------------------
+ * a_json(valor) (nativa 52) y de_json(texto) (nativa 53). La memoria guarda
+ * textos; con esto guarda tambien listas y diccionarios (recordar
+ * a_json(x)) y los recupera (de_json(recuperar_texto(...))).
+ *   numeros <-> numeros (sin perder precision), textos <-> textos,
+ *   listas <-> arrays, diccionarios <-> objetos, nulo <-> null;
+ *   true/false -> 1/0. Las claves numericas se escriben como texto (JSON
+ *   solo tiene claves de texto), igual que en Python: al leer son textos.
+ * Un numero infinito o NaN, o una coleccion que se contiene a si misma, es
+ * un error. */
+
+static void vm_json_text(VmBuffer *b, const char *p, size_t len)
+{
+    vm_buffer_add(b, "\"", 1);
+    for (size_t i = 0; i < len && !b->failed; ++i) {
+        unsigned char c = (unsigned char)p[i];
+        switch (c) {
+        case '"': vm_buffer_add(b, "\\\"", 2); break;
+        case '\\': vm_buffer_add(b, "\\\\", 2); break;
+        case '\n': vm_buffer_add(b, "\\n", 2); break;
+        case '\t': vm_buffer_add(b, "\\t", 2); break;
+        case '\r': vm_buffer_add(b, "\\r", 2); break;
+        default:
+            if (c < 0x20) {
+                char esc[8];
+                snprintf(esc, sizeof(esc), "\\u%04x", c);
+                vm_buffer_add(b, esc, 6);
+            } else {
+                vm_buffer_add(b, p + i, 1);
+            }
+        }
+    }
+    vm_buffer_add(b, "\"", 1);
+}
+
+/* 0 bien; -1 con el error puesto. */
+static int vm_json_write(Vm *vm, VmBuffer *b, double value, int depth)
+{
+    const VmText *text = vm_text_of(vm, value);
+    const VmCollection *coll = vm_collection_of(vm, value);
+    if (text != NULL) {
+        vm_json_text(b, text->data, text->len);
+        return 0;
+    }
+    if (vm_is_null(value)) {
+        vm_buffer_add(b, "null", 4);
+        return 0;
+    }
+    if (coll == NULL) {
+        if (!isfinite(value)) {
+            return vm_fail(vm, "a_json: un numero infinito o NaN no cabe en JSON");
+        }
+        char num[64];
+        if (value == floor(value) && fabs(value) < 1e15) {
+            snprintf(num, sizeof(num), "%.0f", value + 0.0);
+        } else {
+            /* el texto mas corto que vuelve al mismo numero */
+            for (int prec = 15; prec <= 17; ++prec) {
+                snprintf(num, sizeof(num), "%.*g", prec, value);
+                if (strtod(num, NULL) == value) break;
+            }
+        }
+        vm_buffer_add(b, num, strlen(num));
+        return 0;
+    }
+    if (depth >= VM_MAX_NESTING) {
+        return vm_fail(vm, "a_json: listas demasiado anidadas (o que se "
+                           "contienen a si mismas)");
+    }
+    vm_buffer_add(b, coll->is_dict ? "{" : "[", 1);
+    for (size_t i = 0; i < coll->len && !b->failed; ++i) {
+        if (i > 0) vm_buffer_add(b, ", ", 2);
+        if (coll->is_dict) {
+            const VmText *k = vm_text_of(vm, coll->keys[i]);
+            if (k != NULL) {
+                vm_json_text(b, k->data, k->len);
+            } else {
+                char num[64];
+                vm_format_number(coll->keys[i], num);
+                vm_json_text(b, num, strlen(num));
+            }
+            vm_buffer_add(b, ": ", 2);
+        }
+        if (vm_json_write(vm, b, coll->vals[i], depth + 1) != 0) return -1;
+    }
+    vm_buffer_add(b, coll->is_dict ? "}" : "]", 1);
+    return 0;
+}
+
+typedef struct {
+    const char *start;
+    const char *p;
+} VmJsonIn;
+
+static int vm_json_fail(Vm *vm, const VmJsonIn *in, const char *what)
+{
+    snprintf(vm->error, sizeof(vm->error),
+             "de_json: %s en la posicion %ld", what,
+             (long)(in->p - in->start));
+    return -1;
+}
+
+static void vm_json_space(VmJsonIn *in)
+{
+    while (*in->p == ' ' || *in->p == '\t' || *in->p == '\n' ||
+           *in->p == '\r') {
+        in->p++;
+    }
+}
+
+/* Un codigo de \uXXXX en UTF-8. */
+static size_t vm_utf8(unsigned long cp, char out[4])
+{
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static int vm_json_hex4(const char *p, unsigned long *out)
+{
+    unsigned long v = 0;
+    for (int i = 0; i < 4; ++i) {
+        char c = p[i];
+        int d = (c >= '0' && c <= '9') ? c - '0'
+              : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+              : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+        if (d < 0) return -1;
+        v = v * 16 + (unsigned long)d;
+    }
+    *out = v;
+    return 0;
+}
+
+/* Lee un texto JSON (in->p en la comilla) y deja en *out un texto de la VM. */
+static int vm_json_read_text(Vm *vm, VmJsonIn *in, double *out)
+{
+    VmBuffer b = {NULL, 0, 0, 0};
+    in->p++;
+    while (*in->p != '"') {
+        if (*in->p == '\0' || (unsigned char)*in->p < 0x20) {
+            free(b.data);
+            return vm_json_fail(vm, in, "texto sin cerrar");
+        }
+        if (*in->p != '\\') {
+            vm_buffer_add(&b, in->p++, 1);
+            continue;
+        }
+        in->p++;
+        char c = *in->p++;
+        const char *simple = NULL;
+        switch (c) {
+        case '"': simple = "\""; break;
+        case '\\': simple = "\\"; break;
+        case '/': simple = "/"; break;
+        case 'n': simple = "\n"; break;
+        case 't': simple = "\t"; break;
+        case 'r': simple = "\r"; break;
+        case 'b': simple = "\b"; break;
+        case 'f': simple = "\f"; break;
+        case 'u': {
+            unsigned long cp, lo;
+            if (vm_json_hex4(in->p, &cp) != 0) {
+                free(b.data);
+                return vm_json_fail(vm, in, "\\u no valido");
+            }
+            in->p += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF && in->p[0] == '\\' &&
+                in->p[1] == 'u' && vm_json_hex4(in->p + 2, &lo) == 0 &&
+                lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                in->p += 6;
+            }
+            if (cp == 0) {
+                free(b.data);
+                return vm_json_fail(vm, in, "un texto no puede tener \\u0000");
+            }
+            char enc[4];
+            vm_buffer_add(&b, enc, vm_utf8(cp, enc));
+            break;
+        }
+        default:
+            free(b.data);
+            return vm_json_fail(vm, in, "escape no valido");
+        }
+        if (simple != NULL) vm_buffer_add(&b, simple, 1);
+    }
+    in->p++;
+    if (b.failed) {
+        free(b.data);
+        return vm_fail(vm, "de_json: texto demasiado largo");
+    }
+    if (b.data == NULL) return vm_new_text(vm, "", 0, out);
+    int rc = vm_new_text(vm, b.data, b.len, out);
+    free(b.data);
+    return rc;
+}
+
+static int vm_json_read(Vm *vm, VmJsonIn *in, double *out, int depth)
+{
+    vm_json_space(in);
+    char c = *in->p;
+    if (depth >= VM_MAX_NESTING) {
+        return vm_json_fail(vm, in, "demasiado anidado");
+    }
+    if (c == '"') return vm_json_read_text(vm, in, out);
+    if (c == '[' || c == '{') {
+        int is_dict = (c == '{');
+        in->p++;
+        VmCollection *coll = vm_new_collection(vm, is_dict, 0, out);
+        if (coll == NULL) return -1;
+        vm_json_space(in);
+        if (*in->p == (is_dict ? '}' : ']')) {
+            in->p++;
+            return 0;
+        }
+        for (;;) {
+            double key = 0.0, value;
+            if (is_dict) {
+                vm_json_space(in);
+                if (*in->p != '"') return vm_json_fail(vm, in, "se esperaba una clave");
+                if (vm_json_read_text(vm, in, &key) != 0) return -1;
+                vm_json_space(in);
+                if (*in->p != ':') return vm_json_fail(vm, in, "se esperaba ':'");
+                in->p++;
+            }
+            if (vm_json_read(vm, in, &value, depth + 1) != 0) return -1;
+            if (is_dict ? vm_dict_set(vm, coll, key, value) != 0
+                        : vm_list_append(vm, coll, value) != 0) {
+                return -1;
+            }
+            vm_json_space(in);
+            if (*in->p == ',') {
+                in->p++;
+                continue;
+            }
+            if (*in->p == (is_dict ? '}' : ']')) {
+                in->p++;
+                return 0;
+            }
+            return vm_json_fail(vm, in, is_dict ? "se esperaba ',' o '}'"
+                                                : "se esperaba ',' o ']'");
+        }
+    }
+    if (strncmp(in->p, "true", 4) == 0) { in->p += 4; *out = 1.0; return 0; }
+    if (strncmp(in->p, "false", 5) == 0) { in->p += 5; *out = 0.0; return 0; }
+    if (strncmp(in->p, "null", 4) == 0) { in->p += 4; *out = vm_null(); return 0; }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        char *end;
+        double v = strtod(in->p, &end);
+        if (end == in->p || !isfinite(v)) {
+            return vm_json_fail(vm, in, "numero no valido");
+        }
+        in->p = end;
+        *out = v;
+        return 0;
+    }
+    return vm_json_fail(vm, in, "valor no valido");
+}
+
+static int vm_native_json(Vm *vm, long fn, long argc)
+{
+    if (argc != 1) {
+        return vm_fail(vm, fn == 52 ? "a_json necesita un valor"
+                                    : "de_json necesita un texto");
+    }
+    if (fn == 52) {
+        double value;
+        if (vm_pop_value(vm, &value) != 0) return -1;
+        VmBuffer b = {NULL, 0, 0, 0};
+        if (vm_json_write(vm, &b, value, 0) != 0) {
+            free(b.data);
+            return -1;
+        }
+        if (b.failed) {
+            free(b.data);
+            return vm_fail(vm, "a_json: demasiado largo (maximo 1 MiB)");
+        }
+        if (b.data == NULL) return vm_push_text(vm, "", 0);
+        return vm_push_text_owned(vm, b.data, b.len);
+    }
+    const char *text;
+    if (vm_pop_text(vm, &text, NULL) != 0) return -1;
+    VmJsonIn in = {text, text};
+    double value;
+    if (vm_json_read(vm, &in, &value, 0) != 0) return -1;
+    vm_json_space(&in);
+    if (*in.p != '\0') return vm_json_fail(vm, &in, "sobra texto");
+    return vm_push_value(vm, value);
+}
+
 /* Pregunta por la terminal (/dev/tty, no la entrada estandar, que es del
  * programa) si se permite usar una herramienta. Sin terminal: no. */
 static int vm_tool_confirm(const char *nombre, const char *descripcion,
@@ -6943,6 +7315,11 @@ static int vm_native_text(Vm *vm, long fn, long argc)
     if (fn <= 10) { /* texto, numero y es_numero aceptan ambos tipos */
         double value;
         if (vm_pop_value(vm, &value) != 0) return -1;
+        if (vm_is_null(value)) {
+            if (fn == 8) return vm_push_text(vm, "nulo", 4);
+            if (fn == 10) return vm_push(vm, 0.0);
+            return vm_fail(vm, "nulo no es un numero");
+        }
         if (!vm_is_text(value)) {
             if (fn == 9) return vm_push(vm, value);
             if (fn == 10) return vm_push(vm, 1.0);
@@ -7056,6 +7433,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             break;
         case VM_POP:
             if (vm_pop_value(vm, &a) != 0) return -1;
+            break;
+        case VM_PUSH_NULL:
+            if (vm_push_value(vm, vm_null()) != 0) return -1;
             break;
         case VM_PUSH_TEXT:
             if (in->text == NULL) return vm_fail(vm, "PUSH_TEXT sin texto");
@@ -7185,6 +7565,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 if (written == NULL) return -1;
                 printf("%s\n", written);
                 free(written);
+            } else if (vm_is_null(a)) {
+                printf("nulo\n");
             } else {
                 printf("%g\n", a);
             }
@@ -8158,6 +8540,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 if (vm_native_tool(vm, argc) != 0) return -1;
                 break;
             }
+            if (fn == 52 || fn == 53) {
+                if (vm_native_json(vm, fn, argc) != 0) return -1;
+                break;
+            }
             if (fn >= 32 && fn <= 37) {
                 if (vm_native_growth(vm, fn, argc) != 0) return -1;
                 break;
@@ -8396,6 +8782,7 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"PUSH_CONST", VM_PUSH_CONST},
     {"POP", VM_POP},
     {"PUSH_TEXT", VM_PUSH_TEXT},
+    {"PUSH_NULL", VM_PUSH_NULL},
     {"INPUT_TEXT", VM_INPUT_TEXT},
     {"INPUT_READY", VM_INPUT_READY},
     {"MEM_RECALL_TEXT", VM_MEM_RECALL_TEXT},

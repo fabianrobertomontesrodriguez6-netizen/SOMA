@@ -25,6 +25,8 @@ extern "C" {
  *
  * Semántica de la pila (los ops consumen desde el tope):
  *   PUSH_TEXT "txt"  -> push(texto); admite \n \t \r \" \\
+ *   PUSH_NULL        -> push(nulo): ningun valor; falso, solo igual a si
+ *                       mismo; operar con el es error
  *   INPUT_TEXT       -> push(linea de stdin como texto; EOF: error)
  *   INPUT_READY      -> push(1 si queda entrada, 0 si EOF; espera a que
  *                       haya algo que leer)
@@ -199,7 +201,9 @@ extern "C" {
  *                        fecha_de(texto), 50 fecha_local([dias]): ver
  *                        vm_native_memory_source;
  *                        51 proceso(cmd, args, permiso, tiempo
- *                        [, descripcion]): ver vm_native_tool)
+ *                        [, descripcion]): ver vm_native_tool;
+ *                        52 a_json(valor), 53 de_json(texto): ver
+ *                        vm_native_json)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)
@@ -302,7 +306,8 @@ typedef enum {
     VM_INPUT_TEXT,
     VM_INPUT_READY,
     VM_MEM_RECALL_TEXT,
-    VM_MEM_RECALL_SIMILAR
+    VM_MEM_RECALL_SIMILAR,
+    VM_PUSH_NULL
 } VmOpcode;
 
 typedef struct {

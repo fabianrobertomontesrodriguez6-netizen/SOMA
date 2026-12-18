@@ -49,7 +49,7 @@ PulseAudio):
 ```sh
 make deb                                      # -> dist/soma_*_amd64.deb
 sudo apt install ./dist/soma_*_amd64.deb
-soma --version                                # -> soma 0.7.0 (la de VERSION)
+soma --version                                # -> soma 0.8.0 (la de VERSION)
 soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
 ```
 
@@ -572,6 +572,27 @@ recuerdo más relacionado. Con una base de datos recuerda entre ejecuciones:
 python3 -m src.soma vmrun examples/vm_dialogo_demo.soma memoria.db
 ```
 
+### `nulo`
+
+`nulo` es «ningún valor»: sirve para decir que algo no está, distinto de `0` o `""`.
+
+```soma
+fn busca(d, clave, si_no = nulo) {
+    si contiene(d, clave) { retorna d[clave] }
+    retorna si_no
+}
+x = busca({"a": 1}, "b")
+si x == nulo { imprimir("no está") }
+imprimir(x, [1, nulo])          # nulo y [1, nulo]
+```
+
+- En una condición es falso; solo es igual a sí mismo (`nulo == 0` es falso).
+- Puede ir en listas, en diccionarios (como valor) y como valor por defecto de un
+  parámetro. `texto(nulo)` es `"nulo"` y `es_numero(nulo)`, 0.
+- Operar con él es un error que lo dice: sumarlo, ordenarlo con `<`, usarlo de clave,
+  pasarlo donde se espera un número o un texto (`se esperaba un numero y se recibio nulo`).
+- En el ensamblador, `PUSH_NULL`.
+
 ### Listas y diccionarios
 
 ```soma
@@ -621,6 +642,43 @@ imprimir(veces)                # {"el": 2, "gato": 1, "y": 1, "perro": 1}
   solo, aunque se contenga a sí mismo.
 
 `examples/vm_listas_demo.soma` mide así la respuesta de una neurona a varias corrientes.
+
+
+#### Acceso con punto
+
+`x.campo` es lo mismo que `x["campo"]`, para diccionarios con claves de texto, y se puede
+encadenar y asignar:
+
+```soma
+p = {"nombre": "Ana", "pos": {"x": 1}}
+imprimir(p.nombre, p.pos.x)     # Ana y 1
+p.pos.x = p.pos.x + 10
+p.edad = 30                     # añade la clave, como p["edad"] = 30
+```
+
+Tras el punto va un nombre (también uno como `dt` o `s`); para claves con espacios o
+números, los corchetes.
+
+#### Listas y diccionarios en la memoria: JSON
+
+La memoria guarda textos. `a_json(valor)` escribe cualquier valor como texto JSON y
+`de_json(texto)` lo vuelve a leer, así que una lista o un diccionario se recuerda y se
+recupera:
+
+```soma
+ficha = {"nombre": "Ana", "gustos": ["té", "música"], "edad": nulo}
+recordar "ficha Ana " + a_json(ficha)
+...
+f = de_json(trozo(recuperar_texto("ficha Ana "), 10))
+imprimir(f["gustos"][0])        # té
+```
+
+- Números (sin perder precisión), textos, listas, diccionarios y `nulo` (`null`) van y
+  vuelven iguales. Al leer, `true`/`false` son 1/0.
+- JSON solo tiene claves de texto: una clave numérica se escribe como texto y al leer es
+  un texto (`{7: "a"}` vuelve como `{"7": "a"}`), igual que en Python.
+- Es un error escribir un número infinito o una lista que se contiene a sí misma, y leer
+  un JSON mal formado (el error dice en qué posición).
 
 ### Conexiones y recompensa
 
@@ -1004,7 +1062,7 @@ imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))   # buenos di
 
 - **Dónde se busca**: junto al programa que lo importa y, si no está, en la carpeta `lib/`
   de Soma (en el paquete, `/usr/lib/soma/lib`).
-- **Un solo espacio de nombres**: las funciones y las variables globales del módulo son las
+- **Un solo espacio de nombres** (sin `como`): las funciones y las variables globales del módulo son las
   del programa, como si su código estuviera escrito en el lugar del `import`. Dos
   funciones con el mismo nombre son un error. Las sentencias sueltas del módulo (por
   ejemplo, crear sus diccionarios) se ejecutan en ese punto.
@@ -1015,8 +1073,23 @@ imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))   # buenos di
   con `crear_neurona` (por eso `aprende` pide una neurona declarada antes del `import`).
 - **Errores**: dicen el fichero, `Sintaxis error aprende.soma l12:c5: ...` o
   `error VM calc.soma l2:c29: division por cero`.
-- `import nombre como alias` (de la gramática de la tesis) aún no existe: necesita el acceso
-  con punto.
+- **`import nombre como alias`**: el módulo tiene su propio espacio de nombres. Sus
+  funciones y variables globales se usan como `alias.nombre`, así que no chocan con las
+  del programa ni con las de otro módulo:
+
+  ```soma
+  import aprende como ap
+  import persona como yo
+  yo.ser({"nombre": "Ada"})
+  sec = ap.secuencia_de("hola")
+  ap.ensenar(sec, ["buenos", "dias", ap.FIN])
+  ```
+
+  Dentro del módulo, sus nombres se escriben sin prefijo. Importar el mismo módulo con dos
+  alias da dos copias con su propio estado (`import contador como a` y `como b`). Desde
+  fuera no se puede asignar a `alias.x`; el alias no puede ser el nombre de otra cosa del
+  programa. Un módulo importado con `como` dentro de otro también usa su alias tal cual
+  (`b.f`), sin anidar prefijos.
 
 Módulos que trae Soma en `lib/`:
 
@@ -1278,7 +1351,7 @@ en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
 
 | Grupo | Opcodes |
 |---|---|
-| Pila y aritmética | `PUSH_CONST`, `PUSH_TEXT`, `POP`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`, `POW`, `DUP`, `SWAP` |
+| Pila y aritmética | `PUSH_CONST`, `PUSH_TEXT`, `PUSH_NULL`, `POP`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`, `POW`, `DUP`, `SWAP` |
 | Comparación y lógica | `EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `AND`, `OR`, `NOT` |
 | Control | `JUMP`, `JUMP_IF_FALSE`, `CALL`, `RETURN`, `LOOP`, `BREAK`, `HALT` |
 | Neuronas y red | `NEW_NEURON`, `NEW_NEURON_PARAMS`, `NEW_NEURON_IZH`, `NEW_NEURON_ADEX`, `NEW_NEURON_HH`, `NEW_NEURON_MULTI2`, `EXCITE`, `ACT`, `TICK`, `SPIKES`, `VOLTAGE`, `RECORD_TICK`, `SET_DT`, `READ_LAYER`, `SET_PARAM` |
@@ -1411,10 +1484,9 @@ Declaradas y verificadas en el repo:
 - El **REPL** no está implementado (`soma repl` lo dice y termina con error).
 - El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
-- Cuerpo: no hay `nulo` ni acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
+- Cuerpo: la memoria guarda textos (listas y diccionarios, con `a_json`/`de_json`). Las
   funciones no reasignan globales, y las del lenguaje solo admiten argumentos por
-  posición. `import` no admite
-  `como alias`, y un módulo no tiene espacio de nombres propio.
+  posición.
 - El asistente entiende lo que se le ha enseñado y lo que comparte palabras o sinónimos con
   eso; con pocas lecciones contesta lo único que sabe a cualquier frase. Planifica pasos
   que se le enseñan, deduce combinaciones verbo-objeto y comprueba cada paso con lo

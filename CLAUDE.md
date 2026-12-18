@@ -178,17 +178,15 @@ partir de la Fase 3»): fiarse del código y de esa guía.
 
 ## Hoja de ruta (acordada con Fabian el 2026-12-18)
 
-Ola EN CURSO: **que aprender escale + dormir** (rama `escalar-aprendizaje`;
-el punto 3 se adelantó a petición de Fabian, ver «Aprender a escala y dormir»).
+Hecho y publicado: escala + dormir (v0.7.0). Ola EN CURSO: **huecos del
+lenguaje** (rama `huecos-lenguaje`, ver «Huecos del lenguaje»).
 Después, en este orden, sin saltárselas:
 
 3. ~~Consolidación «como al dormir»~~: hecha en esta ola (`dormir()`). Queda:
    que la consolidación refuerce también lo útil por uso (hoy repasa todo
    igual) y periodos de sueño automáticos (siesta tras N lecciones).
-4. **Huecos del lenguaje**: `nulo`; acceso con punto (`x.campo`); `import …
-   como alias` (necesita el punto); guardar listas/diccionarios en la memoria
-   (hoy `lib/aprende` los pasa a texto en `apuntar`); `quitar` de un diccionario
-   grande es O(n).
+4. ~~Huecos del lenguaje~~: hechos en esta ola. Queda: pasar `apuntar` de
+   `lib/aprende` a JSON (hoy formato propio; compatibilidad con apuntes viejos).
 5. **Más adelante**: inventar pasos de plan con formas nunca vistas (hoy solo
    combina moldes enseñados); periodos críticos y eliminar neuronas al crecer;
    un modelo semántico propio aprendido por la red, en Soma (hoy léxico de
@@ -196,6 +194,28 @@ Después, en este orden, sin saltárselas:
 
 Pendiente de Fabian: probar el asistente y la voz con el micrófono externo
 (v0.6.0 instalada desde la release).
+
+## Huecos del lenguaje (rama `huecos-lenguaje`, 2026-12-18)
+
+- `nulo`: etiqueta NaN `VM_NULL_TAG` (0x7FFE), opcode `PUSH_NULL`. Falso;
+  `vm_key_equal`/`vm_compare` solo lo igualan a sí mismo; `vm_pop`/`vm_pop_text`
+  lo rechazan con «se recibio nulo»; no vale de clave. Admitido como defecto de
+  parámetro. `TestNulo`.
+- `a_json`/`de_json` (nativas 52/53, `vm_native_json`): números exactos (el
+  texto más corto que vuelve al mismo double), claves numéricas → texto (como
+  Python), `\uXXXX` con pares sustitutos. Crear textos mueve `vm->texts`: el
+  lector guarda valores, no punteros a VmText. `TestJson`.
+- Punto: `x.campo` ≡ `x["campo"]` en `_parse_primary` (el `.` llega como
+  UNKNOWN; el campo puede ser IDENT/KEYWORD/UNIT); `x.campo = v` por
+  `_parse_index_assignment`; `_local_names` ignora lo que va tras un punto.
+  `TestDotAccess`.
+- `import m como a`: `_own_names` (fn, asignaciones y `para` del nivel
+  superior) se guardan como «a.nombre» (`Parser._g`); fuera, `a.f()`/`a.x` por
+  `_parse_alias_member`. Clave de «ya importado» = «m como a»: dos alias, dos
+  copias. Sin prefijos anidados. `TestImport`.
+- `quitar` de diccionario: `vm_dict_unindex` (borrado con desplazamiento del
+  sondeo lineal + bajar posiciones) en vez de rehacer el índice: 20 000 claves
+  7.3 s → 1.9 s. Test aleatorio contra dict de Python.
 
 ## Aprender a escala y dormir (rama `escalar-aprendizaje`, 2026-12-18)
 

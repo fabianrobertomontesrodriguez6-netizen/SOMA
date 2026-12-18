@@ -10,6 +10,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import json
 import tempfile
 import unittest
 import unittest.mock
@@ -1592,8 +1593,122 @@ imprimir(recuperar_texto("abc"), t)""", ["abc", "ab"], db=True)
 
 
 
+class TestNulo(TestTextBase):
+    """nulo: ningun valor (PUSH_NULL)."""
+
+    def test_semantics(self):
+        self.assertOutput("""
+fn busca(d, k, si_no = nulo) {
+    si contiene(d, k) { retorna d[k] }
+    retorna si_no
+}
+x = busca({"a": 1}, "b")
+imprimir(x, x == nulo, x != nulo, nulo == 0, nulo == "", texto(nulo))
+imprimir(es_numero(nulo), no x, [1, nulo], {"k": nulo}, busca({"a": 1}, "a"))
+si x { imprimir("verdad") } sino { imprimir("falso") }
+imprimir([nulo] == [nulo], [nulo] == [0])
+""", ["nulo", "1", "0", "0", "0", "nulo", "0", "1", "[1, nulo]",
+      '{"k": nulo}', "1", "falso", "1", "0"])
+
+    def test_errors(self):
+        for body, message in {
+            "x = nulo + 1": "se esperaba un numero y se recibio nulo",
+            'x = "a" + nulo': "no se puede sumar nulo",
+            "x = nulo < 1": "no se puede ordenar nulo",
+            "x = {nulo: 1}": "nulo no puede ser una clave",
+            "x = longitud(nulo)": "se esperaba un texto y se recibio nulo",
+            "x = numero(nulo)": "nulo no es un numero",
+            "recordar nulo": "se esperaba un texto y se recibio nulo",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
+        self.assertRejected("nulo = 3", "nulo")
+
+
+class TestDotAccess(TestTextBase):
+    """x.campo es x["campo"] (diccionarios)."""
+
+    def test_read_write_and_nesting(self):
+        self.assertOutput("""
+p = {"nombre": "Ana", "pos": {"x": 1, "dt": 2}, "lista": [{"s": 5}]}
+imprimir(p.nombre, p.pos.x, p.pos.dt, p.lista[0].s, p["pos"].x)
+p.edad = 30
+p.pos.x = p.pos.x + 10
+imprimir(p.edad, p.pos.x)
+fn mueve(q) {
+    q.pos.dt = 9
+    total = q.pos.x + q.pos.dt
+    retorna total
+}
+imprimir(mueve(p), p.pos.dt)
+""", ["Ana", "1", "2", "5", "1", "30", "11", "20", "9"])
+
+    def test_errors(self):
+        self.assertFails("p = {}\nx = p.nada", "clave no encontrada")
+        self.assertRejected("p = {}\nx = p.", "nombre de campo tras '.'")
+        self.assertRejected("p = {}\nx = p.3", "nombre de campo tras '.'")
+
+
+class TestJson(TestTextBase):
+    """a_json / de_json: listas y diccionarios como texto (y en la memoria)."""
+
+    def test_round_trip_and_memory(self):
+        self.assertOutput(r"""
+x = {"nombre": "Ada", "pi": 3.141592653589793, "gustos": ["té", "a\nb"], "nada": nulo, 7: "siete", "sub": {"a": [1, [2, {}]]}}
+j = a_json(x)
+imprimir(j)
+z = de_json(j)
+imprimir(z["pi"] == x["pi"], z["7"], z["sub"]["a"][1][0], z["nada"] == nulo, z["gustos"] == x["gustos"])
+imprimir(de_json(" [1, -2.5e3, true, false, null, \"\\u00e9\\ud83d\\ude00\"] "))
+recordar "ficha " + a_json({"k": [1, 2]})
+imprimir(de_json(trozo(recuperar_texto("ficha "), 6))["k"])
+""", ['{"nombre": "Ada", "pi": 3.141592653589793, "gustos": ["té", "a\\nb"], '
+      '"nada": null, "7": "siete", "sub": {"a": [1, [2, {}]]}}',
+      "1", "siete", "2", "1", "1", '[1, -2500, 1, 0, nulo, "é😀"]', "[1, 2]"],
+            db=True)
+        # El JSON que escribe lo lee Python tal cual.
+        r = self.run_body('imprimir(a_json({"a": [1.5, nulo, "x\ty"]}))')
+        self.assertEqual(json.loads(r.stdout), {"a": [1.5, None, "x\ty"]})
+
+    def test_errors(self):
+        for body, message in {
+            'x = de_json("[1, 2")': "se esperaba ',' o ']' en la posicion 5",
+            'x = de_json("{1: 2}")': "se esperaba una clave",
+            'x = de_json("[1] x")': "sobra texto",
+            'x = de_json("[tru]")': "valor no valido",
+            "x = de_json(3)": "se esperaba un texto",
+            "l = [1]\nagregar(l, l)\nx = a_json(l)": "se contienen a si mismas",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
+
+
 class TestCollections(TestTextBase):
     """Listas y diccionarios (via VM)."""
+
+    def test_dict_remove_keeps_index_and_order(self):
+        """quitar no rehace el indice hash (vm_dict_unindex): miles de altas
+        y bajas mezcladas, comparadas con un dict de Python."""
+        import random
+        r = random.Random(5)
+        ref, lines = {}, ["d = {}"]
+        for _ in range(3000):
+            k = r.choice(["k" + str(r.randrange(400)), r.randrange(400)])
+            if k in ref and r.random() < 0.5:
+                del ref[k]
+                lines.append(f"quitar(d, {k!r})".replace("'", '"'))
+            else:
+                ref[k] = r.randrange(1000)
+                lines.append(f"d[{k!r}] = {ref[k]}".replace("'", '"'))
+        lines.append("para k en d { imprimir(k, d[k]) }")
+        lines.append('imprimir(contiene(d, "no esta"), longitud(d))')
+        r = self.run_body("\n".join(lines))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        want = []
+        for k, v in ref.items():
+            want += [str(k), str(v)]
+        want += ["0", str(len(ref))]
+        self.assertEqual(r.stdout.split("\n")[:-1], want)
 
     def test_literals_and_printing(self):
         self.assertOutput(r"""
@@ -2850,12 +2965,56 @@ imprimir("cargando")
                 "import conneu": "neuron: solo en el programa principal",
                 "import conper": "conper.soma l1:c1: persona { } ya no es "
                                  "parte del lenguaje",
-                "import calc como c": "import ... como: aun no",
+                "import calc como c\nx = c": "c es un modulo: usa c.nombre",
+                "import calc como c\nc = 1": "c es un modulo",
+                "import calc como c\nx = c.nada": "no tiene la variable nada",
+                "import calc como c\nx = c.otra(1)": "funcion desconocida: c.otra",
+                "import calc como c\nx = divide(1, 2)":
+                    "funcion desconocida: divide",
+                "x = 1\nimport calc como x": "x ya es un nombre del programa",
             }.items():
                 with self.subTest(main=main):
                     r = self._program(tmp, files, main + "\n")
                     self.assertEqual(r.returncode, 1, r.stdout)
                     self.assertIn(message, r.stderr)
+
+    def test_import_como_has_its_own_namespace(self):
+        """import m como a: los nombres de m son a.nombre; dos alias son dos
+        copias con su propio estado; el programa puede repetir sus nombres."""
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            r = self._program(tmp, {"contador": """
+cuenta = {"n": 0}
+PASO = 1
+fn sube(k = 1) {
+    cuenta.n = cuenta.n + k
+    retorna doble(cuenta.n)
+}
+fn doble(x) { retorna 2 * x }
+para i en rango(2) { sube() }
+"""}, """import contador como a
+import contador como b
+fn doble(x) { retorna 100 * x }
+a.sube(5)
+imprimir(a.cuenta.n, b.cuenta.n, a.PASO, doble(1), a.doble(3))
+imprimir(b.sube())
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(),
+                         ["7", "2", "1", "100", "6", "6"])
+
+    def test_library_with_alias(self):
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            r = self._program(tmp, {}, """
+import aprende como ap
+import persona como yo
+yo.ser({"nombre": "Ada"})
+aprender_con_recompensa(200)
+sec = ap.secuencia_de("hola")
+ap.ensenar(sec, ["buenos", "dias", ap.FIN])
+imprimir(unir(ap.responder(sec)[0], " "), yo.persona("nombre"))
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "buenos dias\nAda\n")
 
     def test_library_from_lib(self):
         # lib/aprende.soma se encuentra aunque el programa este en otro sitio.
