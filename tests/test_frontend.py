@@ -1592,6 +1592,38 @@ imprimir(recuperar_texto("abc"), t)""", ["abc", "ab"], db=True)
 
 
 
+class TestNulo(TestTextBase):
+    """nulo: ningun valor (PUSH_NULL)."""
+
+    def test_semantics(self):
+        self.assertOutput("""
+fn busca(d, k, si_no = nulo) {
+    si contiene(d, k) { retorna d[k] }
+    retorna si_no
+}
+x = busca({"a": 1}, "b")
+imprimir(x, x == nulo, x != nulo, nulo == 0, nulo == "", texto(nulo))
+imprimir(es_numero(nulo), no x, [1, nulo], {"k": nulo}, busca({"a": 1}, "a"))
+si x { imprimir("verdad") } sino { imprimir("falso") }
+imprimir([nulo] == [nulo], [nulo] == [0])
+""", ["nulo", "1", "0", "0", "0", "nulo", "0", "1", "[1, nulo]",
+      '{"k": nulo}', "1", "falso", "1", "0"])
+
+    def test_errors(self):
+        for body, message in {
+            "x = nulo + 1": "se esperaba un numero y se recibio nulo",
+            'x = "a" + nulo': "no se puede sumar nulo",
+            "x = nulo < 1": "no se puede ordenar nulo",
+            "x = {nulo: 1}": "nulo no puede ser una clave",
+            "x = longitud(nulo)": "se esperaba un texto y se recibio nulo",
+            "x = numero(nulo)": "nulo no es un numero",
+            "recordar nulo": "se esperaba un texto y se recibio nulo",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
+        self.assertRejected("nulo = 3", "nulo")
+
+
 class TestCollections(TestTextBase):
     """Listas y diccionarios (via VM)."""
 

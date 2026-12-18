@@ -1868,6 +1868,9 @@ const char *vm_error_file(const Vm *vm)
  * falla con un mensaje claro. Las que aceptan ambos usan vm_pop_value. */
 #define VM_TEXT_TAG 0x7FFCULL
 #define VM_COLL_TAG 0x7FFDULL
+/* nulo: «ningun valor». Es falso en una condicion, solo es igual a si mismo
+ * y operar con el (sumar, ordenar, usarlo de clave) es un error. */
+#define VM_NULL_TAG 0x7FFEULL
 
 static unsigned long long vm_tag(double value)
 {
@@ -1884,6 +1887,19 @@ static int vm_is_text(double value)
 static int vm_is_collection(double value)
 {
     return vm_tag(value) == VM_COLL_TAG;
+}
+
+static int vm_is_null(double value)
+{
+    return vm_tag(value) == VM_NULL_TAG;
+}
+
+static double vm_null(void)
+{
+    unsigned long long bits = VM_NULL_TAG << 48;
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
 }
 
 static double vm_tagged(unsigned long long tag, size_t index)
@@ -1925,8 +1941,8 @@ static int vm_push_value(Vm *vm, double value)
 
 static int vm_push(Vm *vm, double value)
 {
-    return vm_push_value(vm, vm_is_text(value) || vm_is_collection(value)
-                                 ? (double)NAN : value);
+    return vm_push_value(vm, vm_is_text(value) || vm_is_collection(value) ||
+                                 vm_is_null(value) ? (double)NAN : value);
 }
 
 static int vm_pop_value(Vm *vm, double *out)
@@ -1948,6 +1964,9 @@ static int vm_pop(Vm *vm, double *out)
         return vm_fail(vm, "se esperaba un numero y se recibio una lista o "
                            "un diccionario");
     }
+    if (vm_is_null(*out)) {
+        return vm_fail(vm, "se esperaba un numero y se recibio nulo");
+    }
     return 0;
 }
 
@@ -1957,6 +1976,9 @@ static int vm_pop_text(Vm *vm, const char **out, size_t *out_len)
     double value;
     if (vm_pop_value(vm, &value) != 0) return -1;
     if (!vm_is_text(value)) {
+        if (vm_is_null(value)) {
+            return vm_fail(vm, "se esperaba un texto y se recibio nulo");
+        }
         return vm_fail(vm, vm_is_collection(value)
             ? "se esperaba un texto y se recibio una lista o un diccionario"
             : "se esperaba un texto y se recibio un numero");
@@ -1979,6 +2001,8 @@ static int vm_pop_truth(Vm *vm, int *out)
     } else if (vm_is_collection(value)) {
         const VmCollection *coll = vm_collection_of(vm, value);
         *out = (coll != NULL && coll->len > 0);
+    } else if (vm_is_null(value)) {
+        *out = 0;
     } else {
         *out = (value != 0.0);
     }
@@ -4947,6 +4971,7 @@ static VmCollection *vm_new_collection(Vm *vm, int is_dict, size_t reserve,
 
 static int vm_key_valid(Vm *vm, double key)
 {
+    if (vm_is_null(key)) return vm_fail(vm, "nulo no puede ser una clave");
     if (vm_is_collection(key) || (!vm_is_text(key) && isnan(key))) {
         return vm_fail(vm, "una clave debe ser un numero o un texto");
     }
@@ -4955,6 +4980,7 @@ static int vm_key_valid(Vm *vm, double key)
 
 static int vm_key_equal(const Vm *vm, double a, double b)
 {
+    if (vm_is_null(a) || vm_is_null(b)) return vm_is_null(a) && vm_is_null(b);
     if (vm_is_text(a) != vm_is_text(b)) return 0;
     if (!vm_is_text(a)) return a == b;
     const VmText *ta = vm_text_of(vm, a);
@@ -5204,6 +5230,8 @@ static void vm_buffer_value(const Vm *vm, VmBuffer *b, double value, int depth)
     const VmCollection *coll = vm_collection_of(vm, value);
     if (text != NULL) {
         vm_buffer_quoted(b, text->data);
+    } else if (vm_is_null(value)) {
+        vm_buffer_add(b, "nulo", 4);
     } else if (coll == NULL) {
         char num[64];
         vm_format_number(value, num);
@@ -5241,6 +5269,9 @@ static char *vm_collection_text(Vm *vm, double value, size_t *len)
 /* ADD con algun texto: une los dos del tope. */
 static int vm_concat(Vm *vm)
 {
+    if (vm_is_null(vm->stack[vm->sp - 1]) || vm_is_null(vm->stack[vm->sp - 2])) {
+        return vm_fail(vm, "no se puede sumar nulo");
+    }
     if (!vm_is_text(vm->stack[vm->sp - 1]) ||
         !vm_is_text(vm->stack[vm->sp - 2])) {
         return vm_fail(vm, "no se puede sumar un texto y un numero "
@@ -5271,6 +5302,14 @@ static int vm_compare(Vm *vm, int op, double *out)
     if (vm_pop_value(vm, &vb) != 0 || vm_pop_value(vm, &va) != 0) return -1;
     double x = va;
     double y = vb;
+    if (vm_is_null(va) || vm_is_null(vb)) {
+        if (op != VM_EQ && op != VM_NE) {
+            return vm_fail(vm, "no se puede ordenar nulo con < o >");
+        }
+        int same = vm_is_null(va) && vm_is_null(vb);
+        *out = (same == (op == VM_EQ)) ? 1.0 : 0.0;
+        return 0;
+    }
     if (vm_is_collection(va) || vm_is_collection(vb)) {
         if (op != VM_EQ && op != VM_NE) {
             return vm_fail(vm, "no se puede ordenar una lista o un "
@@ -6972,6 +7011,11 @@ static int vm_native_text(Vm *vm, long fn, long argc)
     if (fn <= 10) { /* texto, numero y es_numero aceptan ambos tipos */
         double value;
         if (vm_pop_value(vm, &value) != 0) return -1;
+        if (vm_is_null(value)) {
+            if (fn == 8) return vm_push_text(vm, "nulo", 4);
+            if (fn == 10) return vm_push(vm, 0.0);
+            return vm_fail(vm, "nulo no es un numero");
+        }
         if (!vm_is_text(value)) {
             if (fn == 9) return vm_push(vm, value);
             if (fn == 10) return vm_push(vm, 1.0);
@@ -7085,6 +7129,9 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             break;
         case VM_POP:
             if (vm_pop_value(vm, &a) != 0) return -1;
+            break;
+        case VM_PUSH_NULL:
+            if (vm_push_value(vm, vm_null()) != 0) return -1;
             break;
         case VM_PUSH_TEXT:
             if (in->text == NULL) return vm_fail(vm, "PUSH_TEXT sin texto");
@@ -7214,6 +7261,8 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 if (written == NULL) return -1;
                 printf("%s\n", written);
                 free(written);
+            } else if (vm_is_null(a)) {
+                printf("nulo\n");
             } else {
                 printf("%g\n", a);
             }
@@ -8425,6 +8474,7 @@ static const struct { const char *name; int op; } VM_OPS[] = {
     {"PUSH_CONST", VM_PUSH_CONST},
     {"POP", VM_POP},
     {"PUSH_TEXT", VM_PUSH_TEXT},
+    {"PUSH_NULL", VM_PUSH_NULL},
     {"INPUT_TEXT", VM_INPUT_TEXT},
     {"INPUT_READY", VM_INPUT_READY},
     {"MEM_RECALL_TEXT", VM_MEM_RECALL_TEXT},

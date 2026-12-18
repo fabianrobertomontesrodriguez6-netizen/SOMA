@@ -25,6 +25,8 @@ extern "C" {
  *
  * Semántica de la pila (los ops consumen desde el tope):
  *   PUSH_TEXT "txt"  -> push(texto); admite \n \t \r \" \\
+ *   PUSH_NULL        -> push(nulo): ningun valor; falso, solo igual a si
+ *                       mismo; operar con el es error
  *   INPUT_TEXT       -> push(linea de stdin como texto; EOF: error)
  *   INPUT_READY      -> push(1 si queda entrada, 0 si EOF; espera a que
  *                       haya algo que leer)
@@ -302,7 +304,8 @@ typedef enum {
     VM_INPUT_TEXT,
     VM_INPUT_READY,
     VM_MEM_RECALL_TEXT,
-    VM_MEM_RECALL_SIMILAR
+    VM_MEM_RECALL_SIMILAR,
+    VM_PUSH_NULL
 } VmOpcode;
 
 typedef struct {

@@ -407,6 +407,9 @@ def _emit_expr_code(lines, expr):
     if expr.op == "texto":
         lines.append(f"PUSH_TEXT {_text_operand(expr.text)}")
         return
+    if expr.op == "nulo":
+        lines.append("PUSH_NULL")
+        return
     if expr.op == "llamada" and expr.name in _RECALLS:
         arg = expr.args[0]
         constant = isinstance(arg, Expr) and arg.op == "texto"

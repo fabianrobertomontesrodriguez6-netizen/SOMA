@@ -572,6 +572,27 @@ recuerdo más relacionado. Con una base de datos recuerda entre ejecuciones:
 python3 -m src.soma vmrun examples/vm_dialogo_demo.soma memoria.db
 ```
 
+### `nulo`
+
+`nulo` es «ningún valor»: sirve para decir que algo no está, distinto de `0` o `""`.
+
+```soma
+fn busca(d, clave, si_no = nulo) {
+    si contiene(d, clave) { retorna d[clave] }
+    retorna si_no
+}
+x = busca({"a": 1}, "b")
+si x == nulo { imprimir("no está") }
+imprimir(x, [1, nulo])          # nulo y [1, nulo]
+```
+
+- En una condición es falso; solo es igual a sí mismo (`nulo == 0` es falso).
+- Puede ir en listas, en diccionarios (como valor) y como valor por defecto de un
+  parámetro. `texto(nulo)` es `"nulo"` y `es_numero(nulo)`, 0.
+- Operar con él es un error que lo dice: sumarlo, ordenarlo con `<`, usarlo de clave,
+  pasarlo donde se espera un número o un texto (`se esperaba un numero y se recibio nulo`).
+- En el ensamblador, `PUSH_NULL`.
+
 ### Listas y diccionarios
 
 ```soma
@@ -1278,7 +1299,7 @@ en [`src/runtime/vm.h`](../src/runtime/vm.h); grupos principales:
 
 | Grupo | Opcodes |
 |---|---|
-| Pila y aritmética | `PUSH_CONST`, `PUSH_TEXT`, `POP`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`, `POW`, `DUP`, `SWAP` |
+| Pila y aritmética | `PUSH_CONST`, `PUSH_TEXT`, `PUSH_NULL`, `POP`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`, `POW`, `DUP`, `SWAP` |
 | Comparación y lógica | `EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `AND`, `OR`, `NOT` |
 | Control | `JUMP`, `JUMP_IF_FALSE`, `CALL`, `RETURN`, `LOOP`, `BREAK`, `HALT` |
 | Neuronas y red | `NEW_NEURON`, `NEW_NEURON_PARAMS`, `NEW_NEURON_IZH`, `NEW_NEURON_ADEX`, `NEW_NEURON_HH`, `NEW_NEURON_MULTI2`, `EXCITE`, `ACT`, `TICK`, `SPIKES`, `VOLTAGE`, `RECORD_TICK`, `SET_DT`, `READ_LAYER`, `SET_PARAM` |
@@ -1411,7 +1432,7 @@ Declaradas y verificadas en el repo:
 - El **REPL** no está implementado (`soma repl` lo dice y termina con error).
 - El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
-- Cuerpo: no hay `nulo` ni acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
+- Cuerpo: no hay acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
   funciones no reasignan globales, y las del lenguaje solo admiten argumentos por
   posición. `import` no admite
   `como alias`, y un módulo no tiene espacio de nombres propio.

@@ -787,6 +787,8 @@ class Parser:
         name = tok.value
         if name in ("verdadero", "falso"):
             return 1.0 if name == "verdadero" else 0.0
+        if name == "nulo":
+            return Expr("nulo", pos=(tok.line, tok.column))
         nxt = self._peek()
         if nxt is not None and nxt.type == "LPAREN":
             return self._parse_call(tok)
@@ -981,7 +983,8 @@ class Parser:
             at = self._peek() or tok
             default = self._parse_expr()
             if not (isinstance(default, float)
-                    or (isinstance(default, Expr) and default.op == "texto")):
+                    or (isinstance(default, Expr)
+                        and default.op in ("texto", "nulo"))):
                 raise SyntaxError(
                     f"el valor por defecto de {name} debe ser una constante",
                     at.line, at.column)
