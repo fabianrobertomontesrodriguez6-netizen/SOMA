@@ -45,7 +45,7 @@ mientras seguir y hay_entrada() {
     } sino si limpiar(frase) {
         secuencia = secuencia_de(frase)
         ultima = entradas_de(secuencia)
-        dicho = leer_respuesta(activar(ultima, []))
+        dicho = responder(secuencia)[0]
         si dicho { imprimir(unir(dicho, " ")) } sino {
             imprimir("No se que decir. Enseñame con no: ...")
         }

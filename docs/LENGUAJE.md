@@ -961,7 +961,7 @@ Módulos que trae Soma en `lib/`:
 
 | Módulo | Qué da |
 |---|---|
-| `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `apuntar`/`leer_apunte`, `limpiar`, `FIN`, y para planes `PASO`, `pasos` y `conoce` (ver «Un diálogo que aprende» y «El asistente») |
+| `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `apuntar`/`leer_apunte`, `limpiar`, `FIN`, `responder` (la respuesta comprobada), y para planes `PASO`, `pasos` y `conoce` (ver «Un diálogo que aprende» y «El asistente») |
 
 ### El asistente
 
@@ -1023,6 +1023,53 @@ azar 6 %), frente a 9 % con la posición contada desde el principio de la respue
 falla es casi siempre el último paso cuando en ese sitio unos verbos ponen el objeto
 («seca X», «dame X») y otros una palabra fija («sirve la taza», «cierra»): esa
 interacción verbo×objeto no la deduce. Las respuestas sin `;` no cambian.
+
+**Buscar el plan y comprobar cada paso** (`responder` en `lib/aprende`). Lo de arriba
+dice, en cada posición, la palabra que más dispara; para una meta nueva a veces un paso
+sale mal («lava arroz» → `... ; seca leche`). Por eso, antes de responder, el programa
+comprueba cada paso **con lo que la red aprendió**, sin reglas escritas a mano:
+
+1. *Qué impulsa cada palabra.* Para cada neurona de respuesta se mira qué entrada tiene
+   más peso hacia ella (`conexion` y `peso`). Tras unas lecciones, a «red» la impulsa
+   «rojo», a «seca» la impulsa «lava» y a «leche», «leche». Si varias empatan (una sola
+   lección no deja saber cuál fue), cuentan todas.
+2. *Moldes.* Cada paso enseñado se guarda como molde: sus palabras y, para cada una, de
+   qué sitio de su frase venía lo que la impulsaba. En `seca leche` (tras «lava leche»),
+   «seca» viene del 1.º sitio y «leche» del 2.º, y además «leche» es una copia de la frase.
+   Una palabra que no impulsa nada de su frase («;», «el» en algunos casos) es fija.
+3. *Un paso vale* si sigue algún molde: las palabras fijas iguales; en cada sitio con
+   impulso, una palabra a la que impulse la palabra de ese mismo sitio de la frase de
+   ahora («red cat» para «gato rojo»: a «cat» la impulsa «gato»); y donde el molde copiaba,
+   la palabra de ahora copiada (aunque la red aún no tenga neurona para «arroz» después de
+   «seca»).
+4. Si todo lo más votado vale, se dice tal cual (`responder` devuelve `[respuesta,
+   verdadero]`). Si algún paso no vale, **busca** el plan paso a paso: cada molde,
+   rellenado con las palabras que valen y más votos tienen, es un paso posible, y gana el
+   de más votos en media (contando los del final del paso: `;` o FIN). Una copia sin
+   neurona cuenta con los votos de la palabra del molde: la red vota «aquí va el objeto».
+   Si no encuentra nada, devuelve lo más votado y `falso`: el programa sabe que no está
+   comprobado.
+
+Así la red propone y lo aprendido comprueba; nada se inventa fuera de lo que la red vota.
+Medido con `bench_planes.py` (semillas nuevas 200–211): nunca vistos **RES4** frente a
+**BASE4** sin comprobar; 6×6 (semillas 200–203): **RES6** frente a **BASE6**. Lo de
+siempre no empeora: combinaciones (`bench_dialogo_combina.py`) **RESC** frente a **BASEC** y
+orden (`bench_dialogo_orden.py`) **RESO** frente a **BASEO**.
+
+El asistente, además, **comprueba que cada paso salió bien antes del siguiente**: si una
+acción falla (una herramienta que no responde, o una `!x` que no sabe hacer), lo dice y
+para el plan, porque los pasos de después suelen depender de él:
+
+```
+despega
+No se que decir. Enseñame con no: y la respuesta.
+no: saluda ; !vuela ; aterriza
+Entendido.
+despega
+saluda
+(no se hacer vuela)
+No he podido con «!vuela»: paro aqui.
+```
 
 ### Funciones
 
@@ -1288,8 +1335,9 @@ Declaradas y verificadas en el repo:
   `como alias`, y un módulo no tiene espacio de nombres propio.
 - El asistente entiende lo que se le ha enseñado y lo que comparte palabras o sinónimos con
   eso; con pocas lecciones contesta lo único que sabe a cualquier frase. Planifica pasos
-  que se le enseñan (y deduce combinaciones verbo-objeto), pero no busca un plan para una
-  meta nueva ni comprueba si un paso salió bien antes del siguiente.
+  que se le enseñan, deduce combinaciones verbo-objeto y comprueba cada paso con lo
+  aprendido (y que salió bien antes del siguiente); pero solo arma planes con pasos que
+  tienen la forma de alguno enseñado: no inventa un paso de una forma que nunca vio.
 - `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
 - Memoria: la búsqueda vectorial indexada existe (sqlite-vec, `extensions/vec0.so`, si
   carga), pero falta un modelo semántico propio: el vectorizador por defecto es

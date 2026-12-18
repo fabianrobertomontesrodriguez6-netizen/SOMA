@@ -20,7 +20,9 @@
 # aprendido.
 #
 # Planes: cada paso que la red entiende se hace como si se lo dijeras (y
-# puede ser otro plan); el que no, se dice tal cual. Ejemplo:
+# puede ser otro plan); el que no, se dice tal cual. Para una meta que no le
+# enseñaste busca el plan con lo aprendido y comprueba cada paso (responder,
+# en lib/aprende.soma). Ejemplo:
 #   empieza el dia  ->  no: buenos dias !tu ; dime la hora ; que te conte hoy
 # Con VOZ = verdadero escucha por el microfono y habla.
 neuron LIF { i_ext: 0pA }   # molde de las neuronas que crea la red
@@ -46,62 +48,72 @@ fn hablar(t) {
     si VOZ { decir(t) }
 }
 
-# El resultado de una accion «!x», o la palabra tal cual si no lo es.
+# El resultado de una accion «!x» (o la palabra tal cual si no lo es) y si
+# salio bien: [texto, bien].
 fn accion(p) {
-    si trozo(p, 0, 1) != "!" { retorna p }
+    si trozo(p, 0, 1) != "!" { retorna [p, verdadero] }
     nombre = trozo(p, 1)
-    si nombre == "nombre" { retorna persona("nombre") }
+    si nombre == "nombre" { retorna [persona("nombre"), verdadero] }
     si nombre == "tu" {
-        si interlocutor() == "" { retorna "alguien" }
-        retorna interlocutor()
+        si interlocutor() == "" { retorna ["alguien", verdadero] }
+        retorna [interlocutor(), verdadero]
     }
     si nombre == "hoy" {
         dicho = recuerdos(interlocutor(), "hoy")
-        si no dicho { retorna "nada" }
-        retorna unir(dicho, "; ")
+        si no dicho { retorna ["nada", verdadero] }
+        retorna [unir(dicho, "; "), verdadero]
     }
-    si nombre == "espacio" {
-        r = usar("espacio")
-        si no r["ok"] { retorna "(no he podido mirarlo)" }
-        retorna dividir(r["salida"])[1]
+    si nombre == "espacio" o nombre == "hora" o nombre == "fecha" {
+        r = usar(nombre)
+        si no r["ok"] { retorna ["(no he podido mirarlo)", falso] }
+        si nombre == "espacio" { retorna [dividir(r["salida"])[1], verdadero] }
+        retorna [r["salida"], verdadero]
     }
-    si nombre == "hora" o nombre == "fecha" {
-        retorna usar(nombre)["salida"]
-    }
-    retorna "(no se hacer " + nombre + ")"
+    retorna ["(no se hacer " + nombre + ")", falso]
 }
 
+# Dice la respuesta con sus acciones hechas; devuelve si todas salieron bien.
 fn decir_respuesta(palabras_dichas) {
-    partes = []
-    para p en palabras_dichas { agregar(partes, accion(p)) }
+    partes = [] bien = verdadero
+    para p en palabras_dichas {
+        hecho = accion(p)
+        agregar(partes, hecho[0])
+        si no hecho[1] { bien = falso }
+    }
     hablar(unir(partes, " "))
+    retorna bien
 }
 
 # Un paso de un plan: si la red lo entiende, hace lo que aprendio para esa
 # frase; si no (o lleva una accion, o ya se esta haciendo mas arriba: un plan
-# que se contiene a si mismo), lo dice tal cual.
+# que se contiene a si mismo), lo dice tal cual. Devuelve si salio bien.
 fn hacer(paso, vistos) {
     frase = unir(paso, " ")
     llano = falso
     para p en paso { si trozo(p, 0, 1) == "!" { llano = verdadero } }
     si llano o contiene(vistos, frase) o longitud(vistos) > 4 o no conoce(frase) {
-        decir_respuesta(paso)
-        retorna 0
+        retorna decir_respuesta(paso)
     }
-    hecho = leer_respuesta(activar(entradas_de(secuencia_de(frase)), []))
+    hecho = responder(secuencia_de(frase))[0]
     # «compra te» -> «ve a la tienda ; compra te»: ahi el paso es el mismo
     # objetivo, y se hace diciendolo.
     para otro en pasos(hecho) { si unir(otro, " ") == frase { hecho = [] } }
-    si no hecho { decir_respuesta(paso) } sino { cumplir(hecho, vistos + [frase]) }
+    si no hecho { retorna decir_respuesta(paso) }
+    retorna cumplir(hecho, vistos + [frase])
 }
 
-# Dice la respuesta o, si es un plan, hace sus pasos en orden.
+# Dice la respuesta o, si es un plan, hace sus pasos en orden. Comprueba cada
+# paso antes del siguiente: si uno sale mal, lo dice y no sigue (los de
+# despues suelen depender de el). Devuelve si todo salio bien.
 fn cumplir(respuesta, vistos) {
-    si no contiene(respuesta, PASO) {
-        decir_respuesta(respuesta)
-        retorna 0
+    si no contiene(respuesta, PASO) { retorna decir_respuesta(respuesta) }
+    para paso en pasos(respuesta) {
+        si no hacer(paso, vistos) {
+            hablar("No he podido con «" + unir(paso, " ") + "»: paro aqui.")
+            retorna falso
+        }
     }
-    para paso en pasos(respuesta) { hacer(paso, vistos) }
+    retorna verdadero
 }
 
 # --- Memoria entre sesiones -------------------------------------------------
@@ -135,7 +147,7 @@ mientras seguir y (VOZ o hay_entrada()) {
     } sino si limpiar(frase) {
         secuencia = secuencia_de(frase)
         ultima = entradas_de(secuencia)
-        dicho = leer_respuesta(activar(ultima, []))
+        dicho = responder(secuencia)[0]
         si dicho { cumplir(dicho, [unir(limpiar(frase), " ")]) } sino {
             hablar("No se que decir. Enseñame con no: y la respuesta.")
         }

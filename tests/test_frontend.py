@@ -2395,6 +2395,33 @@ class TestLearningDialogue(unittest.TestCase):
         self.assertEqual(out[4:9], ["red cat", "red dog", "blue car",
                                     "red car", "Hasta luego."])
 
+    def test_searches_and_checks_plan_for_new_goal(self):
+        """responder (lib/aprende): un paso que no encaja en lo enseñado
+        no se dice; se busca el plan con los moldes y los votos de la red."""
+        with tempfile.TemporaryDirectory(prefix="soma_bus_") as tmp:
+            src = Path(tmp) / "b.soma"
+            src.write_text(
+                "neuron LIF { i_ext: 0pA }\nlaunch { dt 0.1 }\n"
+                "import aprende\naprender_con_recompensa(200)\n"
+                'fn lec(f, r) { ensenar(secuencia_de(f), dividir(r) + [FIN]) }\n'
+                'lec("lava leche", "abre el grifo ; lava leche ; seca leche")\n'
+                'lec("lava te", "abre el grifo ; lava te ; seca te")\n'
+                'lec("haz arroz", "hierve agua ; echa arroz ; sirve la taza")\n'
+                'sec = secuencia_de("lava arroz")\n'
+                'imprimir(comprobada(dividir("abre el grifo ; lava arroz ; '
+                'seca leche"), sec))\n'
+                'imprimir(comprobada(dividir("abre el grifo ; lava arroz ; '
+                'seca arroz"), sec))\n'
+                "r = responder(sec)\n"
+                'imprimir(unir(r[0], " ")) imprimir(r[1])\n'
+                'r = responder(secuencia_de("vuela"))\n'
+                "imprimir(longitud(r[0]), r[1])\n")
+            r, _ = run_soma_cli("vmrun", str(src))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(r.stdout.splitlines(), [
+                "0", "1", "abre el grifo ; lava arroz ; seca arroz", "1",
+                "0", "0"])
+
     def test_impossible_voltage_is_not_saved(self):
         with tempfile.TemporaryDirectory(prefix="soma_nan_") as tmp:
             src = Path(tmp) / "n.soma"
@@ -2857,6 +2884,23 @@ class TestAssistant(unittest.TestCase):
             self.assertEqual(r.stdout.splitlines()[-6:], [
                 "hierve agua", "echa pan", "sirve la taza",
                 "ve a la tienda", "compra te", "Hasta luego."])
+
+    def test_plan_stops_when_a_step_fails(self):
+        """Cada paso se comprueba antes del siguiente: una accion que no
+        sabe hacer para el plan y no se dicen los pasos de despues."""
+        demo = str(EXAMPLES / "asistente.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_asi_") as tmp:
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", demo,
+                 str(Path(tmp) / "a.db")], capture_output=True, text=True,
+                input="\n".join([
+                    "despega", "no: saluda ; !vuela ; aterriza",
+                    "despega", "adios"]) + "\n",
+                cwd=ROOT, timeout=300, start_new_session=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines()[-4:], [
+                "saluda", "(no se hacer vuela)",
+                "No he podido con «!vuela»: paro aqui.", "Hasta luego."])
 
 
 class TestVoice(TestTextBase):

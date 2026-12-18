@@ -321,3 +321,231 @@ fn conoce(frase) {
     para p en lista { si no contiene(palabras, p) { retorna falso } }
     retorna verdadero
 }
+
+# --- Buscar un plan y comprobar cada paso ---------------------------------
+#
+# Lo normal es decir, en cada posicion, la palabra que mas dispara
+# (leer_respuesta). Para una meta nueva eso a veces falla en un paso
+# («lava arroz» -> «... ; seca leche»). Por eso antes de responder se comprueba
+# cada paso con lo que la red aprendio:
+#   - Que impulsa cada palabra: la entrada con mas peso hacia su neurona
+#     (a «red» la impulsa «rojo»; a «seca», «lava»; a «leche», «leche»). Lo
+#     dicen los pesos, no una tabla.
+#   - Moldes: cada paso enseñado, con, por palabra, de que sitio de su frase
+#     venia lo que la impulsaba («seca leche» tras «lava leche»: «seca» del
+#     1.º, «leche» del 2.º). Una palabra que no impulsa nada de su frase es
+#     fija («;» y FIN no cuentan).
+#   - Un paso vale si sigue un molde: las fijas iguales y, en cada sitio con
+#     impulso, una palabra a la que impulse la palabra de ese mismo sitio de
+#     la frase de ahora («red cat» para «gato rojo»: «cat» la impulsa «gato»).
+#     Si el molde copiaba su palabra («leche» tras «leche»), ahi se copia la
+#     de ahora, aunque la red aun no tenga neurona para ella en esa posicion.
+# Si algun paso de lo mas votado no vale, se busca el plan paso a paso: cada
+# molde, rellenado con las palabras que valen y mas votos tienen, es un paso
+# posible; gana el de mas votos en media (contando los del final del paso:
+# «;» o FIN). Una palabra copiada sin neurona cuenta con los votos de la del
+# molde: la red vota «aqui va el objeto», no ese objeto.
+
+DUDA = 0.02                 # pesos a esta distancia del mayor tambien impulsan
+
+# El sitio de una neurona en una lista, o -1.
+fn sitio(lista, x) {
+    k = 0
+    para e en lista {
+        si e == x { retorna k }
+        k = k + 1
+    }
+    retorna -1
+}
+
+# Las entradas que impulsan a una neurona de respuesta (las de mas peso).
+# `memo` guarda lo ya calculado en esta respuesta.
+fn impulsores(post, memo) {
+    clave = texto(post)
+    si contiene(memo, clave) { retorna memo[clave] }
+    maximo = 0 pesos = {}
+    para i en entradas {
+        c = conexion(i, post)
+        si c >= 0 {
+            pesos[texto(i)] = peso(c)
+            maximo = max(maximo, peso(c))
+        }
+    }
+    lista = []
+    para i en entradas {
+        si contiene(pesos, texto(i)) y pesos[texto(i)] >= maximo - DUDA { agregar(lista, i) }
+    }
+    memo[clave] = lista
+    retorna lista
+}
+
+fn neurona_en(clave, p) {
+    si contiene(ranuras, clave) y contiene(ranuras[clave], p) { retorna ranuras[clave][p] }
+    retorna -1
+}
+
+# Los moldes: [palabras, sitios, copia] por paso enseñado. sitios: por
+# palabra, los sitios de su frase que la impulsaban ([] si es fija); copia:
+# si la palabra era una de su frase.
+fn moldes(memo) {
+    vistos = {}
+    para clave en lecciones {
+        sec = lecciones[clave][2]
+        np = 0
+        para paso en pasos(lecciones[clave][1]) {
+            fijas = [] sitios = [] copia = [] k = 0
+            para p en paso {
+                si p != FIN {
+                    agregar(fijas, p)
+                    donde = []
+                    n = neurona_en(ranura(np, k), p)
+                    si n >= 0 {
+                        para i en impulsores(n, memo) {
+                            j = sitio(sec, i)
+                            si j >= 0 y no contiene(donde, j) { agregar(donde, j) }
+                        }
+                    }
+                    agregar(sitios, ordenar(donde))
+                    agregar(copia, contiene(palabras, p) y contiene(sec, palabras[p]))
+                }
+                k = k + 1
+            }
+            si fijas { vistos[unir(fijas, " ") + "|" + texto(sitios) + texto(copia)] = [fijas, sitios, copia] }
+            np = np + 1
+        }
+    }
+    lista = []
+    para clave en vistos { agregar(lista, vistos[clave]) }
+    retorna lista
+}
+
+# La palabra de la frase que corresponde a cada neurona de `sec` (la que la
+# eligio; con sinonimos, cualquiera de ellas vale igual).
+fn nombres_de(sec) {
+    lista = []
+    para n en sec {
+        nombre = ""
+        para p en palabras { si nombre == "" y palabras[p] == n { nombre = p } }
+        agregar(lista, nombre)
+    }
+    retorna lista
+}
+
+# Si la palabra p vale en el sitio k del molde, en la posicion `clave`.
+fn vale_palabra(p, molde, k, clave, sec, nombres, memo) {
+    sitios = molde[1][k]
+    si no sitios { retorna p == molde[0][k] }
+    # Donde el molde copiaba, se copia: otra palabra a la que impulse la de
+    # ahora («la» tras «arroz», en «sirve la taza») no es eso.
+    si molde[2][k] {
+        para i en sitios { si i < longitud(sec) y p == nombres[i] { retorna verdadero } }
+        retorna falso
+    }
+    # Si la impulsaban varias (una sola leccion no deja saber cual), la de
+    # ahora tiene que estar impulsada por todas ellas.
+    n = neurona_en(clave, p)
+    si n < 0 { retorna falso }
+    para i en sitios {
+        si i >= longitud(sec) o no contiene(impulsores(n, memo), sec[i]) { retorna falso }
+    }
+    retorna verdadero
+}
+
+# Si cada paso de la respuesta sigue algun molde con esta frase.
+fn comprobada(respuesta, sec) {
+    memo = {}
+    lista_moldes = moldes(memo)
+    nombres = nombres_de(sec)
+    np = 0
+    para paso en pasos(respuesta) {
+        bien = falso
+        para molde en lista_moldes {
+            si no bien y longitud(molde[0]) == longitud(paso) {
+                todas = verdadero k = 0
+                para p en paso {
+                    si todas y no vale_palabra(p, molde, k, ranura(np, k), sec, nombres, memo) { todas = falso }
+                    k = k + 1
+                }
+                bien = todas
+            }
+        }
+        si no bien { retorna falso }
+        np = np + 1
+    }
+    retorna verdadero
+}
+
+fn votos(cuenta, clave, p) {
+    n = neurona_en(clave, p)
+    si n >= 0 { retorna cuenta[n] }
+    retorna 0
+}
+
+# El molde rellenado para el paso np: [votos, palabras], o [0, []] si algun
+# sitio no tiene palabra que valga.
+fn rellenar(molde, np, cuenta, sec, nombres, memo) {
+    hecho = [] total = 0 k = 0
+    para fija en molde[0] {
+        clave = ranura(np, k)
+        mejor = "" maximo = -1
+        candidatas = [fija]
+        si molde[1][k] {
+            si contiene(ranuras, clave) { candidatas = claves(ranuras[clave]) }
+            si molde[2][k] { para i en molde[1][k] { si i < longitud(sec) { agregar(candidatas, nombres[i]) } } }
+        }
+        para p en candidatas {
+            si vale_palabra(p, molde, k, clave, sec, nombres, memo) {
+                v = votos(cuenta, clave, p)
+                si v == 0 y molde[2][k] { v = votos(cuenta, clave, fija) }
+                si v > maximo { maximo = v mejor = p }
+            }
+        }
+        si mejor == "" { retorna [0, []] }
+        agregar(hecho, mejor)
+        total = total + maximo
+        k = k + 1
+    }
+    retorna [total, hecho]
+}
+
+# El paso np mas votado: [votos, palabras, como acaba («;» o FIN)].
+fn mejor_paso(cuenta, np, sec, nombres, lista_moldes, memo) {
+    mejor = [0, [], FIN]
+    para molde en lista_moldes {
+        relleno = rellenar(molde, np, cuenta, sec, nombres, memo)
+        si relleno[1] {
+            final = ranura(np, longitud(relleno[1]))
+            sigue = votos(cuenta, final, PASO)
+            acaba = votos(cuenta, final, FIN)
+            total = (relleno[0] + max(sigue, acaba)) / (longitud(relleno[1]) + 1)
+            si total > mejor[0] {
+                mejor[0] = total mejor[1] = relleno[1]
+                si sigue > acaba { mejor[2] = PASO } sino { mejor[2] = FIN }
+            }
+        }
+    }
+    retorna mejor
+}
+
+# Lo que la red responde a la frase: [respuesta, si se comprobo]. Si lo mas
+# votado palabra a palabra no se comprueba, busca paso a paso; si ningun
+# molde recibe votos, devuelve lo de siempre sin comprobar.
+fn responder(sec) {
+    cuenta = activar(entradas_de(sec), [])
+    dicho = leer_respuesta(cuenta)
+    si no dicho { retorna [dicho, falso] }
+    si comprobada(dicho, sec) { retorna [dicho, verdadero] }
+    memo = {}
+    lista_moldes = moldes(memo)
+    nombres = nombres_de(sec)
+    hallado = [] np = 0
+    mientras np < 10 {
+        mejor = mejor_paso(cuenta, np, sec, nombres, lista_moldes, memo)
+        si no mejor[1] { retorna [dicho, falso] }
+        hallado = hallado + mejor[1]
+        si mejor[2] != PASO { retorna [hallado, verdadero] }
+        hallado = hallado + [PASO]
+        np = np + 1
+    }
+    retorna [dicho, falso]
+}
