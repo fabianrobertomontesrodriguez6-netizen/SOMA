@@ -2,6 +2,7 @@
 
 Ejecutar:  python3 tests/test_frontend.py
 """
+import datetime
 import math
 import os
 import shutil
@@ -219,7 +220,7 @@ class TestSomaRun(unittest.TestCase):
         # AdEx/HH/Multi ya corren en la VM: mismo conteo que la via C.
         expected = {
             "example_adex.soma": "2",
-            "example_hh.soma": "4",
+            "example_hh.soma": "14",  # ~70 Hz con cualquier dt
             "example_multi.soma": "2",
         }
         for name, count in expected.items():
@@ -766,6 +767,10 @@ imprimir(recuperar("nada"))""", [0.7, -1], stdin="7\n")
         self.assertRejected("x = x + 1", "variable no definida: x")
         self.assertRejected("si = 3", "expresion")
         self.assertRejected("var limite = 3", "reservado")
+        # Una unidad no es un nombre: antes decia «sentencia no valida».
+        self.assertRejected("s = 1", "reservado): s")
+        self.assertRejected("si 1 { ms = 2 }", "reservado): ms")
+        self.assertRejected("fn f() { s = 1 retorna 1 }", "reservado): s")
         self.assertRejected("imprimir(foo(1))", "funcion desconocida: foo")
         self.assertRejected("imprimir(min(1))", "min espera 2")
         self.assertRejected("para i en rango(0, 5, 0) { }", "paso de rango")
@@ -809,6 +814,24 @@ fn nada() { }
 fn vacio(x) { si x { retorna } retorna 5 }
 imprimir(resta(10, 4), resta(10), nada(), vacio(1), vacio(0))
 imprimir(resta(resta(9, 2), resta(3)) * 2)""", [6, 9, 0, 0, 5, 10])
+
+    def test_named_arguments(self):
+        self.assertPrints("""
+fn f(a, b = 2, c = 3) { retorna a * 100 + b * 10 + c }
+c = 7
+fn g() { retorna f(1, c = 9) + c }
+imprimir(f(1), f(1, c = 5), f(c = 4, a = 2), f(1, 8, c = 0), g())""",
+                          [123, 125, 224, 180, 136])
+        for call, message in [
+                ("f(b = 1)", "falta el argumento a"),
+                ("f(1, a = 2)", "argumento repetido: a"),
+                ("f(1, d = 2)", "no tiene el parametro d"),
+                ("f(b = 1, 2)", "no puede ir despues de uno con nombre"),
+                ("f(1, 2, 3, c = 4)", "argumento repetido: c"),
+                ("longitud(x = [])", "no admite argumentos por nombre")]:
+            self.assertRejected(
+                "fn f(a, b = 2, c = 3) { retorna a }\nimprimir(" + call + ")",
+                message)
 
     def test_declaration_order_does_not_matter(self):
         self.assertPrints("""
@@ -981,6 +1004,20 @@ imprimir(recuperar("tarea #1"), recuperar("#2"))""", [0.5, -1])
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("error VM " + message, r.stderr)
 
+    def test_cli_help_version_and_unknown_command(self):
+        r, _ = run_soma_cli("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("vmrun ARCHIVO.soma", r.stdout)
+        r, _ = run_soma_cli("--version")
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual((r.returncode, r.stdout), (0, f"soma {version}\n"))
+        for args in ((), ("volar",), ("repl",), ("vmrun",)):
+            with self.subTest(args=args):
+                r, _ = run_soma_cli(*args)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                self.assertTrue(r.stderr)
+
     def test_cli_reports_syntax_error_without_traceback(self):
         with tempfile.TemporaryDirectory(prefix="soma_err_") as tmp:
             path = Path(tmp) / "mal.soma"
@@ -990,9 +1027,9 @@ imprimir(recuperar("tarea #1"), recuperar("#2"))""", [0.5, -1])
                 r, _ = run_soma_cli(mode, str(path))
                 self.assertEqual(r.returncode, 1)
                 self.assertEqual(
-                    r.stdout.strip(),
+                    r.stderr.strip(),
                     "Error: Sintaxis error l2:c19: variable no definida: b")
-                self.assertEqual(r.stderr, "")
+                self.assertEqual(r.stdout, "")
 
     def test_truncated_function_is_a_syntax_error(self):
         from src.soma.parser import SyntaxError as SomaSyntaxError
@@ -1302,6 +1339,49 @@ recuperar "ÑANDÚ" limite = 5""",
                   "¿dónde trabajabas?": "trabajo en un banco",
                   "¿y el barco?": ""})
 
+    def test_each_body_sees_only_its_memories(self):
+        # Sin sesion se guarda y se busca en el cuerpo "default"; con sesion,
+        # en el suyo. Antes las busquedas veian los recuerdos de todos.
+        r = self.run_body("""
+recordar "el gato de ana es gris"
+recordar "un gato blanco"
+abrir_sesion "otro"
+recordar "el gato de luis es negro"
+imprimir("[" + recuperar_texto("gato") + "]", "[" + recuperar_similar("gatos") + "]", recuperar("gris"))
+recuperar_hibrido "gato" limite = 5
+cerrar_sesion
+imprimir("[" + recuperar_texto("gato") + "]", "[" + recuperar_similar("gatos de ana") + "]", recuperar("negro"))
+recuperar_hibrido "gato" limite = 5
+recordar "el gato de luis es negro"
+consolidar
+abrir_sesion "otro"
+imprimir("[" + recuperar_texto("luis") + "]")
+cerrar_sesion""", db=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[:3], ["[el gato de luis es negro]"] * 2 + ["-1"])
+        self.assertEqual(out[4], "1")          # un solo candidato: el suyo
+        self.assertEqual(out[5:8], ["[un gato blanco]",
+                                    "[el gato de ana es gris]", "-1"])
+        self.assertEqual(out[10], "2")         # los dos de default
+        # consolidar no funde el recuerdo de "otro" con su copia en default.
+        self.assertEqual(out[-1], "[el gato de luis es negro]")
+
+    def test_parecido_relates_two_words(self):
+        self.assertOutput(
+            'imprimir(parecido("coche", "automóvil"), parecido("coche", '
+            '"coches"), parecido("libro", "libre"), parecido("perro", "gato"),'
+            ' parecido("Hola", "hola"), parecido("rojo", "el auto rojo"))',
+            ["0.6", "0.9", "0", "0", "1", "1"])
+        # La tilde diacritica hace otra palabra: «cómo» no es «como» de comer.
+        self.assertOutput(
+            'imprimir(parecido("Cómo", "cómo"), parecido("cómo", "comes"), '
+            'parecido("té", "te"), parecido("como", "comes"))',
+            ["1", "0", "0", "0.9"])
+        self.assertFails('imprimir(parecido("a", 3))', "texto")
+        with self.assertRaises(Exception):
+            parse_soma(TestBodyControlBase.HEAD + 'imprimir(parecido("a"))')
+
     def test_similar_recall_prefers_exact_over_synonym(self):
         self.ask(["mi automóvil es azul", "mi coche es rojo",
                   "el auto de Ana es verde"],
@@ -1547,8 +1627,8 @@ imprimir(x)""", ["700", "699", "700", "699", "8", "7"])
             with self.subTest(body=body[:5]):
                 r = self.run_body("a = 1\nx = " + body)
                 self.assertEqual(r.returncode, 1)
-                self.assertEqual(r.stderr, "")
-                self.assertRegex(r.stdout, r"^Error: .*l4:c\d+: .*anidad")
+                self.assertEqual(r.stdout, "")
+                self.assertRegex(r.stderr, r"^Error: .*l4:c\d+: .*anidad")
         self.assertOutput("x = " + "+".join(["1"] * 200) + "\nimprimir(x)",
                           ["200"])
 
@@ -2157,6 +2237,55 @@ estimula([0, 1], 1000)
 imprimir(aprender_caso({"[0]": 0.9, "[1]": 0.9}, [0, 1], [2, 3], -1),
          neuronas())""", ["4", "0", "1", "-1", "5"], db=True)
 
+    def test_snapshot_keeps_synapse_numbers(self):
+        # Antes, al cargar, las sinapsis se reordenaban por (pre, post).
+        self.assertOutput("""
+a = conectar(1, 0, 10) b = conectar(0, 1, 10)
+guardar "c" cargar "c"
+imprimir(a, b, conexion(1, 0), conexion(0, 1))""",
+                          ["0", "1", "0", "1"], db=True)
+
+    def test_old_snapshot_table_is_migrated(self):
+        # Una BD con la clave vieja (brain, pre, post) se migra al abrirla y
+        # se carga con la numeracion de antes: ordenada por (pre, post).
+        with tempfile.TemporaryDirectory(prefix="soma_idx_") as tmp:
+            db = str(Path(tmp) / "v.db")
+            src = Path(tmp) / "p.soma"
+
+            def run(body):
+                src.write_text(self.HEAD + body, encoding="utf-8")
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                    capture_output=True, text=True, cwd=ROOT, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.split()
+            run('conectar(1, 0, 10) conectar(0, 1, 10) guardar "c"')
+            con = sqlite3.connect(db)
+            cols = [r[1] for r in con.execute(
+                "PRAGMA table_info(snapshot_synapses)") if r[1] != "syn_idx"]
+            con.executescript(
+                "CREATE TABLE viejo AS SELECT * FROM snapshot_synapses;"
+                "DROP TABLE snapshot_synapses;")
+            con.execute(
+                "CREATE TABLE snapshot_synapses (brain TEXT NOT NULL, "
+                "pre_idx INTEGER NOT NULL, post_idx INTEGER NOT NULL, "
+                "delay REAL NOT NULL, conductance REAL NOT NULL, "
+                "tau_rise REAL NOT NULL, tau_decay REAL NOT NULL, "
+                "reversal REAL NOT NULL, w REAL NOT NULL, g REAL NOT NULL, "
+                "g_rise REAL NOT NULL, is_basic INTEGER DEFAULT 0, "
+                "active INTEGER DEFAULT 1, nmda INTEGER DEFAULT 0, "
+                "rigidez REAL DEFAULT 0.0, "
+                "PRIMARY KEY(brain, pre_idx, post_idx))")
+            lista = ", ".join(cols)
+            con.execute(f"INSERT INTO snapshot_synapses({lista}) "
+                        f"SELECT {lista} FROM viejo")
+            con.execute("DROP TABLE viejo")
+            con.commit()
+            con.close()
+            self.assertEqual(
+                run('cargar "c" imprimir(conexion(0, 1), conexion(1, 0))'),
+                ["0", "1"])
+
     def test_old_snapshots_get_the_new_column(self):
         with tempfile.TemporaryDirectory(prefix="soma_rig_") as tmp:
             db = str(Path(tmp) / "v.db")
@@ -2220,6 +2349,658 @@ imprimir(aprender_caso({"[0]": 0.9, "[1]": 0.9}, [0, 1], [2, 3], -1),
             for x in r.stdout.splitlines())
         self.assertGreaterEqual(min(before, after, pairs), 85)
         self.assertLessEqual(grown, 4)
+
+
+class TestLearningDialogue(unittest.TestCase):
+    """Demo del dialogo que aprende de las respuestas del usuario."""
+
+    def test_learns_corrects_and_remembers(self):
+        demo = str(EXAMPLES / "vm_dialogo_aprende_demo.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_dla_") as tmp:
+            def talk(*lines):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "d.db")], capture_output=True, text=True,
+                    input="\n".join(lines) + "\n", cwd=ROOT, timeout=300)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                return r.stdout.splitlines()
+
+            out = talk("hola", "no: buenos días", "¿qué tal?",
+                       "no: muy bien", "¡Hola!", "bien", "qué tal", "adios")
+            self.assertTrue(out[1].startswith("No se que decir"))
+            self.assertEqual(out[5], "buenos días")
+            self.assertEqual(out[7:], ["muy bien", "Hasta luego."])
+            # Otro dia: recuerda, y acepta una correccion sin olvidar lo demas.
+            out = talk("hola", "no: ¡ey!", "hola", "¿qué tal?", "adios")
+            self.assertEqual(out[0], "Sigo donde lo dejamos: 3 palabras.")
+            self.assertEqual([out[2], out[4], out[5]],
+                             ["buenos días", "¡ey!", "muy bien"])
+
+    def test_synonyms_word_order_and_memory(self):
+        demo = str(EXAMPLES / "vm_dialogo_aprende_demo.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_ord_") as tmp:
+            def talk(*lines):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "d.db")], capture_output=True, text=True,
+                    input="\n".join(lines) + "\n", cwd=ROOT, timeout=300)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                return r.stdout.splitlines()
+
+            out = talk("coche rojo", "no: red car", "perro muerde hombre",
+                       "no: normal", "hombre muerde perro", "no: noticia",
+                       "automóvil rojo", "perro muerde hombre",
+                       "hombre muerde perro", "adios")
+            # Sinonimo nunca enseñado y las mismas palabras en otro orden.
+            self.assertEqual(out[-4:-1], ["red car", "normal", "noticia"])
+            # Otro dia sigue distinguiendo el orden.
+            out = talk("hombre muerde perro", "perro muerde hombre", "adios")
+            self.assertEqual(out[0], "Sigo donde lo dejamos: 6 palabras.")
+            self.assertEqual(out[2:4], ["noticia", "normal"])
+
+    def test_deduces_unseen_combinations(self):
+        # La transcripcion de la guia (LENGUAJE.md, «Un dialogo que aprende»).
+        demo = str(EXAMPLES / "vm_dialogo_aprende_demo.soma")
+        r = subprocess.run(
+            [sys.executable, "-m", "src.soma", "vmrun", demo],
+            capture_output=True, text=True, cwd=ROOT, timeout=300,
+            input="\n".join([
+                "perro rojo", "no: red dog", "gato azul", "no: blue cat",
+                "perro azul", "no: blue dog", "gato rojo", "coche rojo",
+                "no: red car", "coche azul", "automóvil rojo", "adios"]) + "\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = [x for x in r.stdout.splitlines() if not x.startswith("Gracias")]
+        self.assertEqual(out[4:9], ["red cat", "red dog", "blue car",
+                                    "red car", "Hasta luego."])
+
+    def test_searches_and_checks_plan_for_new_goal(self):
+        """responder (lib/aprende): un paso que no encaja en lo enseñado
+        no se dice; se busca el plan con los moldes y los votos de la red."""
+        with tempfile.TemporaryDirectory(prefix="soma_bus_") as tmp:
+            src = Path(tmp) / "b.soma"
+            src.write_text(
+                "neuron LIF { i_ext: 0pA }\nlaunch { dt 0.1 }\n"
+                "import aprende\naprender_con_recompensa(200)\n"
+                'fn lec(f, r) { ensenar(secuencia_de(f), dividir(r) + [FIN]) }\n'
+                'lec("lava leche", "abre el grifo ; lava leche ; seca leche")\n'
+                'lec("lava te", "abre el grifo ; lava te ; seca te")\n'
+                'lec("haz arroz", "hierve agua ; echa arroz ; sirve la taza")\n'
+                'sec = secuencia_de("lava arroz")\n'
+                'imprimir(comprobada(dividir("abre el grifo ; lava arroz ; '
+                'seca leche"), sec))\n'
+                'imprimir(comprobada(dividir("abre el grifo ; lava arroz ; '
+                'seca arroz"), sec))\n'
+                "r = responder(sec)\n"
+                'imprimir(unir(r[0], " ")) imprimir(r[1])\n'
+                'r = responder(secuencia_de("vuela"))\n'
+                "imprimir(longitud(r[0]), r[1])\n")
+            r, _ = run_soma_cli("vmrun", str(src))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(r.stdout.splitlines(), [
+                "0", "1", "abre el grifo ; lava arroz ; seca arroz", "1",
+                "0", "0"])
+
+    def test_impossible_voltage_is_not_saved(self):
+        with tempfile.TemporaryDirectory(prefix="soma_nan_") as tmp:
+            src = Path(tmp) / "n.soma"
+            src.write_text("neuron HH { i_ext: 0 }\nlaunch { dt 0.1 }\n"
+                           'excitar 0 con -600 pensar 1000 guardar "x"\n')
+            r, _ = run_soma_cli("vmrun", str(src))
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("voltaje imposible", r.stderr)
+
+
+def _whisper_model():
+    env = os.environ.get("SOMA_WHISPER_MODEL")
+    path = Path(env) if env else ROOT / "modelos" / "ggml-small-q5_1.bin"
+    return path if path.is_file() and path.stat().st_size > 0 else None
+
+
+class TestPersona(TestTextBase):
+    """lib/persona.soma (escrita en Soma) y la primitiva configurar_voz."""
+
+    def test_fields(self):
+        self.assertOutput("""
+import persona
+imprimir(persona("nombre") == "")
+ser({"nombre": "Ada", "estilo": "cercano", "edad": 3})
+imprimir(persona("nombre"), persona("estilo"), persona("edad") + 1)
+ser({"nombre": "Eva"})
+imprimir(persona("nombre"), persona("estilo") == "")
+""", ["1", "Ada", "cercano", "4", "Eva", "1"])
+
+    def test_voice_follows_the_persona(self):
+        def size(body):
+            with tempfile.TemporaryDirectory(prefix="soma_per_") as tmp:
+                wav = Path(tmp) / "x.wav"
+                r = self.run_body(
+                    body + f'\ndecir("Una frase para medir la voz", '
+                    f'"{wav}")')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return wav.stat().st_size, wav.read_bytes()
+        normal = size("")
+        rapida = size('configurar_voz("", 300)')
+        aguda = size('configurar_voz("", 0, 90)')
+        self.assertLess(rapida[0], normal[0] * 0.8)
+        self.assertNotEqual(aguda[1], normal[1])
+        # La biblioteca usa la misma primitiva.
+        self.assertEqual(size('import persona\nser({"velocidad": 300})'),
+                         rapida)
+
+    def test_errors(self):
+        self.assertFails('configurar_voz("xx-no-existe")',
+                         "configurar_voz: espeak-ng no tiene la voz "
+                         "xx-no-existe")
+        self.assertFails("configurar_voz(3)", "texto")
+        for body, message in {
+            "x = configurar_voz()": "configurar_voz",
+            # Los bloques de antes dicen que biblioteca usar.
+            'persona { nombre: "a" }': "import persona",
+            'herramienta x { cmd: "ls" }': "import herramientas",
+        }.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
+
+
+class TestEpisodic(TestTextBase):
+    """Fuente y fecha de los recuerdos (primitivas) y lib/episodica.soma:
+    con_quien, interlocutor, recuerdos, quien_dijo y cuando."""
+
+    def _run_db(self, db, body):
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            src = Path(tmp) / "p.soma"
+            src.write_text(self.HEAD + "import episodica\n" + body,
+                           encoding="utf-8")
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
+                capture_output=True, text=True, cwd=ROOT, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()
+
+    def test_primitives(self):
+        hoy = datetime.date.today()
+        self.assertOutput("""
+imprimir(fuente() == "")
+recordar "sin fuente"
+fuente("sensor 1") recordar "dato del sensor"
+imprimir(fuente(), fuente_de("dato del sensor"), fuente_de("sin fuente") == "")
+imprimir(recuerdos_de("sensor 1", fecha_local(), fecha_local()))
+imprimir(recuerdos_de("sensor 1", fecha_local(1), ""), longitud(recuerdos_de("", "", "")))
+imprimir(fecha_local(), fecha_local(-1), longitud(fecha_de("sin fuente")))
+""", ["1", "sensor 1", "sensor 1", "1", '["dato del sensor"]', "[]", "2",
+      hoy.isoformat(), (hoy - datetime.timedelta(days=1)).isoformat(), "16"],
+            db=True)
+
+    def test_who_said_what(self):
+        self.assertOutput("""
+import episodica
+imprimir(interlocutor() == "")
+recordar "el cielo es azul"
+con_quien("Fabian") imprimir(interlocutor())
+recordar "mi perro se llama Toby"
+recordar "manana voy al taller"
+con_quien("Ana") recordar "me gusta el te"
+con_quien("")
+imprimir(recuerdos("Fabian"), recuerdos("Ana", "hoy"), longitud(recuerdos("")))
+imprimir(quien_dijo("me gusta el te"), quien_dijo("el cielo es azul") == "",
+         quien_dijo("nada") == "")
+imprimir(longitud(cuando("mi perro se llama Toby")), cuando("nada") == "")
+""", ["1", "Fabian",
+      '["manana voy al taller", "mi perro se llama Toby"]',
+      '["me gusta el te"]', "4", "Ana", "1", "1", "16", "1"], db=True)
+
+    def test_time_windows(self):
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            self._run_db(db, 'recordar "hoy" recordar "ayer" '
+                             'recordar "hace diez dias" recordar "simulado"')
+            ahora = datetime.datetime.now(datetime.timezone.utc)
+
+            def iso(dias):
+                t = ahora - datetime.timedelta(days=dias)
+                return t.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            con = sqlite3.connect(db)
+            for contenido, fecha in (("ayer", iso(1)),
+                                     ("hace diez dias", iso(10)),
+                                     ("simulado", "12345.0")):
+                con.execute("UPDATE engrams SET creado_en=? WHERE contenido=?",
+                            (fecha, contenido))
+            con.commit()
+            con.close()
+            local = (ahora - datetime.timedelta(days=10)).astimezone()
+            self.assertEqual(self._run_db(db, """
+imprimir(recuerdos("", "hoy"), recuerdos("", "ayer"))
+imprimir(recuerdos("", "semana"), recuerdos("", "mes"))
+imprimir(longitud(recuerdos("")), cuando("simulado") == "")
+imprimir(cuando("hace diez dias"))"""), [
+                '["hoy"]', '["ayer"]', '["ayer", "hoy"]',
+                '["hace diez dias", "ayer", "hoy"]', "4", "1",
+                local.strftime("%Y-%m-%d %H:%M")])
+
+    def test_each_body_has_its_own_episodes(self):
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            self.assertEqual(self._run_db(db, """
+con_quien("Fabian") recordar "dato de default"
+abrir_sesion "otro" recordar "dato de otro"
+imprimir(recuerdos("Fabian"), quien_dijo("dato de default") == "")
+cerrar_sesion
+imprimir(recuerdos("Fabian"))"""), ['["dato de otro"]', "1",
+                                     '["dato de default"]'])
+
+    def test_old_db_gets_the_column(self):
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            self._run_db(db, 'recordar "viejo"')
+            con = sqlite3.connect(db)
+            con.execute("ALTER TABLE engrams DROP COLUMN quien")
+            con.commit()
+            con.close()
+            self.assertEqual(self._run_db(db, """
+con_quien("Ana") recordar "nuevo"
+imprimir(recuerdos("Ana"), quien_dijo("viejo") == "")"""),
+                             ['["nuevo"]', "1"])
+
+    def test_demo(self):
+        src = (EXAMPLES / "vm_episodica_demo.soma").read_text("utf-8")
+        with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
+            path = Path(tmp) / "demo.soma"
+            path.write_text(src, encoding="utf-8")
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", str(path),
+                 str(Path(tmp) / "m.db")],
+                input="hola\nsoy Fabian\nmi perro se llama Toby\n"
+                      "manana llevo el coche al taller\nsoy Ana\n"
+                      "me encanta el te verde\nque te dije hoy\n"
+                      "quien te dijo algo del coche?\n"
+                      "quien te dijo algo de la luna?\nadios\n",
+                capture_output=True, text=True, cwd=ROOT, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[1:], [
+            "Antes dime quien eres: soy NOMBRE", "Encantada, Fabian.",
+            "Lo recordare, Fabian.", "Lo recordare, Fabian.",
+            "Encantada, Ana.", "Lo recordare, Ana.",
+            "Me dijiste: me encanta el te verde",
+            "Fabian me dijo: manana llevo el coche al taller",
+            "No lo se.", "Hasta luego."])
+
+    def test_errors(self):
+        self.assertOutput('import episodica\nimprimir(recuerdos("", "luego"))',
+                          ['recuerdos: cuando es "", "hoy", "ayer", '
+                           '"semana" o "mes"', "[]"], db=True)
+        self.assertFails("x = recuerdos_de(1, \"\", \"\")", "texto")
+        self.assertFails("fuente(3)", "texto")
+        for body, message in {
+            "x = recuerdos_de()": "recuerdos_de",
+            'x = fuente("a", "b")': "fuente",
+            "x = fecha_de()": "fecha_de",
+            "x = fecha_local(1, 2)": "fecha_local",
+        }.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
+
+
+class TestTools(TestTextBase):
+    """La primitiva proceso() y lib/herramientas.soma (herramienta, usar)."""
+
+    def _run(self, body, db=None):
+        # Sin terminal de control (nueva sesion): «confirmar» no puede
+        # preguntar y se deniega, en vez de esperar una respuesta.
+        with tempfile.TemporaryDirectory(prefix="soma_her_") as tmp:
+            path = Path(tmp) / "p.soma"
+            path.write_text(self.HEAD + body, encoding="utf-8")
+            args = [sys.executable, "-m", "src.soma", "vmrun", str(path)]
+            if db is not None:
+                args.append(db)
+            return subprocess.run(args, capture_output=True, text=True,
+                                  cwd=ROOT, timeout=60, stdin=subprocess.DEVNULL,
+                                  start_new_session=True)
+
+    def test_process_without_shell(self):
+        r = self._run("""
+r = proceso("echo hola", ["mundo", 3, "$(whoami); ls"], "libre", 10)
+imprimir(r["ok"], r["salida"], r["codigo"])
+imprimir(proceso("false", [], "libre", 10)["codigo"],
+         proceso("programa-que-no-existe-xyz", [], "libre", 10)["codigo"])
+imprimir(proceso("sleep 5", [], "libre", 0.5)["codigo"],
+         proceso("rm --", ["/tmp/x"], "confirmar", 10, "borra")["codigo"])
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "1", "hola mundo 3 $(whoami); ls", "0", "1", "127", "-2", "-1"])
+
+    def test_whitelist_in_soma(self):
+        r = self._run("""
+import herramientas
+imprimir(usar("eco")["codigo"], usar("eco")["salida"])
+herramienta("eco", "echo hola", permiso = "libre")
+herramienta("borrar", "rm --")
+imprimir(usar("eco", ["mundo"])["salida"], usar("borrar", ["/tmp/x"])["codigo"])
+imprimir(herramienta("x", "ls", permiso = "siempre"))
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "-3", "herramienta no declarada: eco", "hola mundo", "-1",
+            'herramienta x: permiso es "libre" o "confirmar"', "0"])
+
+    def test_each_use_is_audited(self):
+        with tempfile.TemporaryDirectory(prefix="soma_her_") as tmp:
+            db = str(Path(tmp) / "m.db")
+            r = self._run('import herramientas\n'
+                          'herramienta("eco", "echo", permiso = "libre")\n'
+                          'herramienta("rm", "rm")\n'
+                          'usar("eco") usar("rm", ["x"])', db)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            con = sqlite3.connect(db)
+            rows = con.execute("SELECT objeto, detalle_json FROM audit_log"
+                               " WHERE accion='proceso' ORDER BY id"
+                               ).fetchall()
+            con.close()
+        self.assertEqual(rows, [
+            ("echo", '{"permitido":1,"codigo":0}'),
+            ("rm", '{"permitido":0,"codigo":-1}')])
+
+    def test_demo(self):
+        r = subprocess.run(
+            [sys.executable, "-m", "src.soma", "vmrun",
+             str(EXAMPLES / "vm_herramientas_demo.soma")],
+            input="que hora es\nque dia es\ncuanto espacio queda\n"
+                  "limpia la papelera\nvuela\nadios\n",
+            capture_output=True, text=True, cwd=ROOT, timeout=60,
+            start_new_session=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertRegex(lines[1], r"^Son las \d\d:\d\d\.$")
+        self.assertRegex(lines[2], r"^Hoy es \d\d/\d\d/\d{4}\.$")
+        self.assertRegex(lines[3], r"^Quedan \S+ libres\.$")
+        self.assertEqual(lines[4:], ["Vale, no la toco.",
+                                     "Eso no se hacerlo.", "Hasta luego."])
+
+    @unittest.skipUnless(shutil.which("script"), "falta script (util-linux)")
+    def test_confirm_asks_on_the_terminal(self):
+        # script(1) da al programa una terminal; se responde «s» y luego «n».
+        with tempfile.TemporaryDirectory(prefix="soma_her_") as tmp:
+            path = Path(tmp) / "p.soma"
+            path.write_text(self.HEAD + """
+import herramientas
+herramienta("eco", "echo", descripcion = "repite")
+imprimir(usar("eco", ["uno"])["salida"], usar("eco", ["dos"])["codigo"])
+""", encoding="utf-8")
+            cmd = f"{sys.executable} -m src.soma vmrun {path}"
+            feeder = subprocess.Popen(
+                ["script", "-qec", cmd, "/dev/null"], cwd=ROOT,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                start_new_session=True)
+            out = ""
+            for answer in ("s", "n"):
+                while "(s/n)" not in out[out.rfind("Soma quiere"):]:
+                    line = feeder.stdout.read(1)
+                    self.assertTrue(line, out)
+                    out += line
+                feeder.stdin.write(answer + "\n")
+                feeder.stdin.flush()
+                out = out.replace("(s/n)", "(respondido)")
+            rest, _ = feeder.communicate(timeout=60)
+        out += rest
+        self.assertIn('ejecutar "echo" (repite): echo uno', out)
+        self.assertIn("\nuno", out.replace("\r", ""))
+        self.assertTrue(out.replace("\r", "").rstrip().endswith("-1"), out)
+
+    def test_errors(self):
+        for body, message in {
+            "x = proceso()": "proceso",
+            'x = proceso("ls", [], "libre")': "proceso",
+        }.items():
+            with self.subTest(body=body):
+                self.assertRejected(body, message)
+        for body, message in {
+            'proceso("", [], "libre", 1)': "cmd debe ser un texto no vacio",
+            'proceso("ls", [], "siempre", 1)': "permiso es",
+            'proceso("ls", [], "libre", 0)': "tiempo debe ser > 0",
+            'proceso("echo", 3, "libre", 1)': "lista",
+            'proceso("echo", [[1]], "libre", 1)': "texto o un numero",
+        }.items():
+            with self.subTest(body=body):
+                r = self._run(body)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(message, r.stderr)
+
+
+class TestImport(TestTextBase):
+    """import nombre: modulos .soma junto al programa o en lib/."""
+
+    def _program(self, tmp, files, main):
+        for name, text in files.items():
+            (Path(tmp) / f"{name}.soma").write_text(text, encoding="utf-8")
+        path = Path(tmp) / "main.soma"
+        path.write_text(self.HEAD + main, encoding="utf-8")
+        # Desde otra carpeta: los modulos se buscan junto al programa.
+        return run_soma_cli("vmrun", str(path))[0]
+
+    def test_shared_names_and_loaded_once(self):
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            r = self._program(tmp, {"saludos": """
+contador = 1
+fn saluda(quien) { retorna "hola " + quien }
+imprimir("cargando")
+"""}, "import saludos\nimport saludos\ncontador = contador + 1\n"
+      'imprimir(saluda("Ana"), contador)\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["cargando", "hola Ana", "2"])
+
+    def test_errors_say_which_file(self):
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            files = {"calc": "\nfn divide(a, b) { retorna a / b }\n",
+                     "roto": "x = (1 +\n", "a": "import b\n",
+                     "b": "import a\n",
+                     "conneu": "neuron LIF { i_ext: 0pA }\n",
+                     "conper": 'persona { nombre: "x" }\n'}
+            for main, message in {
+                "import calc\nimprimir(divide(1, 0))":
+                    "error VM calc.soma l2:c29: division por cero",
+                "import roto": "Error: Sintaxis error roto.soma l",
+                "import nada": "no se encuentra el modulo nada",
+                "import a": "b.soma l1:c8: import circular: a -> b -> a",
+                "import conneu": "neuron: solo en el programa principal",
+                "import conper": "conper.soma l1:c1: persona { } ya no es "
+                                 "parte del lenguaje",
+                "import calc como c": "import ... como: aun no",
+            }.items():
+                with self.subTest(main=main):
+                    r = self._program(tmp, files, main + "\n")
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(message, r.stderr)
+
+    def test_library_from_lib(self):
+        # lib/aprende.soma se encuentra aunque el programa este en otro sitio.
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            r = self._program(tmp, {}, """
+import aprende
+aprender_con_recompensa(200)
+sec = secuencia_de("hola")
+ensenar(sec, ["buenos", "dias", FIN])
+imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "buenos dias\n")
+
+
+class TestAssistant(unittest.TestCase):
+    """examples/asistente.soma: aprende respuestas con acciones (!hora...)."""
+
+    def test_learns_actions_and_remembers(self):
+        demo = str(EXAMPLES / "asistente.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_asi_") as tmp:
+            def talk(*lines):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "a.db")], capture_output=True, text=True,
+                    input="\n".join(lines) + "\n", cwd=ROOT, timeout=300,
+                    start_new_session=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.splitlines()[1:]
+            out = talk("soy Fabian", "que hora es", "no: son las !hora",
+                       "como te llamas", "no: me llamo !nombre",
+                       "como te llamas", "dime la hora", "adios")
+            self.assertEqual(out[:4], ["Hola, Fabian.",
+                                       "No se que decir. Enseñame con no: "
+                                       "y la respuesta.", "Entendido.",
+                                       out[3]])
+            self.assertEqual(out[4:6], ["Entendido.", "me llamo Ada"])
+            self.assertRegex(out[6], r"^son las \d\d:\d\d$")
+            # Otra sesion: recuerda lo aprendido y quien dijo que.
+            out = talk("soy Ana", "como te llamas", "que te conte hoy",
+                       "no: me dijiste !hoy", "soy Fabian", "que te conte hoy",
+                       "adios")
+            self.assertEqual(out[:2], ["Hola, Ana.", "me llamo Ada"])
+            self.assertEqual(out[-2:], [
+                "me dijiste dime la hora; como te llamas; como te llamas; "
+                "que hora es", "Hasta luego."])
+
+    def test_plans(self):
+        """«no: A ; B» enseña un plan: hace cada paso que entiende (que a su
+        vez puede ser un plan) y dice el resto; deduce planes no vistos."""
+        demo = str(EXAMPLES / "asistente.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_asi_") as tmp:
+            def talk(*lines):
+                r = subprocess.run(
+                    [sys.executable, "-m", "src.soma", "vmrun", demo,
+                     str(Path(tmp) / "a.db")], capture_output=True, text=True,
+                    input="\n".join(lines) + "\n", cwd=ROOT, timeout=300,
+                    start_new_session=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.splitlines()[1:]
+            out = talk("soy Fabian", "que hora es", "no: son las !hora",
+                       "empieza el dia", "no: hola !tu; que hora es",
+                       "buenos dias", "no: empieza el dia ; y sonrie",
+                       "buenos dias", "bucle", "no: bucle ; que hora es",
+                       "bucle", "adios")
+            hora = r"^son las \d\d:\d\d$"
+            # Un plan dentro de otro; «y sonrie» no lo entiende: lo dice.
+            self.assertEqual(out[8:10], ["hola Fabian", out[9]])
+            self.assertRegex(out[9], hora)
+            self.assertEqual(out[10], "y sonrie")
+            # Un plan que se contiene a si mismo dice ese paso, sin bucle.
+            self.assertEqual(out[13], "bucle")
+            self.assertRegex(out[14], hora)
+            self.assertEqual(out[15:], ["Hasta luego."])
+            # Otra sesion: los planes se guardan.
+            out = talk("buenos dias", "adios")
+            self.assertEqual(out[0], "hola alguien")
+            self.assertRegex(out[1], hora)
+            self.assertEqual(out[2:], ["y sonrie", "Hasta luego."])
+        with tempfile.TemporaryDirectory(prefix="soma_asi_") as tmp:
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", demo,
+                 str(Path(tmp) / "a.db")], capture_output=True, text=True,
+                input="\n".join([
+                    "haz te", "no: hierve agua ; echa te ; sirve la taza",
+                    "haz cafe", "no: hierve agua ; echa cafe ; sirve la taza",
+                    "compra te", "no: ve a la tienda ; compra te",
+                    "compra pan", "no: ve a la tienda ; compra pan",
+                    "haz pan", "compra te", "adios"]) + "\n",
+                cwd=ROOT, timeout=300, start_new_session=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # Nunca le enseñaron «haz pan»: el objeto va en su sitio del
+            # paso. «compra te» dice su paso «compra te» una sola vez.
+            self.assertEqual(r.stdout.splitlines()[-6:], [
+                "hierve agua", "echa pan", "sirve la taza",
+                "ve a la tienda", "compra te", "Hasta luego."])
+
+    def test_plan_stops_when_a_step_fails(self):
+        """Cada paso se comprueba antes del siguiente: una accion que no
+        sabe hacer para el plan y no se dicen los pasos de despues."""
+        demo = str(EXAMPLES / "asistente.soma")
+        with tempfile.TemporaryDirectory(prefix="soma_asi_") as tmp:
+            r = subprocess.run(
+                [sys.executable, "-m", "src.soma", "vmrun", demo,
+                 str(Path(tmp) / "a.db")], capture_output=True, text=True,
+                input="\n".join([
+                    "despega", "no: saluda ; !vuela ; aterriza",
+                    "despega", "adios"]) + "\n",
+                cwd=ROOT, timeout=300, start_new_session=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines()[-4:], [
+                "saluda", "(no se hacer vuela)",
+                "No he podido con «!vuela»: paro aqui.", "Hasta luego."])
+
+
+class TestVoice(TestTextBase):
+    """escuchar()/decir(): voz dentro del runtime (whisper.cpp y espeak-ng).
+    Con un WAV como argumento no hacen falta microfono ni altavoz."""
+
+    def _wav_info(self, path):
+        data = Path(path).read_bytes()
+        self.assertEqual(data[:4], b"RIFF")
+        self.assertEqual(data[8:12], b"WAVE")
+        channels, rate = struct.unpack("<HI", data[22:28])
+        return channels, rate, len(data) - 44
+
+    def test_decir_writes_wav(self):
+        with tempfile.TemporaryDirectory(prefix="soma_voz_") as tmp:
+            a, b, c = (str(Path(tmp) / x) for x in ("a.wav", "b.wav", "c.wav"))
+            self.assertOutput(
+                f'imprimir(decir("Hola, soy Soma.", "{a}"))\n'
+                f'decir(42, "{b}")\n'
+                f'decir("", "{c}")', ["1"])
+            channels, rate, size = self._wav_info(a)
+            self.assertEqual((channels, rate), (1, 22050))
+            self.assertGreater(size, 22050)       # mas de medio segundo
+            self.assertGreater(self._wav_info(b)[2], 0)  # un numero se dice
+            self.assertEqual(self._wav_info(c)[2], 0)
+        self.assertFails('decir([1, 2], "/tmp/x.wav")', "texto o un numero")
+        self.assertFails('decir("hola", "/no/existe/x.wav")',
+                         "decir: no se puede crear")
+        self.assertRejected('decir()', "decir")
+        self.assertRejected('x = escuchar("a.wav", 2)', "escuchar")
+
+    def test_escuchar_errors_and_silence(self):
+        self.assertFails('imprimir(escuchar("/no/existe.wav"))',
+                         "escuchar: no se puede abrir")
+        with tempfile.TemporaryDirectory(prefix="soma_voz_") as tmp:
+            bad = Path(tmp) / "malo.wav"
+            bad.write_bytes(b"no es audio")
+            self.assertFails(f'imprimir(escuchar("{bad}"))', "no es un WAV")
+            # Silencio: "" sin llegar a cargar el modelo (si no, whisper
+            # se inventa «[Musica]»).
+            quiet = Path(tmp) / "silencio.wav"
+            header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 64000,
+                                 b"WAVE", b"fmt ", 16, 1, 1, 16000, 32000, 2,
+                                 16, b"data", 64000)
+            quiet.write_bytes(header + bytes(64000))
+            with unittest.mock.patch.dict(os.environ,
+                                          SOMA_WHISPER_MODEL="/no/existe"):
+                self.assertOutput(f'imprimir("[" + escuchar("{quiet}") + "]")',
+                                  ["[]"])
+                # Con voz si hace falta: el error lo dice.
+                talk = Path(tmp) / "voz.wav"
+                self.assertOutput(f'decir("hola", "{talk}")', [])
+                self.assertFails(f'escuchar("{talk}")',
+                                 "falta el modelo de voz")
+
+    def test_voice_demo_parses(self):
+        asm = soma_vm_text((EXAMPLES / "vm_voz_demo.soma").read_text(
+            encoding="utf-8"))
+        self.assertIn("NATIVE_CALL 43 0 ", asm)   # escuchar()
+        self.assertIn("NATIVE_CALL 44 1 ", asm)   # decir(x)
+
+    @unittest.skipIf(_whisper_model() is None,
+                     "sin modelo de whisper (make modelos)")
+    def test_decir_then_escuchar_round_trip(self):
+        # Voz de espeak-ng (robotica): una frase clara y larga se entiende
+        # entera; las cortas pueden perder alguna palabra.
+        with tempfile.TemporaryDirectory(prefix="soma_voz_") as tmp:
+            wav = Path(tmp) / "frase.wav"
+            r = self.run_body(
+                f'decir("Recuérdame mañana que tengo que llamar a mi hermana '
+                f'por la tarde.", "{wav}")\n'
+                f'oido = minusculas(escuchar("{wav}"))\n'
+                f'imprimir(oido)\n'
+                f'imprimir(contiene(oido, "hermana"), '
+                f'contiene(oido, "mañana"))')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[1:], ["1", "1"], r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

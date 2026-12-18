@@ -1,0 +1,56 @@
+# Un dialogo que aprende de ti y deduce respuestas que no le has enseñado.
+# Cada palabra que escribes enciende su neurona; cada palabra de la respuesta
+# es otra neurona, distinta segun su posicion. Tu contestas si esta bien:
+#   no: respuesta  le enseña la respuesta correcta
+#   bien           la confirma
+#   adios          guarda lo aprendido y termina
+# Con una base de datos sigue aprendiendo otro dia:
+#   soma vmrun examples/vm_dialogo_aprende_demo.soma memoria.db
+# Prueba a enseñarle «perro rojo» = «red dog», «gato azul» = «blue cat» y
+# «perro azul» = «blue dog», y preguntale despues por «gato rojo».
+# Una palabra que no conoce pero es sinonimo de una que si («automóvil» y
+# «coche») sabe lo mismo que ella. Y si le enseñas las mismas palabras en otro
+# orden con otra respuesta («perro muerde hombre» / «hombre muerde perro»),
+# aprende a distinguir el orden. Explicado en docs/LENGUAJE.md.
+neuron LIF { i_ext: 0pA }   # la 0 solo sirve de molde para las demas
+launch { dt 0.1 }
+
+import aprende             # la red que aprende: lib/aprende.soma
+
+# --- Conversacion ---------------------------------------------------------
+
+apunte = recuperar_texto("nombres\t")
+si apunte != "" {
+    cargar "dialogo"
+    leer_apunte(apunte)
+    cuantas = 0
+    para p en palabras { si no contiene(p, ">") { cuantas = cuantas + 1 } }
+    imprimir("Sigo donde lo dejamos: " + texto(cuantas) + " palabras.")
+}
+aprender_con_recompensa(200)
+imprimir("Dime algo.")
+ultima = [] secuencia = [] dicho = []
+seguir = verdadero
+mientras seguir y hay_entrada() {
+    frase = leer_texto()
+    orden = minusculas(frase)
+    si orden == "adios" { seguir = falso } sino si orden == "bien" {
+        si dicho { ensenar(secuencia, dicho + [FIN]) imprimir("Apuntado.") }
+    } sino si trozo(orden, 0, 3) == "no:" {
+        correcta = dividir(trozo(frase, 3))
+        si ultima y correcta {
+            ensenar(secuencia, correcta + [FIN])
+            imprimir("Gracias, lo recordare.")
+        }
+    } sino si limpiar(frase) {
+        secuencia = secuencia_de(frase)
+        ultima = entradas_de(secuencia)
+        dicho = responder(secuencia)[0]
+        si dicho { imprimir(unir(dicho, " ")) } sino {
+            imprimir("No se que decir. Enseñame con no: ...")
+        }
+    }
+}
+guardar "dialogo"
+recordar apuntar() como semantica
+imprimir("Hasta luego.")

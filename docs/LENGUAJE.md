@@ -1,6 +1,6 @@
 # Lenguaje Soma — guía de uso
 
-**Estado:** diciembre 2026 · refleja el repo en la ola de esquema literal (HEAD `7890c11` + docs).
+**Estado:** diciembre 2026 · refleja el repo en la ola de voz (`escuchar`/`decir`/`grabar`).
 Este documento es **vivo**: se actualiza con cada ola que toque el lenguaje, la VM o el CLI.
 La referencia de diseño completa está en la tesis (`Documentos/TESIS.md`) y el plan en
 [`NOTAS_COMPLETAS.md`](../NOTAS_COMPLETAS.md).
@@ -40,7 +40,40 @@ persiste entre sesiones. Hay dos vías de ejecución del mismo programa:
 
 ## 1. Instalación y primeros pasos
 
-Requisitos: `gcc` (o `clang`), `make`, `bash`/`awk` para los tests y `python3`.
+### Con el paquete (Ubuntu/Debian)
+
+La forma normal de instalar Soma es su paquete `.deb`. Se construye desde el repo y se
+instala con apt, que trae también las bibliotecas que necesita (SQLite, espeak-ng,
+PulseAudio):
+
+```sh
+make deb                                      # -> dist/soma_*_amd64.deb
+sudo apt install ./dist/soma_*_amd64.deb
+soma --version                                # -> soma 0.6.0 (la de VERSION)
+soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
+```
+
+Instala los comandos `soma` y `soma_sim`, los ejemplos en `/usr/lib/soma/examples` y esta
+guía en `/usr/share/doc/soma/LENGUAJE.md`. Desinstalar: `sudo apt remove soma`. El
+paquete lleva el modelo de voz si el repo lo tiene (`make modelos`; así pesa ~175 MB);
+`make deb SIN_MODELO=1` lo deja fuera (~3 MB) y entonces `escuchar` necesita
+`SOMA_WHISPER_MODEL`. `make deb` prueba el paquete al terminar: lo descomprime en otra
+carpeta y ejecuta `soma` y `soma_sim` desde allí. `soma run` necesita `gcc` (el paquete lo
+recomienda).
+
+La versión está en el fichero `VERSION` de la raíz: es la que dan `soma --version`,
+`soma_sim --version` y el nombre del paquete. Súbela antes de construir uno nuevo.
+
+### Desde el repo
+
+Requisitos: `gcc` (o `clang`), `make`, `bash`/`awk` para los tests y `python3`. Para la
+voz (`escuchar`, `decir`) también `g++` y `cmake` (compilan whisper.cpp, una vez, en
+`build-deps/`), `libpulse-dev` y `libespeak-ng1`:
+
+```sh
+git submodule update --init   # third_party/whisper.cpp
+make modelos                  # modelo de whisper para escuchar (~190 MB, una vez)
+```
 
 ```sh
 make                        # compila build/soma_sim (runtime C + VM)
@@ -68,6 +101,9 @@ Un programa `.soma` es una secuencia libre (el orden no importa, salvo que el ú
 neuron LIF { ... }
 synapse chemical { ... }
 network default { ... }
+
+# bibliotecas escritas en Soma (opcional; ver «Módulos» en la sección 9)
+import aprende
 
 # motor de simulación (opcional; por defecto duration 100 ms, dt 0.1 ms)
 launch {
@@ -323,9 +359,9 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 | `replay [limite = K]` | refuerza una muestra de engramas recuperados (+0.05 por recuperación, tope 1.0) | `MEM_REPLAY`, `POP` |
 | `olvidar ID` | borra el engrama ID | `MEM_FORGET_ID`, `POP` |
 | `consolidar` | fusiona duplicados exactos (conserva el más reciente) | `MEM_CONSOLIDATE`, `POP` |
-| `guardar "cuerpo"` | guarda snapshot de red + memoria | `SNAPSHOT_SAVE` |
+| `guardar "cuerpo"` | guarda el snapshot de la red (neuronas, sinapsis, pesos, plasticidad); los recuerdos ya están en la base de datos | `SNAPSHOT_SAVE` |
 | `cargar "cuerpo"` | carga el snapshot | `SNAPSHOT_LOAD` |
-| `abrir_sesion "cuerpo"` | abre sesión (versión+1; conflicto si ya hay una abierta) | `SESSION_OPEN` |
+| `abrir_sesion "cuerpo"` | abre sesión (conflicto si otro programa vivo la tiene abierta; la versión del cuerpo sube al confirmar una transacción) | `SESSION_OPEN` |
 | `cerrar_sesion` | cierra (rollback si hay transacción abierta) | `SESSION_CLOSE` |
 | `ejecutar "script"` | ejecuta un script guardado en sandbox (BD readonly) e imprime su salida | `RUN_SCRIPT`, `POP` |
 | `fn nombre(params) { ... }` | define una función (solo en el nivel superior) | código tras `HALT` |
@@ -342,6 +378,67 @@ solo se ejecutan por la vía VM. `en_transaccion { ... }` agrupa sentencias.
 
 Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asociativa` (3),
 `identidad` (4), `emocional` (5).
+
+#### Memoria por cuerpo y fechas
+
+- **Cada cuerpo tiene su memoria.** Sin sesión, `recordar` guarda en el cuerpo `default` y
+  las búsquedas (`recuperar`, `recuperar_texto`, `recuperar_similar`, `recuperar_hibrido`)
+  solo miran ahí; con `abrir_sesion "x"`, en `x`. `consolidar` no funde recuerdos de cuerpos
+  distintos. Para que dos programas compartan memoria, que abran el mismo cuerpo.
+- **Fechas reales.** La base de datos guarda la fecha y hora reales en UTC con formato ISO
+  8601 (`2026-12-17T15:04:05.123Z`) en `creado_en`, `ultimo_acceso`, sesiones, auditoría...
+  Se ordenan como texto y SQLite las entiende: `date(creado_en, 'localtime')` da el día local.
+- **Sesiones que nadie cierra.** Si un programa termina, o falla, sin `cerrar_sesion`, su
+  sesión queda `abortada` y el cuerpo se puede volver a abrir. Si el proceso murió de golpe
+  (`kill -9`, un apagón), la sesión se aborta la próxima vez que alguien abre ese cuerpo
+  desde la misma máquina. Solo da «conflicto al abrir» la sesión de un programa que sigue
+  vivo, o la de otra máquina.
+
+#### Fuente y fecha de los recuerdos
+
+Cada recuerdo guarda **de dónde** vino (su fuente: un sensor, un experimento, una persona)
+y **cuándo**, con la fecha real. Son primitivas generales de la memoria:
+
+```soma
+fuente("sensor 1")                 # desde aquí, lo que se recuerde viene de «sensor 1»
+recordar "temperatura alta"
+fuente("")                         # sin fuente
+
+imprimir(fuente_de("temperatura alta"))                   # sensor 1
+imprimir(fecha_de("temperatura alta"))                    # 2026-12-18 10:31 (hora local)
+imprimir(recuerdos_de("sensor 1", fecha_local(-7), ""))   # lo de la última semana
+```
+
+- `fuente(nombre)` fija la fuente de lo que se recuerde después (`""` la quita) y
+  `fuente()` devuelve la actual.
+- `recuerdos_de(fuente, desde, hasta)` devuelve una lista de textos del cuerpo, del más
+  reciente al más antiguo (hasta 100). `fuente` es `""` para cualquiera y se compara
+  exacta; `desde` y `hasta` son fechas locales `AAAA-MM-DD`, incluidas, o `""` sin
+  límite.
+- `fuente_de(texto)` y `fecha_de(texto)` buscan el recuerdo más reciente con ese contenido
+  exacto (por ejemplo, el que devuelve `recuperar_similar`) y dan su fuente o su fecha
+  local `AAAA-MM-DD HH:MM`; `""` si no hay.
+- `fecha_local([dias])` es la fecha local de hoy más `dias` (`-1` = ayer), `AAAA-MM-DD`.
+- Los recuerdos de antes de diciembre de 2026 guardaban tiempo simulado: no tienen fecha y
+  solo salen con `desde` y `hasta` vacíos. Respetan el cuerpo de la sesión, como las demás
+  búsquedas. `consolidar` puede fundir el mismo texto de dos fuentes en un recuerdo.
+
+**Memoria episódica de una conversación** (`import episodica`, `lib/episodica.soma`,
+escrita en Soma sobre esas primitivas): quién dijo cada cosa y cuándo.
+
+```soma
+import episodica
+con_quien("Fabian")                # lo que se recuerde, lo dijo Fabian
+recordar "mañana llevo el coche al taller"
+imprimir(recuerdos("Fabian"))      # ["mañana llevo el coche al taller"]
+imprimir(recuerdos("", "hoy"))     # todo lo de hoy, de cualquiera
+imprimir(quien_dijo("mañana llevo el coche al taller"), interlocutor())   # Fabian Fabian
+```
+
+`recuerdos(quien [, periodo])` acepta `""` (siempre), `"hoy"`, `"ayer"`, `"semana"`
+(desde hace 7 días) y `"mes"` (desde hace 30); `cuando(texto)` es `fecha_de`. Demo:
+`examples/vm_episodica_demo.soma` (por texto: «soy Ana», «que te dije hoy», «quien te
+dijo algo del coche?»).
 
 ### Variables, expresiones y control de flujo
 
@@ -377,6 +474,15 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `hay_entrada()` | 1 si queda entrada, 0 si se acabó; espera hasta saberlo |
 | `texto(x)` `numero(t)` `es_numero(x)` | conversiones (ver «Textos») |
 | `longitud(t)` `contiene(donde, que)` `minusculas(t)` | funciones de texto |
+| `parecido(a, b)` | cuánto se relacionan dos palabras según el léxico, de 0 a 1 (ver «Textos») |
+| `escuchar()` `escuchar(wav)` | lo que se dice al micrófono (o en un WAV), como texto (ver «Voz») |
+| `decir(x)` `decir(x, wav)` | dice x por el altavoz (o lo escribe en un WAV); devuelve 1 |
+| `configurar_voz(voz [, velocidad [, tono]])` | voz de `decir` (ver «Voz») |
+| `fuente(nombre)` `fuente()` | fija o lee la fuente de lo que se recuerde (ver «Fuente y fecha») |
+| `recuerdos_de(fuente, desde, hasta)` | lista de recuerdos de esa fuente entre dos fechas |
+| `fuente_de(texto)` `fecha_de(texto)` | fuente y fecha local de ese recuerdo, o `""` |
+| `fecha_local([dias])` | fecha local de hoy más `dias`, `AAAA-MM-DD` |
+| `proceso(cmd, args, permiso, tiempo [, descripcion])` | ejecuta un programa del sistema (ver «Procesos y herramientas») |
 | `trozo(x, inicio, fin)` `dividir(t, sep)` `unir(lista, sep)` | partes de un texto o una lista (ver «Listas y diccionarios») |
 | `agregar` `quitar` `ordenar` `copiar` `claves` `obtener` | funciones de listas y diccionarios |
 | `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
@@ -444,6 +550,15 @@ imprimir(recuperar_texto("nombre="))
     `SOMA_SIMILAR_MIN` según el modelo.
   - El léxico se busca en `SOMA_LEXICO_DIR`, en `../extensions` junto al ejecutable y en
     `./extensions`. Si falta, solo se reconocen plurales y terminaciones parecidas.
+- **Parecido**: `parecido(a, b)` mide con el mismo léxico cuánto se relacionan dos palabras:
+  1 si son la misma (sin mayúsculas ni tildes), 0.9 si es otra forma de la misma
+  (`coche`/`coches`, `llamo`/`llamas`), 0.7 si parecen compartir raíz pero el léxico no las
+  conoce, 0.6 si son sinónimos (`coche`/`automóvil`) y 0 si nada. Con varias palabras da el
+  mejor par. Una palabra con tilde diacrítica (`qué`, `cómo`, `té`, `tú`, `más`...) solo se
+  parece a sí misma: sin la tilde es otra palabra, y «cómo» pasaría por «como», de comer.
+  ```soma
+  si parecido("automóvil", "coche") >= 0.6 { imprimir("significan lo mismo") }
+  ```
 - **Nombres**: las funciones internas pueden ser también variables (`texto = "a"`), porque
   una llamada se distingue por el paréntesis. Una `fn` no puede llamarse como ellas.
 - **Límites de la VM**: 1 MiB por texto y 64 MiB en total; los que ya no se usan se liberan
@@ -566,8 +681,8 @@ La red puede cambiar de tamaño mientras funciona.
   recompensa.
 - **Números de conexión**: el de una conexión eliminada deja de valer y puede pasar a otra
   nueva. Los de las neuronas no cambian; las neuronas no se eliminan.
-- **Guardar**: `guardar` y `cargar` conservan la red crecida. `conexion(pre, post)` vuelve a
-  dar el número tras cargar.
+- **Guardar**: `guardar` y `cargar` conservan la red crecida, y cada conexión conserva su
+  número.
 - **Límites de la VM**: 100 000 neuronas y un millón de conexiones; cada paso las recorre
   todas, así que el tiempo crece con ellas.
 
@@ -612,8 +727,7 @@ nueva = aprender_caso(esperado, [0, 1], salidas, 1)      # 1 si acertó, -1 si n
 
 - **Calibrar** necesita que las entradas hayan disparado hace poco, para saber a qué ritmo lo
   hacen; supone que empiezan a la vez. Prueba en una copia, sin alterar la red, y deja esas
-  conexiones fijas. Funciona con los cinco modelos, aunque Hodgkin-Huxley responde con muy
-  pocos spikes.
+  conexiones fijas. Funciona con los cinco modelos.
 - **Guardar**: `guardar` conserva la plasticidad y las neuronas de cada caso, y no las
   duplica al continuar. El diccionario `casos` no se guarda.
 
@@ -628,7 +742,353 @@ para ajustarla:
 
 - **Límites**: conviene que las conexiones directas no pasen de unos 30 nS; con 40 o más, la
   respuesta de las partes se impone y las parejas bajan al 80 % o menos. Aprende cada caso por
-  separado: no deduce la respuesta de una combinación que no ha visto.
+  separado: no deduce la respuesta de una combinación que no ha visto. El diálogo de abajo
+  sí lo hace, porque reparte la respuesta en palabras y aprende de forma contrastiva.
+
+### Un diálogo que aprende
+
+`examples/vm_dialogo_aprende_demo.soma` es un programa completo que aprende a contestar
+conversando (la red está en el módulo `lib/aprende.soma`, ver «Módulos»). Escribes una frase; si la respuesta no es la buena, se la enseñas con
+`no: respuesta`, y con `bien` la confirmas. `adios` guarda lo aprendido y, con una base de
+datos, sigue otro día donde lo dejó:
+
+```sh
+python3 -m src.soma vmrun examples/vm_dialogo_aprende_demo.soma memoria.db
+```
+
+```
+perro rojo
+No se que decir. Enseñame con no: ...
+no: red dog
+gato azul
+red dog
+no: blue cat
+perro azul
+No se que decir. Enseñame con no: ...
+no: blue dog
+gato rojo
+red cat                      <- nunca se lo han enseñado
+coche rojo
+red dog
+no: red car
+coche azul
+blue car                     <- tampoco
+automóvil rojo
+red car                      <- «automóvil» es sinónimo de «coche»
+```
+
+(Las líneas «Gracias, lo recordare.» tras cada `no:` se han quitado para abreviar.)
+
+Está escrito en Soma con lo que da esta guía, sin funciones especiales. Sus ideas sirven
+para otros programas que aprendan:
+
+- **Una neurona por palabra de la entrada y por palabra de la respuesta en cada
+  posición.** La respuesta se lee posición a posición: gana la neurona con más spikes, y
+  un empate o el marcador de fin la terminan. Como cada palabra se aprende por separado,
+  puede combinar las que sabe en respuestas que nunca vio.
+- **Regla contrastiva.** Practicar es: dejar que la red conteste sola y `recompensar(-1)`
+  (debilita lo que dijo), y después empujar la respuesta buena 1 ms tras las palabras y
+  `recompensar(1)`. Lo que ya decía bien se compensa y no cambia; lo que falla, sí. Repite
+  hasta que la buena gana con holgura (6 spikes), no solo hasta acertar, y crece con
+  `aprender_caso` si no lo consigue.
+- **Repaso.** Tras enseñar algo, repasa las lecciones que comparten palabras con ello, o
+  todas si apareció una palabra de respuesta nueva.
+- **Sinónimos.** Una palabra nueva que `parecido` relaciona con una conocida (0.6 o más y
+  menos de 1) usa la neurona de esa conocida, y así sabe lo mismo que ella.
+- **Orden.** Normalmente cuenta qué palabras hay, no su orden. Si le enseñas las mismas
+  palabras en otro orden con otra respuesta («perro muerde hombre» / «hombre muerde
+  perro»), esas frases pasan a representarse por sus parejas de palabras seguidas, cada una
+  con su neurona. Solo entonces: con parejas siempre, las frases tienen el doble de
+  entradas y distingue peor (88 % frente a 100 % con 6 frases).
+
+Aciertos medidos con semillas que no se usaron para ajustarlo (`benchmarks/`), tras 3
+rondas en las que el usuario corrige solo cuando falla:
+
+| Tarea | Semillas | Aciertos | Mínimo | Referencia |
+|---|---|---|---|---|
+| 6 frases | 12 | 94.7 % | 83 % | antes de esta ola, 96 % (4 semillas de ajuste) |
+| 10 frases | 12 | 93.3 % | 80 % | antes, 80 % |
+| 16 frases | 4 | 83 % | 75 % | antes no terminaba |
+| Combinaciones nunca vistas, 4×4 animal-color | 12 | 100 % | 100 % | azar, 6 % |
+| Combinaciones nunca vistas, 6×6 | 12 | 100 % | 100 % | azar, 3 % |
+| Mismas palabras en otro orden, 3 parejas | 12 | 100 % | 100 % | sin orden, 50 % como mucho |
+| Mismas palabras en otro orden, 5 parejas | 12 | 100 % | 100 % | sin orden, 50 % como mucho |
+
+- **Límites**: tarda más cuantas más lecciones tiene, porque repasa: con 16 frases, una
+  conversación de 3 rondas y examen lleva de 10 a 15 minutos, y acierta menos (83 %).
+  Generaliza por palabras y posiciones, no por significado: deduce «red cat» porque «gato»
+  y «rojo» aparecen en otras respuestas, pero no sabe que un gato es un animal. Los
+  sinónimos dependen del léxico.
+
+### Voz
+
+`escuchar()` y `decir(x)` dan voz al cuerpo sin programas externos: el reconocimiento
+(whisper.cpp) y la síntesis (espeak-ng) van dentro del runtime.
+
+```soma
+decir("Hola. ¿Qué quieres que recuerde?")
+oido = escuchar()            # espera hasta 10 s a que hables; "" si nadie habla
+si oido != "" {
+    recordar oido
+    decir("Lo recordaré.")
+}
+```
+
+- `escuchar()` graba del micrófono (PulseAudio/PipeWire) desde que empiezas a hablar hasta
+  0,8 s de silencio (como mucho 30 s) y devuelve el texto. `escuchar("frase.wav")`
+  transcribe un WAV (PCM de 16 bits o float de 32, cualquier frecuencia y canales).
+  Silencio, ruido o música dan `""`: whisper no llega a inventarse «[Música]».
+- `decir(x)` habla por el altavoz y espera a terminar; un número se dice tal cual.
+  `decir(x, "salida.wav")` lo escribe en un WAV (mono, 22 050 Hz) sin sonar.
+- Tarda unos 3 s en entender una frase de 4 s (modelo small, 4 núcleos, carga del modelo
+  incluida). La voz de espeak-ng es robótica pero inmediata.
+- Variables de entorno: `SOMA_WHISPER_MODEL` (otro modelo; por defecto
+  `modelos/ggml-small-q5_1.bin` junto al ejecutable, en el repo o en el directorio
+  actual), `SOMA_VOZ_IDIOMA` (`es`), `SOMA_VOZ_HILOS`, `SOMA_VOZ_COMPLETO=1` (más preciso
+  en frases muy cortas y unas 7 veces más lento), `SOMA_VOZ` (voz de espeak-ng, `es`) y
+  `SOMA_VOZ_VELOCIDAD` (palabras por minuto).
+- Si `escuchar()` devuelve siempre `""`, `SOMA_VOZ_DEBUG=1 soma_sim escuchar` cuenta por
+  la salida de errores el nivel de cada trozo de 100 ms, el umbral, el pico y lo que
+  entendió whisper antes de filtrarlo. Un nivel cercano a 1 en silencio es un micrófono
+  saturado: bajar su ganancia (`pactl set-source-volume @DEFAULT_SOURCE@ 30%`); muchos
+  micrófonos saturan al 100 %.
+- Demo: `examples/vm_voz_demo.soma`, una conversación que recuerda lo que le cuentas y lo
+  responde de viva voz.
+- `soma_sim grabar "salida.wav"` graba igual que `escuchar()` (desde que hablas hasta
+  0,8 s de silencio) pero guarda el audio en vez de transcribirlo. Con eso,
+  `bash benchmarks/grabar_voz.sh` graba las frases de `benchmarks/frases_voz.txt` y
+  `python3 benchmarks/bench_voz.py [modelo.bin…]` compara modelos de whisper sobre esa
+  misma voz: exactitud, parecido y tiempo por modelo (`DETALLE=1` lista cada frase).
+- Para clonar una voz: `python3 tools/voz_dataset.py GRABACION [SALIDA]` corta una
+  grabación larga por sus pausas, la deja en mono a 22 050 Hz y la transcribe en formato
+  LJSpeech (`wavs/0001.wav`, `metadata.csv` con `0001.wav|texto`), que es lo que entrena
+  una voz Piper. Necesita ffmpeg y `make build/bench_voz`. Revisar el texto del
+  `metadata.csv` antes de entrenar. `decir` sigue usando espeak-ng: Piper se entrena
+  aparte y no está integrado.
+
+### Configurar la voz y la persona
+
+`configurar_voz(voz [, velocidad [, tono]])` cambia la voz de `decir`: una voz de
+espeak-ng (`es+f1`…`es+f5` femeninas, `es+m1`…`es+m7` masculinas), las palabras por
+minuto (80–450) y el tono (0–99). `""`, `0` y `-1` dejan lo que había. Manda sobre
+`SOMA_VOZ` y `SOMA_VOZ_VELOCIDAD`, y una voz que espeak-ng no tiene es un error en esa
+llamada. `espeak-ng --voices=es` lista las voces y `espeak-ng --voices=variant` las
+variantes (`+f3`…).
+
+**Persona** (`import persona`, `lib/persona.soma`, escrita en Soma): quién es la IA que
+habla. No es parte del lenguaje: es un diccionario y una llamada a `configurar_voz`.
+
+```soma
+import persona
+ser({"nombre": "Ada", "voz": "es+f3", "velocidad": 165, "tono": 55,
+     "estilo": "cercano"})
+decir("Hola, soy " + persona("nombre"))
+```
+
+`ser(datos)` fija (o cambia) la persona y su voz; `persona(clave)` devuelve ese campo o
+`""`. Los campos aparte de la voz son libres. No se guarda en la memoria: es parte del
+programa. Demo: `examples/vm_voz_demo.soma` (Ada se presenta y responde a «¿cómo te
+llamas?»).
+
+### Procesos y herramientas
+
+Un programa puede ejecutar programas del sistema con la primitiva **`proceso`**, con las
+protecciones en el runtime:
+
+```soma
+r = proceso("date +%H:%M", [], "libre", 10)       # {"ok": 1, "salida": "14:38", "codigo": 0}
+r = proceso("rm --", ["notas.txt"], "confirmar", 5, "borra un archivo")   # pregunta antes
+si r["codigo"] == -1 { imprimir("No me dejaron.") }
+```
+
+- **Sin shell.** `cmd` es el programa y sus argumentos fijos, separados por espacios (se
+  busca en el `PATH`). La lista se añade como argumentos sueltos: un `;`, un `$(…)` o un
+  `*` llegan tal cual al programa y no se ejecutan. Un argumento con espacios va en la
+  lista.
+- **Permiso.** `"confirmar"` pregunta en la terminal antes, mostrando la descripción y la
+  orden completa; se acepta con `s` o `si`. La pregunta va a la terminal (`/dev/tty`), no
+  a la entrada estándar, para que un texto del programa no pueda contestar por el
+  usuario. Sin terminal (un servicio, una tubería desde otra sesión), se deniega.
+  `"libre"` no pregunta: resérvalo para lo que solo mira.
+- **Límites.** `tiempo` (segundos, > 0) corta la ejecución y limita su CPU; la entrada del
+  programa es `/dev/null` y su salida se guarda hasta 64 KB (con `[salida recortada]` si
+  pasa). La salida de errores va a la tuya.
+- **Resultado.** `"ok"` (1 si terminó con código 0), `"salida"` (sin el salto de línea
+  final) y `"codigo"`: el del programa, 127 si no existe, -1 si no se permitió y -2 si se
+  acabó el tiempo.
+- **Rastro.** Cada llamada queda en `audit_log` (acción `proceso`, objeto el comando, con
+  si se permitió y el código), si el programa tiene base de datos.
+- Un script lanzado con `ejecutar` (sandbox) no puede ejecutar procesos.
+
+**Herramientas** (`import herramientas`, `lib/herramientas.soma`, escrita en Soma): una
+lista blanca. El programa declara qué puede usar y solo eso usa.
+
+```soma
+import herramientas
+herramienta("hora", "date +%H:%M", permiso = "libre")
+herramienta("borrar", "rm --", tiempo = 5, descripcion = "borra un archivo")  # confirmar
+imprimir("Son las " + usar("hora")["salida"])
+r = usar("borrar", ["notas.txt"])
+```
+
+`herramienta(nombre, cmd, permiso = "confirmar", tiempo = 10, descripcion = "")` declara;
+`usar(nombre [, args])` devuelve lo mismo que `proceso`, con código -3 si la herramienta no
+está declarada. Demo: `examples/vm_herramientas_demo.soma` (hora, fecha, espacio libre y
+una con confirmación).
+
+### Módulos: `import`
+
+`import nombre` lee `nombre.soma` y lo pone en ese punto del programa: así una red o unas
+funciones se escriben una vez y se usan desde varios programas.
+
+```soma
+neuron LIF { i_ext: 0pA }
+import aprende                  # lib/aprende.soma: la red que aprende a responder
+aprender_con_recompensa(200)
+sec = secuencia_de("hola")
+ensenar(sec, ["buenos", "dias", FIN])
+imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))   # buenos dias
+```
+
+- **Dónde se busca**: junto al programa que lo importa y, si no está, en la carpeta `lib/`
+  de Soma (en el paquete, `/usr/lib/soma/lib`).
+- **Un solo espacio de nombres**: las funciones y las variables globales del módulo son las
+  del programa, como si su código estuviera escrito en el lugar del `import`. Dos
+  funciones con el mismo nombre son un error. Las sentencias sueltas del módulo (por
+  ejemplo, crear sus diccionarios) se ejecutan en ese punto.
+- **Una vez**: importar dos veces el mismo módulo no lo repite. Un ciclo (`a` importa `b`
+  y `b` importa `a`) es un error que muestra la cadena.
+- **Qué no puede tener un módulo**: `neuron`, `synapse`, `network` ni `launch`; eso es del
+  programa principal. Un módulo que necesite neuronas las crea
+  con `crear_neurona` (por eso `aprende` pide una neurona declarada antes del `import`).
+- **Errores**: dicen el fichero, `Sintaxis error aprende.soma l12:c5: ...` o
+  `error VM calc.soma l2:c29: division por cero`.
+- `import nombre como alias` (de la gramática de la tesis) aún no existe: necesita el acceso
+  con punto.
+
+Módulos que trae Soma en `lib/`:
+
+| Módulo | Qué da |
+|---|---|
+| `persona` | quién es la IA y cómo suena: `ser`, `persona` (ver «Configurar la voz y la persona») |
+| `herramientas` | lista blanca de programas: `herramienta`, `usar` (ver «Procesos y herramientas») |
+| `episodica` | quién dijo qué y cuándo: `con_quien`, `interlocutor`, `recuerdos`, `quien_dijo`, `cuando` (ver «Fuente y fecha») |
+| `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `apuntar`/`leer_apunte`, `limpiar`, `FIN`, `responder` (la respuesta comprobada), y para planes `PASO`, `pasos` y `conoce` (ver «Un diálogo que aprende» y «El asistente») |
+
+### El asistente
+
+`examples/asistente.soma` junta todo lo anterior en un programa, **escrito entero en
+Soma**: importa `aprende`, `persona`, `herramientas` y `episodica` de `lib/`, y usa voz
+opcional. No trae respuestas:
+las aprende de ti, y una palabra de la respuesta que empieza por `!` es una **acción** que
+se cambia por su resultado al decirla.
+
+```
+soy Fabian
+Hola, Fabian.
+que hora es
+No se que decir. Enseñame con no: y la respuesta.
+no: son las !hora
+Entendido.
+como te llamas
+son las 15:02                ← con una sola lección, contesta lo único que sabe
+no: me llamo !nombre
+Entendido.
+como te llamas
+me llamo Ada
+dime la hora
+son las 15:02                ← nunca se lo enseñaron así: lo deduce la red
+```
+
+Acciones: `!hora`, `!fecha`, `!espacio` (herramientas), `!nombre` (de la persona), `!tu`
+(con quién habla) y `!hoy` (lo que esa persona le ha contado hoy). Para añadir una,
+declárala con `herramienta(...)` y añade su caso en la función `accion`. Lo que entiende lo decide
+la red, no reglas escritas: entender es aprender qué acción va con cada frase. Con
+`VOZ = verdadero` escucha por el micrófono y habla.
+
+**Planes.** Una respuesta con `;` es un plan de varios pasos. Al cumplirlo, cada paso
+cuyas palabras ya conoce la red se hace como si se lo dijeras (y puede ser otro plan); el
+que no entiende, o lleva una acción `!x`, se dice tal cual. Un paso que repite el propio
+objetivo («compra te» → `ve a la tienda ; compra te`) se dice, y un plan nunca se expande
+dentro de sí mismo (máximo 5 niveles).
+
+```
+empieza el dia
+no: hola !tu ; que hora es
+Entendido.
+buenos dias
+no: empieza el dia ; y sonrie
+Entendido.
+buenos dias
+hola Fabian                  ← «empieza el dia» es otro plan
+son las 15:02                ← «que hora es» lo hace: dice la hora
+y sonrie                     ← no lo entiende: lo dice
+```
+
+En los planes la posición de cada palabra cuenta **dentro de su paso** (`lib/aprende`:
+`ranura(paso, k)`), así que el objeto de «echa te» y el de «compra te» caen en el mismo
+sitio aunque los pasos de antes sean de distinto largo. Eso le deja deducir planes que no
+ha visto: tras `haz te`, `haz cafe`, `compra te` y `compra pan`, a «haz pan» contesta
+`hierve agua ; echa pan ; sirve la taza`. Medido con `benchmarks/bench_planes.py` (4
+verbos × 4 objetos, 8 planes enseñados en 3 rondas, se piden los 8 restantes enteros, 12
+semillas nuevas 110–121): 100 % de los vistos y **76 %** de los nunca vistos (mínimo 50 %;
+azar 6 %), frente a 9 % con la posición contada desde el principio de la respuesta. Lo que
+falla es casi siempre el último paso cuando en ese sitio unos verbos ponen el objeto
+(«seca X», «dame X») y otros una palabra fija («sirve la taza», «cierra»): esa
+interacción verbo×objeto no la deduce. Las respuestas sin `;` no cambian.
+
+**Buscar el plan y comprobar cada paso** (`responder` en `lib/aprende`). Lo de arriba
+dice, en cada posición, la palabra que más dispara; para una meta nueva a veces un paso
+sale mal («lava arroz» → `... ; seca leche`). Por eso, antes de responder, el programa
+comprueba cada paso **con lo que la red aprendió**, sin reglas escritas a mano:
+
+1. *Qué impulsa cada palabra.* Para cada neurona de respuesta se mira qué entrada tiene
+   más peso hacia ella (`conexion` y `peso`). Tras unas lecciones, a «red» la impulsa
+   «rojo», a «seca» la impulsa «lava» y a «leche», «leche». Si varias empatan (una sola
+   lección no deja saber cuál fue), cuentan todas.
+2. *Moldes.* Cada paso enseñado se guarda como molde: sus palabras y, para cada una, de
+   qué sitio de su frase venía lo que la impulsaba. En `seca leche` (tras «lava leche»),
+   «seca» viene del 1.º sitio y «leche» del 2.º, y además «leche» es una copia de la frase.
+   Una palabra que no impulsa nada de su frase es fija.
+3. *Un paso vale* si sigue algún molde: las palabras fijas iguales; en cada sitio con
+   impulso, una palabra a la que impulse la palabra de ese mismo sitio de la frase de
+   ahora y que la red haya aprendido en ese mismo papel («red cat» para «gato rojo»: a
+   «cat» la impulsa «gato», como a «dog» «perro»); y donde el molde copiaba,
+   la palabra de ahora copiada (aunque la red aún no tenga neurona para «arroz» después de
+   «seca»).
+4. Si todo lo más votado vale, se dice tal cual (`responder` devuelve `[respuesta,
+   verdadero]`). Si algún paso no vale, **busca** el plan paso a paso: cada molde,
+   rellenado con las palabras que valen y más votos tienen, es un paso posible, y gana el
+   de más votos en media (contando los del final del paso: `;` o FIN). Una copia sin
+   neurona cuenta con los votos de la palabra del molde: la red vota «aquí va el objeto».
+   Si no encuentra nada, devuelve lo más votado y `falso`: el programa sabe que no está
+   comprobado.
+
+Así la red propone y lo aprendido comprueba; nada se inventa fuera de lo que la red vota.
+Medido con `bench_planes.py` y semillas nuevas (300–311 a 4×4, 300–303 a 6×6), los planes
+nunca vistos salen enteros el **99 %** (mínimo 88 %) a 4×4 y el **100 %** a 6×6, frente a
+66 % y 68 % sin comprobar. Lo que ya hacía no cambia: combinaciones nunca vistas
+(`bench_dialogo_combina.py`, 4×4, semillas 300–307) y orden (`bench_dialogo_orden.py`, 3
+parejas) siguen al 100 %. El fallo que queda mezcla dos moldes del mismo largo cuyas
+palabras tienen el mismo papel: «pesa te» → `lee te peso` (de `pon te encima` y `lee el
+peso`). Probado por partes: sin el **papel** de cada palabra (solo la sustituye una
+aprendida impulsada desde el mismo sitio y en un paso del mismo largo), un molde como
+`hierve agua` daba por buena `seca leche` y la búsqueda casi no cambiaba nada (69 % a 6×6).
+
+El asistente, además, **comprueba que cada paso salió bien antes del siguiente**: si una
+acción falla (una herramienta que no responde, o una `!x` que no sabe hacer), lo dice y
+para el plan, porque los pasos de después suelen depender de él:
+
+```
+despega
+No se que decir. Enseñame con no: y la respuesta.
+no: saluda ; !vuela ; aterriza
+Entendido.
+despega
+saluda
+(no se hacer vuela)
+No he podido con «!vuela»: paro aqui.
+```
 
 ### Funciones
 
@@ -641,12 +1101,19 @@ fn fact(n) {
 fn escala(x, factor: decimal = 10) { retorna x * factor }
 
 imprimir(fact(6), escala(2), escala(2, 3))   # 720, 20 y 6
+imprimir(escala(factor = 3, x = 2))          # 6: argumentos por nombre
 ```
 
 - **Orden**: se pueden llamar antes de definirlas y llamarse entre sí. Solo se definen en el
   nivel superior, no dentro de otro bloque.
-- **Parámetros**: se pasan por posición. Los que tienen valor por defecto van al final, y
-  ese valor es una constante. Las anotaciones `entero`, `decimal`, `booleano`, `texto`,
+- **Parámetros**: se pasan por posición o **por nombre** (`escala(2, factor = 3)`). Los
+  que tienen valor por defecto van al final, y ese valor es una constante. Con nombre, los
+  argumentos van después de los posicionales, en cualquier orden, y se pueden saltar los
+  que tienen valor por defecto (`f(1, c = 5)` deja `b` con el suyo). Un nombre que no es
+  parámetro, uno repetido o un parámetro sin valor ni defecto es un error al compilar.
+  Los valores se calculan en el orden de los parámetros, no en el escrito (importa solo si
+  un argumento tiene efectos, como `leer_texto()`). Las funciones del lenguaje
+  (`longitud`, `conectar`…) solo admiten argumentos por posición. Las anotaciones `entero`, `decimal`, `booleano`, `texto`,
   `lista` y `diccionario` se admiten como documentación; no se comprueban.
 - **Variables**: asignar dentro de una función, con o sin `var`, crea una variable local de
   esa llamada. Las globales se pueden leer pero no modificar: devuelve el valor con
@@ -709,12 +1176,17 @@ PYTHONPATH=src python3 -m soma run   archivo.soma   # compila a C, ejecuta, escr
 PYTHONPATH=src python3 -m soma check archivo.soma   # solo parsea y resume
 PYTHONPATH=src python3 -m soma vmrun archivo.soma [db]  # compila a bytecode y ejecuta
 PYTHONPATH=src python3 -m soma repl                 # reservado (aún no implementado)
+PYTHONPATH=src python3 -m soma --help               # ayuda; --version da la versión
 ```
+
+Instalado con el paquete, es simplemente `soma vmrun archivo.soma`, etc. Los errores van a
+la salida de errores y terminan con código 1.
 
 ### Runtime `soma_sim`
 
 ```sh
 ./build/soma_sim alive
+./build/soma_sim --version            # versión de Soma
 ./build/soma_sim lif   [opciones]     # LIF sola
 ./build/soma_sim izh   [opciones]     # Izhikevich sola
 ./build/soma_sim adex  [opciones]     # AdEx sola
@@ -726,6 +1198,9 @@ PYTHONPATH=src python3 -m soma repl                 # reservado (aún no impleme
 ./build/soma_sim script-save DB NOMBRE PROGRAMA.txt [AUTOR]
 ./build/soma_sim script-info DB NOMBRE
 ./build/soma_sim script-run  DB NOMBRE [TIMEOUT_S]
+./build/soma_sim escuchar [WAV]       # escribe lo que oye (micrófono o WAV)
+./build/soma_sim grabar WAV           # graba del micrófono sin transcribir
+./build/soma_sim decir TEXTO [WAV]    # lo dice (altavoz o WAV)
 ```
 
 `--out -` escribe el CSV a stdout (el resumen va a stderr). `soma_sim --help` lista todas
@@ -849,7 +1324,7 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 |---|---|
 | `unidad invalida para tau_m: se esperaba ms, recibido mV` | unidad incorrecta; usa la de la tabla de la sección 4 |
 | `las sentencias del cuerpo ... aun no estan en la via C` | el programa tiene cuerpo; ejecútalo con `soma vmrun` |
-| `launch record aun no soportado en la VM` (con cuerpo) | quita el cuerpo o el `record` |
+| `launch record no soportado con cuerpo en la VM` | quita el cuerpo o el `record` |
 | `sentencia o declaracion desconocida: ...` | palabra mal escrita o carácter suelto en esa posición |
 | `texto sin cerrar: falta la comilla final` | los textos van en una sola línea; usa `\n` para un salto |
 | `escape no valido en el texto: ...` | para una barra literal escribe `\\` |
@@ -878,17 +1353,37 @@ neurona: `9 / 9 / 18` (ambas vías reproducen la misma red por semilla).
 
 Declaradas y verificadas en el repo:
 
-- El **REPL** no está implementado (`soma repl` lo dice).
+- El **REPL** no está implementado (`soma repl` lo dice y termina con error).
 - El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
 - Cuerpo: no hay `nulo` ni acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
-  funciones no admiten argumentos por nombre ni reasignan globales.
+  funciones no reasignan globales, y las del lenguaje solo admiten argumentos por
+  posición. `import` no admite
+  `como alias`, y un módulo no tiene espacio de nombres propio.
+- El asistente entiende lo que se le ha enseñado y lo que comparte palabras o sinónimos con
+  eso; con pocas lecciones contesta lo único que sabe a cualquier frase. Planifica pasos
+  que se le enseñan, deduce combinaciones verbo-objeto y comprueba cada paso con lo
+  aprendido (y que salió bien antes del siguiente); pero solo arma planes con pasos que
+  tienen la forma de alguno enseñado: no inventa un paso de una forma que nunca vio.
 - `solver` admite `euler`, `midpoint` y `rk4` en la vía C; la VM exige `euler`.
-- Memoria: los embeddings semánticos reales y la búsqueda vectorial indexada están
-  pendientes; el vectorizador por defecto es determinista por hashing (o el comando
-  externo configurado con `SOMA_EMBED_CMD`, del operador). La consolidación por replay de
-  episodios completa (§5.5) también está pendiente.
+- Memoria: la búsqueda vectorial indexada existe (sqlite-vec, `extensions/vec0.so`, si
+  carga), pero falta un modelo semántico propio: el vectorizador por defecto es
+  determinista por hashing (o el comando externo configurado con `SOMA_EMBED_CMD`, del
+  operador). La consolidación por replay de episodios completa (§5.5) también está
+  pendiente.
+- Un script de `ejecutar` que escribe más de 64 KB termina bien, pero solo se muestran los
+  primeros 64 KB, con `[salida recortada]` al final.
+- El registro declarativo de la tesis (tabla `synapses`) admite una sinapsis por pareja:
+  si una pareja tiene una básica y una química, solo se registra la primera. El snapshot
+  (`guardar`/`cargar`) sí las conserva todas.
+- Las filas que guardaron versiones anteriores a diciembre de 2026 tienen como fecha el
+  tiempo simulado en ms, no la fecha real; las nuevas, la fecha real (ver «Memoria por
+  cuerpo y fechas»).
 - Sin backend GPU/Loihi/SpiNNaker ni salida HDF5; el formato documentado es CSV.
+- Voz: solo el idioma que se configure (español por defecto) y una persona hablando;
+  `escuchar` y `decir` bloquean el programa mientras graban, piensan o hablan. Las frases
+  de una o dos palabras se entienden peor (el recorte del contexto que lo hace rápido).
+  Sin modelo de whisper, `escuchar` falla con un error que lo dice; `decir` no lo necesita.
 - El motor es tick-driven por defecto; el kernel de eventos (`event_driven: 1`, vía C) solo
   cubre redes LIF químicas con plasticidad pairwise.
 - El sandbox por capacidades cubre `db:read`, no el diseño completo de §4.9.

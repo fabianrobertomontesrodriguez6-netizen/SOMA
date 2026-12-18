@@ -1,0 +1,50 @@
+# Herramientas: el programa usa comandos del sistema, solo los que declara
+# (lib/herramientas.soma, escrita en Soma sobre la primitiva proceso()).
+#   soma vmrun examples/vm_herramientas_demo.soma
+# Preguntas (una por linea): que hora es / que dia es / cuanto espacio queda /
+# limpia la papelera / adios
+neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+
+import persona
+import herramientas
+ser({"nombre": "Ada"})
+
+# "libre": se usan sin preguntar. Sin shell: cmd es el programa y sus
+# argumentos fijos; lo que se pase a usar() va como argumentos sueltos.
+herramienta("hora", "date +%H:%M", permiso = "libre")
+herramienta("fecha", "date +%d/%m/%Y", permiso = "libre")
+herramienta("espacio", "df -h --output=avail", permiso = "libre", tiempo = 5)
+# "confirmar" (lo normal para lo que cambia algo): pregunta en la terminal.
+# Aqui solo lista la papelera; en un asistente real seria vaciarla.
+herramienta("papelera", "ls", descripcion = "mira la papelera")
+
+fn responder(f: texto) {
+    si contiene(f, "hora") {
+        r = usar("hora")
+        retorna "Son las " + r["salida"] + "."
+    }
+    si contiene(f, "dia") o contiene(f, "día") o contiene(f, "fecha") {
+        retorna "Hoy es " + usar("fecha")["salida"] + "."
+    }
+    si contiene(f, "espacio") {
+        r = usar("espacio", ["/"])
+        si no r["ok"] { retorna "No he podido mirarlo." }
+        retorna "Quedan " + dividir(r["salida"])[1] + " libres."
+    }
+    si contiene(f, "papelera") {
+        r = usar("papelera", ["/tmp"])
+        si r["codigo"] == -1 { retorna "Vale, no la toco." }
+        retorna "Hecho."
+    }
+    retorna "Eso no se hacerlo."
+}
+
+imprimir("Hola, soy " + persona("nombre") + ". Preguntame la hora, el dia o el espacio libre.")
+seguir = verdadero
+mientras seguir y hay_entrada() {
+    f = minusculas(leer_texto())
+    si f == "adios" { seguir = falso }
+    sino si f != "" { imprimir(responder(f)) }
+}
+imprimir("Hasta luego.")

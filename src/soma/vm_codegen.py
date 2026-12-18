@@ -321,7 +321,10 @@ _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
             "recompensar": 31, "neuronas": 32, "conexiones": 33,
             "crear_neurona": 34, "desconectar": 35, "podar": 36, "brotar": 37,
             "plasticidad": 38, "fijar_plasticidad": 39, "calibrar": 40,
-            "aprender_caso": 41}
+            "aprender_caso": 41, "parecido": 42,
+            "escuchar": 43, "decir": 44, "configurar_voz": 45,
+            "fuente": 46, "recuerdos_de": 47, "fuente_de": 48,
+            "fecha_de": 49, "fecha_local": 50, "proceso": 51}
 _ITERABLE = 23  # nativa: la lista que recorre `para x en coleccion`
 # Elementos de un literal que pasan por la pila (256 huecos); los demas se
 # anaden uno a uno a la coleccion ya creada.
@@ -347,7 +350,8 @@ class _Code(list):
 
     def text(self):
         return "".join(
-            line + (f" #@{pos[0]}:{pos[1]}" if pos else "") + "\n"
+            line + (f" #@{pos[0]}:{pos[1]}" if pos else "")
+            + (f"@{pos[2]}" if pos and len(pos) > 2 else "") + "\n"
             for line, pos in zip(self, self.positions))
 
 
@@ -558,7 +562,7 @@ def _emit_body(lines, statements, free=0):
         try:
             _emit_statement(lines, stmt, free)
         except RecursionError:
-            line, column = stmt.pos or (0, 0)
+            line, column = (stmt.pos or (0, 0))[:2]
             raise ValueError(f"VM l{line}:c{column}: expresion demasiado "
                              "larga o anidada: dividela en varias") from None
     lines.pos = outer
@@ -696,11 +700,12 @@ def _finish(lines, program):
     return lines.text()
 
 
-def soma_vm_text(soma_text: str) -> str:
-    """Traduce un programa .soma a texto ensamblador de la VM."""
+def soma_vm_text(soma_text: str, path=None) -> str:
+    """Traduce un programa .soma a texto ensamblador de la VM. path: su
+    fichero, para buscar los `import` junto a el."""
     from src.soma.parser import parse_soma
 
-    program = parse_soma(soma_text)
+    program = parse_soma(soma_text, path)
     if program.launch.record is not None and program.launch.record < 0:
         raise ValueError(
             f"launch record negativo: {program.launch.record}")

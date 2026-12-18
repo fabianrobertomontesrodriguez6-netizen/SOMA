@@ -71,7 +71,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    freopen("/dev/null", "w", stdout);
+    if (freopen("/dev/null", "w", stdout) == NULL) return 1;
     double *times = (double *)malloc((size_t)runs * sizeof(double));
     if (times == NULL) {
         vm_free_program(code, len);

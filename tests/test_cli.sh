@@ -187,6 +187,19 @@ info2=$("$BIN" script-info "$OUT_DIR/soma.db" demo2)
 printf 'JUMP 0\n' > "$OUT_DIR/loop.txt"
 "$BIN" script-save "$OUT_DIR/soma.db" bucle "$OUT_DIR/loop.txt" >/dev/null
 if "$BIN" script-run "$OUT_DIR/soma.db" bucle 1 2>/dev/null; then exit 1; fi
+# Salida larga (>64 KB): antes el padre dejaba de leer, el hijo se
+# bloqueaba al escribir y se informaba timeout. Ahora termina bien y la
+# salida se recorta con aviso.
+printf 'PUSH_CONST 20000\nPUSH_CONST 123456789\nPRINT\nLOOP 1\nHALT\n' > "$OUT_DIR/largo.txt"
+"$BIN" script-save "$OUT_DIR/soma.db" largo "$OUT_DIR/largo.txt" >/dev/null
+largo_out=$("$BIN" script-run "$OUT_DIR/soma.db" largo 3)
+[ "$(printf '%s\n' "$largo_out" | tail -1)" = "[salida recortada]" ]
+[ "$(printf '%s\n' "$largo_out" | head -1)" = "1.23457e+08" ]
+# Un script del sandbox no puede ejecutar procesos (proceso, nativa 51).
+printf 'PUSH_TEXT "echo"\nBUILD_VECTOR 0\nPUSH_TEXT "libre"\nPUSH_CONST 1\nNATIVE_CALL 51 4\nHALT\n' > "$OUT_DIR/herr.txt"
+"$BIN" script-save "$OUT_DIR/soma.db" herr "$OUT_DIR/herr.txt" >/dev/null
+if "$BIN" script-run "$OUT_DIR/soma.db" herr 3 2>"$OUT_DIR/herr.err"; then exit 1; fi
+grep -q "sandbox no puede ejecutar procesos" "$OUT_DIR/herr.err"
 
 echo "CLI OK: LIF 250pA=$spikes spikes, LIF 0pA=0, Izh I=10 $izh_spikes spikes, Izh I=0 0"
 echo "CLI OK: two chemical pre=$chem_pre post=$chem_post; basic pre=$basic_pre post=$basic_post"

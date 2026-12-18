@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "vm.h"
@@ -306,6 +307,32 @@ static void test_vm_texts(void)
     CHECK(run_text(vm, "PUSH_CONST 1\nMEM_RECALL\nHALT\n") == -1);
     vm_destroy(vm);
 
+    /* dividir con separador en 200 trozos: crearlos mueve vm->texts, donde
+     * esta el separador (ASan lo veia como uso tras liberar). */
+    vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm != NULL) {
+        char prog[1024], expected[512];
+        size_t n = 0, m = 0;
+        n += (size_t)snprintf(prog, sizeof(prog), "PUSH_TEXT \"");
+        for (int i = 0; i < 200; ++i) {
+            prog[n++] = 'a';
+            expected[m++] = 'a';
+            if (i < 199) {
+                prog[n++] = ',';
+                expected[m++] = '-';
+            }
+        }
+        expected[m] = '\0';
+        snprintf(prog + n, sizeof(prog) - n,
+                 "\"\nPUSH_TEXT \",\"\nNATIVE_CALL 19 2\n"
+                 "PUSH_TEXT \"-\"\nNATIVE_CALL 18 2\nHALT\n");
+        CHECK(run_text(vm, prog) == 0);
+        text = vm_stack_top_text(vm);
+        CHECK(text != NULL && strcmp(text, expected) == 0);
+        vm_destroy(vm);
+    }
+
     VmInstr *code = NULL;
     size_t len = 0;
     const char *bad[] = {
@@ -409,6 +436,56 @@ static void test_vm_synapse(void)
     CHECK(vm_stack_top(vm, &top) == 0);
     CHECK(top > 0.0);
     vm_destroy(vm);
+}
+
+/* Snapshot con el numero de cada sinapsis: una pareja puede tener una
+ * basica y una quimica (antes `guardar` fallaba: la clave era la pareja) y
+ * cargar conserva los numeros (antes se reordenaban por (pre, post)). */
+static void test_snapshot_keeps_synapse_numbers(void)
+{
+    char tmpl[] = "/tmp/soma_vm_synidx_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm,
+        "PUSH_CONST 0\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 0\nNEW_NEURON\nPOP\n"
+        /* 0: 1->0 quimica; 1: 0->1 quimica; 2: 0->1 basica */
+        "PUSH_CONST 1\nPUSH_CONST 0\nPUSH_CONST 5\nPUSH_CONST 1\n"
+        "NEW_SYNAPSE\n"
+        "PUSH_CONST 0\nPUSH_CONST 1\nPUSH_CONST 7\nPUSH_CONST 1\n"
+        "NEW_SYNAPSE\n"
+        "PUSH_CONST 0\nPUSH_CONST 1\nPUSH_CONST 3\nPUSH_CONST 2\n"
+        "NEW_SYNAPSE_BASIC\n"
+        "SNAPSHOT_SAVE \"num\"\n"
+        "HALT\n") == 0);
+    vm_destroy(vm);
+    CHECK(query_count(tmpl,
+        "SELECT COUNT(*) FROM snapshot_synapses WHERE brain='num';") == 3);
+
+    /* Cargar y volver a guardar con otro nombre: mismos numeros. */
+    vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm, "SNAPSHOT_LOAD \"num\"\nSNAPSHOT_SAVE \"num2\"\n"
+                       "HALT\n") == 0);
+    vm_destroy(vm);
+    CHECK(query_count(tmpl,
+        "SELECT pre_idx FROM snapshot_synapses"
+        " WHERE brain='num2' AND syn_idx=0;") == 1);
+    CHECK(query_count(tmpl,
+        "SELECT CAST(conductance AS INTEGER) FROM snapshot_synapses"
+        " WHERE brain='num2' AND syn_idx=1;") == 7);
+    CHECK(query_count(tmpl,
+        "SELECT is_basic FROM snapshot_synapses"
+        " WHERE brain='num2' AND syn_idx=2;") == 1);
+    unlink(tmpl);
 }
 
 static void test_snapshot_session_tx_list(void)
@@ -682,6 +759,120 @@ static void test_hybrid_replay_optimistic(void)
     unlink(tmpl);
 }
 
+/* Ejecuta SQL suelto sobre la BD de un test. */
+static void exec_sql(const char *db_path, const char *sql)
+{
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(db_path, &db) == 0);
+    if (db == NULL) return;
+    char *err = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
+    if (rc != 0) fprintf(stderr, "exec_sql: %s\n", err != NULL ? err : "?");
+    CHECK(rc == 0);
+    sqlite3_close(db);
+}
+
+/* Una sesion que no se cierra no bloquea el cuerpo para siempre: se aborta
+ * al terminar el programa, y al abrir se aborta la de un proceso de esta
+ * maquina que ya no existe (kill -9). La de un proceso vivo si bloquea. */
+static void test_vm_sessions_dont_block(void)
+{
+    char tmpl[] = "/tmp/soma_vm_ses_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    unlink(tmpl);
+
+    Vm *vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm, "SESSION_OPEN \"c\"\nHALT\n") == 0);
+    vm_destroy(vm); /* sin SESSION_CLOSE */
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM sessions"
+                            " WHERE estado='abortada';") == 1);
+
+    /* Proceso muerto de esta maquina con la sesion abierta. */
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    CHECK(child > 0);
+    waitpid(child, NULL, 0);
+    char host[256];
+    CHECK(gethostname(host, sizeof(host)) == 0);
+    host[sizeof(host) - 1] = '\0';
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO sessions(id, brain_id, inicio, estado,"
+             " version_inicio, pid, host) VALUES('muerta', 'c', 'x', 'abierta',"
+             " 0, %ld, '%s');", (long)child, host);
+    exec_sql(tmpl, sql);
+    vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm, "SESSION_OPEN \"c\"\nSESSION_CLOSE\nHALT\n") == 0);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM sessions WHERE id='muerta'"
+                            " AND estado='abortada';") == 1);
+
+    /* Proceso vivo (este) con la sesion abierta: conflicto. */
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO sessions(id, brain_id, inicio, estado,"
+             " version_inicio, pid, host) VALUES('viva', 'c', 'x', 'abierta',"
+             " 0, %ld, '%s');", (long)getpid(), host);
+    exec_sql(tmpl, sql);
+    CHECK(run_text(vm, "SESSION_OPEN \"c\"\nHALT\n") == -1);
+    CHECK(strstr(vm_error(vm), "conflicto al abrir") != NULL);
+    vm_destroy(vm);
+
+    /* Olvidar por saliencia solo borra en el cuerpo actual. */
+    vm = vm_create(tmpl);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm, "PUSH_CONST 0.1\nMEM_STORE \"debil default\"\n"
+                       "SESSION_OPEN \"c2\"\n"
+                       "PUSH_CONST 0.1\nMEM_STORE \"debil c2\"\n"
+                       "PUSH_CONST 0.5\nMEM_FORGET\nSESSION_CLOSE\nHALT\n")
+          == 0);
+    vm_destroy(vm);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM engrams"
+                            " WHERE contenido='debil default';") == 1);
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM engrams"
+                            " WHERE contenido='debil c2';") == 0);
+
+    /* Las fechas son reales (UTC, ISO 8601), no el tiempo simulado. */
+    CHECK(query_count(tmpl, "SELECT COUNT(*) FROM sessions WHERE id='1'"
+        " AND inicio GLOB '20[0-9][0-9]-[01][0-9]-[0-3][0-9]T*Z'"
+        " AND abs(julianday('now') - julianday(inicio)) < 1;") == 1);
+    unlink(tmpl);
+}
+
+/* Triplet: una sinapsis quieta sigue haciendo decaer sus trazas. La post
+ * dispara (sube r_post) y calla 1 s; un spike pre ya no debe deprimir. Antes
+ * la traza se quedaba congelada en 1 y el peso bajaba de 0.5 a 0.488. */
+static void test_vm_triplet_quiet_traces_decay(void)
+{
+    Vm *vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm == NULL) return;
+    CHECK(run_text(vm,
+        "PUSH_CONST 1\nSET_PLASTICITY\n"
+        "PUSH_CONST 0\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 400\nNEW_NEURON\nPOP\n"
+        "PUSH_CONST 0\nPUSH_CONST 1\nPUSH_CONST 1\nPUSH_CONST 1\nNEW_SYNAPSE\n"
+        "PUSH_CONST 2000\nTICK\n"
+        "PUSH_CONST 1\nPUSH_CONST 0\nACT\nPOP\n"
+        "PUSH_CONST 10000\nTICK\n"
+        "PUSH_CONST 0\nNATIVE_CALL 28 1\n"
+        "PUSH_CONST 0\nPUSH_CONST 5000\nACT\nPOP\n"
+        "PUSH_CONST 15\nTICK\n"
+        "PUSH_CONST 0\nPUSH_CONST 0\nACT\nPOP\n"
+        "PUSH_CONST 100\nTICK\n"
+        "PUSH_CONST 0\nNATIVE_CALL 28 1\nSUB\nHALT\n") == 0);
+    double drop = 1.0;
+    CHECK(vm_stack_top(vm, &drop) == 0);
+    CHECK_NEAR(drop, 0.0, 1e-9);
+    vm_destroy(vm);
+}
+
 static double vm_pair_post_spikes(const char *prefix)
 {
     Vm *vm = vm_create(NULL);
@@ -720,7 +911,9 @@ static void test_vm_new_models_and_dt(void)
         CHECK_NEAR(top, 2.0, 1e-12);
         vm_destroy(vm);
     }
-    /* Hodgkin-Huxley: i_ext=10 uA/cm2 -> 4 spikes en 200 ms. */
+    /* Hodgkin-Huxley: i_ext=10 uA/cm2 -> 14 spikes en 200 ms (~70 Hz, igual
+     * con cualquier dt; antes solo se veia el cruce del ultimo subpaso y con
+     * dt 0.1 salian 4). */
     {
         Vm *vm = vm_create(NULL);
         CHECK(vm != NULL);
@@ -730,7 +923,7 @@ static void test_vm_new_models_and_dt(void)
             "PUSH_CONST 2000\nTICK\nPUSH_CONST 0\nSPIKES\nHALT\n") == 0);
         double top = 0.0;
         CHECK(vm_stack_top(vm, &top) == 0);
-        CHECK_NEAR(top, 4.0, 1e-12);
+        CHECK_NEAR(top, 14.0, 1e-12);
         vm_destroy(vm);
     }
     /* Multi2: entrada somatica 250 pA -> 2 spikes en 100 ms. */
@@ -1364,10 +1557,20 @@ static void test_vm_engram_metadata(void)
     CHECK(run_text(vm,
         "PUSH_CONST 0.5\nMEM_STORE \"mal\" 9\nHALT\n") == -1);
 
+    /* Cada cuerpo solo ve sus recuerdos: sin sesion (cuerpo default) no
+     * encuentra "uno", que es de cuerpo1. */
+    {
+        double top = 0.0;
+        CHECK(run_text(vm, "MEM_RECALL \"uno\"\nHALT\n") == 0);
+        CHECK(vm_stack_top(vm, &top) == 0);
+        CHECK_NEAR(top, -1.0, 1e-12);
+        CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    }
     /* Cada recuperacion incrementa veces_acceso. */
+    CHECK(run_text(vm, "SESSION_OPEN \"cuerpo1\"\nHALT\n") == 0);
     CHECK(run_text(vm, "MEM_RECALL \"uno\"\nHALT\n") == 0);
     CHECK(run_text(vm, "POP\nMEM_RECALL \"uno\"\nHALT\n") == 0);
-    CHECK(run_text(vm, "POP\nHALT\n") == 0);
+    CHECK(run_text(vm, "POP\nSESSION_CLOSE\nHALT\n") == 0);
     CHECK(query_count(tmpl,
         "SELECT COUNT(*) FROM engrams WHERE contenido='uno'"
         " AND veces_acceso>=2;") == 1);
@@ -1378,7 +1581,7 @@ static void test_vm_engram_metadata(void)
         "SELECT COUNT(*) FROM engrams WHERE saliencia>0.8;") == 1);
     CHECK(query_count(tmpl,
         "SELECT COUNT(*) FROM sessions WHERE brain_id='cuerpo1'"
-        " AND estado='cerrada';") == 1);
+        " AND estado='cerrada';") == 2);
     CHECK(query_count(tmpl,
         "SELECT COUNT(*) FROM sessions WHERE id='1';") == 1);
     vm_destroy(vm);
@@ -1545,6 +1748,7 @@ int main(void)
     test_memory_persists();
     test_forget_consolidate_and_scripts();
     test_snapshot_session_tx_list();
+    test_snapshot_keeps_synapse_numbers();
     test_vm_v2_ops();
     test_hybrid_replay_optimistic();
     test_vm_new_models_and_dt();
@@ -1561,6 +1765,8 @@ int main(void)
     test_vm_collections_values();
     test_bad_program();
 
+    test_vm_triplet_quiet_traces_decay();
+    test_vm_sessions_dont_block();
     if (failures != 0) {
         fprintf(stderr, "%d test(s) fallaron\n", failures);
         return 1;

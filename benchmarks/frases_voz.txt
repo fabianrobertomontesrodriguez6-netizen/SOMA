@@ -1,0 +1,18 @@
+# Frases para comparar modelos de whisper con una voz real
+# (benchmarks/grabar_voz.sh las graba, bench_voz.py las puntua).
+# Una por linea; varias formas validas separadas por « | ».
+Hola.
+Adiós.
+Sí.
+Gracias.
+¿Qué hora es?
+Mi coche es rojo.
+¿De qué color es mi coche?
+Apaga la luz del salón.
+No, eso no es lo que te he pedido.
+La reunión es el jueves a las cuatro. | La reunión es el jueves a las 4.
+Pon una alarma a las siete y media. | Pon una alarma a las 7 y media. | Pon una alarma a las 7:30.
+Escribe una nota: comprar pan, leche y huevos.
+Busca en la memoria lo que te dije ayer.
+¿Cuánto es doscientos treinta y cuatro por doce? | ¿Cuánto es 234 por 12? | ¿Cuánto es 234 x 12?
+Recuérdame mañana que tengo que llamar a mi hermana por la tarde.

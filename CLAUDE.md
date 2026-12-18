@@ -7,9 +7,11 @@ mitad: traspaso (qué hay commiteado, qué falta y decisiones tomadas).
 
 ## Proyecto
 
-Soma: lenguaje de simulación neuronal. Frontend Python sin dependencias
+Soma: lenguaje de simulación neuronal **para construir IAs** (algo como DeepSeek)
+que mejoren con las interacciones, no con entrenamiento previo. El lenguaje no es
+un agente: `examples/asistente.soma` y `lib/` son programas hechos con él. Frontend Python sin dependencias
 (`src/soma/`) + runtime C11 (`src/runtime/`). Docs de proyecto (tesis,
-informes) en `../Documentos` (repo **INFORMES-DOCUMENTACION**, rama
+informes) en `../../Documentos/SOMA` (repo **INFORMES-DOCUMENTACION**, rama
 `documentacion-soma`); código en
 https://github.com/fabianrobertomontesrodriguez6-netizen/SOMA.
 Código, comentarios, mensajes de error y docs van en español.
@@ -20,6 +22,7 @@ Código, comentarios, mensajes de error y docs van en español.
 make                 # compila build/soma_sim
 make test            # suite completa (C + CLI + frontend, <1 min) — debe estar verde
 make bench           # benchmarks de red y comparativa
+make deb             # dist/soma_VERSION_ARCH.deb, probado al final (tools/empaquetar_deb.sh)
 
 # Un solo test de frontend (unittest; Clase.metodo)
 python3 tests/test_frontend.py TestVmCodegen.test_vmrun_variable_dt
@@ -36,7 +39,18 @@ python3 -m src.soma check|run|vmrun examples/example1_neuron.soma [db]   # db so
 make clean && make test CFLAGS="-std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined"
 ```
 
+- Voz: `git submodule update --init` (whisper.cpp) y `make modelos`
+  (`modelos/ggml-small-q5_1.bin`, ~190 MB, ignorado por git). whisper.cpp
+  se compila una vez en `build-deps/` (`make clean` no lo borra;
+  `make distclean` sí). Tras cambiar el submódulo, `make distclean`: make
+  no detecta el cambio. Sin modelo, `make test` salta la ida y vuelta.
 - No hay linter: el C compila con `-Wall -Wextra -Werror`.
+- Versión: fichero `VERSION` (única fuente; el Makefile la pasa a `main.c`
+  como `SOMA_VERSION`). Paquete: instala en `/usr/lib/soma` una copia con
+  la forma del repo (`build/soma_sim`, `src/`, `extensions/`, `modelos/`)
+  porque el frontend y el runtime localizan todo por su propia ruta; así no
+  hay rutas de sistema en el código. `make deb` compila aparte en
+  `build/deb` con `MODELOS_DIR=/usr/lib/soma/modelos`.
 - GitHub ejecuta `make test` y la pasada ASan/UBSan en cada subida
   (`.github/workflows/tests.yml`). Ver el resultado: `gh run list`.
 - `soma run` recompila `neuron.c`/`synapse.c`/`sim.c` con `gcc` en cada
@@ -66,7 +80,7 @@ neurons, synapses, networks, launch, body) y ahí se bifurca:
   neuronas, solo LIF y solo Euler; sin ruido, adaptación ni `event_driven`.
 
 **Cuerpo del lenguaje.** La sintaxis sigue la gramática de la tesis
-(`../Documentos/TESIS.md`, apéndice A): consultarla antes de añadir
+(`../../Documentos/SOMA/TESIS.md`, apéndice A): consultarla antes de añadir
 construcciones. El parser produce `Expr` (las constantes quedan como
 `float`) y `_emit_body` las compila a saltos con **destinos absolutos**:
 `lines` debe tener una instrucción por elemento, sin insertar nada delante
@@ -104,12 +118,20 @@ Unidades: ms, mV, pA, MΩ, nS (HH usa µA/cm²).
   `sqlite3.h`; una función nueva de SQLite se declara al principio.
 - `RUN_SCRIPT` lanza el propio binario como hijo (`vm-sandbox-child`) con
   límites de CPU/memoria y la DB en solo lectura.
-- Entorno: `SOMA_VEC0_PATH` (extensión vec0), `SOMA_EMBED_CMD` (embedder:
+- Entorno: `SOMA_WHISPER_MODEL`, `SOMA_VOZ_*` (ver `voz.h`),
+  `SOMA_VEC0_PATH` (extensión vec0), `SOMA_EMBED_CMD` (embedder:
   texto por stdin, 64 floats por stdout; si falla, hashing interno),
   `SOMA_LEXICO_DIR` (carpeta del léxico, sin rutas de reserva),
   `SOMA_SIMILAR_MIN` (coseno mínimo de `recuperar_similar` con embedder),
   `SOMA_AUTHOR` (procedencia de scripts), `SOMA_SIM_BIN` (binario del
   sandbox cuando el proceso no es `soma_sim`).
+
+**`voz.c`** (nativas 43 `escuchar`, 44 `decir`): whisper.cpp enlazado
+estático (C++: `-lstdc++`, `-fopenmp`), micrófono/altavoz por
+`libpulse-simple` y síntesis con libespeak-ng **sin cabeceras**: sus
+prototipos están declarados a mano en `voz.c` (como SQLite) y se enlaza
+`-l:libespeak-ng.so.1`. Estado global (modelo y espeak cargados una vez por
+proceso).
 
 **Añadir un opcode** toca: enum y comentario de semántica en `vm.h`, `case`
 en `vm_run`, tabla de nombres del ensamblador al final de `vm.c` (y
@@ -143,7 +165,7 @@ partir de la Fase 3»): fiarse del código y de esa guía.
 - Bench 100k medido: marginal 17.8 ms/paso con ~10⁶ sinapsis;
   generación O(E) por salto geométrico (100k en ~0.4 s, 200k en
   ~1.9 s — antes O(N²): 49 s y 193 s). Informe de máxima potencia:
-  `../Documentos/BENCHMARK_maximo_SOMA.md`.
+  `../../Documentos/SOMA/BENCHMARK_maximo_SOMA.md`.
 - Validación externa: Brian2 (18.2 vs 18.3 ms) y NEURON 9.0.2
   (Δv=0.023 mV, Δcruce=0.05 ms) — `benchmarks/bench_neuron.py`.
 - Tablas del prototipo también literales: `scripts`/`script_versions`
@@ -153,6 +175,266 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   sqlite-vec (`extensions/vec0.so`, tabla `engram_vec`, KNN en la
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
+
+## Lo del asistente, en Soma (rama `voz`, 2026-12-18)
+
+DECISIÓN del usuario: el lenguaje es para neurociencia e ingeniería de IA;
+**todo lo propio de un asistente se escribe en Soma** (bibliotecas de `lib/`),
+y en el runtime solo quedan primitivas generales. No volver a meter conducta
+de agente en el parser o la VM.
+
+- Primitivas (nativas, sin huecos): 45 `configurar_voz(voz [, vel [, tono]])`
+  (`vm_native_configure_voice`), 46 `fuente([n])`, 47 `recuerdos_de(fuente,
+  desde, hasta)`, 48 `fuente_de(t)`, 49 `fecha_de(t)`, 50 `fecha_local([dias])`
+  (`vm_native_memory_source`; `vm->fuente` va a `engrams.quien`), 51
+  `proceso(cmd, args, permiso, tiempo [, descripcion])` (`vm_native_tool`:
+  sin shell, confirmación por `/dev/tty`, tiempo, 64 KB, `audit_log` con
+  acción `proceso`, prohibida en el sandbox).
+- Bibliotecas: `lib/persona.soma` (`ser`, `persona`), `lib/herramientas.soma`
+  (`herramienta`, `usar`; lista blanca, código -3 si no está declarada),
+  `lib/episodica.soma` (`con_quien`, `interlocutor`, `recuerdos`, `quien_dijo`,
+  `cuando`; los periodos se calculan en Soma con `fecha_local`, «semana» =
+  desde hace 7 días naturales).
+- Ya no existen `persona { }`, `herramienta x { }` ni las nativas viejas; el
+  parser da un error que dice qué `import` usar. `Program.persona` y
+  `.herramientas` y el resumen «; persona X» de `soma check` se quitaron.
+- Las secciones de abajo (Persona, Memoria episódica, Herramientas) son la
+  historia de la primera versión; manda esta.
+
+## Persona (rama `voz`, 2026-12-17; paso 2 de la ola SIGUIENTE)
+
+`persona { nombre: "Ada", voz: "es+f3", velocidad: 165, tono: 55, estilo:
+"…" }` + `persona(clave)`. Tests en `TestPersona`; demo en
+`examples/vm_voz_demo.soma`.
+
+- El parser (`_parse_persona`) lo convierte en la **primera sentencia del
+  cuerpo**: llamada a la nativa interna `_persona` (45) con un diccionario
+  literal. No hay opcode ni sección nueva en el emisor; `_persona` no está
+  en `FUNCTIONS`, así que el usuario no puede llamarla.
+- La VM guarda el diccionario en `vm->persona`, que es raíz del recolector
+  (`vm_collect`). `persona(clave)` es la nativa 46.
+- `voz_configurar` (voz.c) fija voz/velocidad/tono por encima de
+  `SOMA_VOZ*` y comprueba ya la voz (error en la línea de `persona`); se
+  aplica en la siguiente síntesis. Cambiar de voz en espeak-ng devuelve la
+  velocidad a la de la voz: por eso se reaplican las tres juntas.
+- No se persiste en la DB (decisión: es parte del programa).
+
+## Memoria episódica (rama `voz`, 2026-12-17; paso 3)
+
+`interlocutor([nombre])`, `recuerdos(quien [, cuando])`, `quien_dijo(t)`,
+`cuando(t)`: nativas 47–50 (`vm_native_episodic`). Tests en
+`TestEpisodic`; demo `examples/vm_episodica_demo.soma`.
+
+- Columna nueva `engrams.quien` (extensión del Apéndice B; `procedencia`
+  sigue siendo la sesión). Se añade con un ALTER **después** de las
+  migraciones literales, que rehacen `engrams` sin ella.
+- `vm->interlocutor` es estado de la VM (no se persiste); `vm_mem_store`
+  lo guarda en cada recuerdo.
+- Fechas: todo en SQL con `'localtime'` (sin `timegm`, el fichero es POSIX
+  estricto). Filas con tiempo simulado se excluyen con `VM_ISO_LIKE`.
+- Plan original: `recordar(texto, quien)` y `recuperar_de("ayer")`; se
+  cambió a interlocutor fijo porque un asistente sabe con quién habla.
+
+## Herramientas (rama `voz`, 2026-12-17; paso 4)
+
+`herramienta nombre { cmd, permiso, tiempo, descripcion }` + `usar(nombre
+[, args])`: nativas 51 (interna, registra) y 52 (`vm_native_tool`). Tests en
+`TestTools` y `test_cli.sh` (sandbox); demo `vm_herramientas_demo.soma`.
+
+- Sin shell: `execvp` con `cmd` partido por espacios + args sueltos.
+- `confirmar` (por defecto) pregunta por `/dev/tty`; sin terminal, deniega.
+  Los tests corren con `start_new_session=True` para no quedarse esperando
+  si alguien pasa la suite desde una terminal; la confirmación se prueba con
+  `script(1)`.
+- `vm_child_collect` (lectura con tiempo límite y recorte a 64 KB) es común
+  al sandbox y a las herramientas.
+- `vm->readonly` marca el hijo del sandbox: ahí `usar` falla.
+
+## import y asistente (rama `voz`, 2026-12-17; paso 7)
+
+`import nombre` (`_parse_import`): busca `nombre.soma` junto al programa y
+luego en `lib/` (ROOT/lib; en el paquete `/usr/lib/soma/lib`). El módulo se
+analiza con su propio `Parser` que **comparte** `_variables` y `_functions`
+(un espacio de nombres); su cuerpo se añade en el punto del import. Una vez
+por módulo; ciclos y declaraciones (neuron, persona…) son error. Posiciones
+del módulo: `_tag_positions` las pasa a (línea, col, fichero) y el
+ensamblador las anota `#@L:C@fichero`; `VmInstr.file` las lleva y
+`main.c` imprime `error VM fichero lL:cC`. `parse_soma`/`soma_vm_text`
+reciben `path` para resolver imports (sin él, el directorio actual).
+
+- `lib/aprende.soma` es el núcleo de `vm_dialogo_aprende_demo` (sacado tal
+  cual; los benchmarks del diálogo siguen pasando por la demo).
+- `examples/asistente.soma`: aprende respuestas con acciones `!x` que
+  `accion()` sustituye (herramientas, persona, interlocutor, `recuerdos`).
+  Tests: `TestImport`, `TestAssistant`.
+- Detalle: el apunte de la red se guarda con `interlocutor("")`, o saldría
+  en `recuerdos` de la persona.
+
+## Planes (rama `voz`, 2026-12-17; paso 6)
+
+`no: A ; B ; C` enseña un plan (respuesta con la palabra `PASO` = `;`).
+`cumplir`/`hacer` en `examples/asistente.soma`: cada paso que `conoce` (todas
+sus palabras con neurona, sin crear ninguna) y sin acción `!x` se pasa por la
+red como una frase; el resto se dice. Sin bucles: `vistos` (camino) y máx. 5
+niveles; un paso igual a su objetivo se dice. Test `TestAssistant.test_plans`;
+benchmark `benchmarks/bench_planes.py` (`LIB=` cambia la biblioteca, `VER=1`).
+
+- `lib/aprende`: `ranuras` es ahora un diccionario por `ranura(paso, k)`:
+  `"k"` en el primer paso (las respuestas sin `;` y los apuntes viejos `rK`
+  quedan igual, suite entera verde sin tocar nada) y `"paso.k"` después.
+- Resultado (4×4, semillas 110–121): nunca vistos 76 % (mín. 50) frente a 9 %
+  con posición absoluta; azar 6 %. Falla el último paso cuando ese sitio es el
+  objeto para unos verbos y una palabra fija para otros (interacción).
+- `s` no vale como variable (unidad): por eso `np`.
+
+**Buscar y comprobar (2026-12-18)**: `responder(sec)` en `lib/aprende` →
+`[respuesta, comprobada]`; lo usan la demo del diálogo y el asistente en vez de
+`leer_respuesta(activar(...))`. La red propone (lo más votado) y lo aprendido
+comprueba cada paso: *impulsores* (entradas de más peso hacia la neurona, con
+empate a `DUDA` = 0.02), *moldes* (cada paso enseñado: por palabra, sitios de su
+frase que la impulsaban, o el suyo si es copia) y *papeles* (`memo["papeles"]`:
+«posición|palabra» → «sitios|largo»). Si algún paso no vale, rellena cada molde
+con lo más votado que vale y elige por votos medios (incluido `;`/FIN del final).
+Sin nada, devuelve lo de siempre con `falso`. Tests:
+`TestLearningDialogue.test_searches_and_checks_plan_for_new_goal`.
+- Medido (semillas nuevas 300–311/300–303): nunca vistos 99 % (4×4, mín. 88) y
+  100 % (6×6) frente a 66 % y 68 %; combina y orden siguen al 100 %. Las
+  semillas 110–113 y 200–211 se usaron para ajustar.
+- Lo que hizo falta, probado por partes: el copia-desde-sitio solo (69→78 %);
+  sin papeles, `hierve agua` validaba `seca leche` (6×6 igual que antes); con
+  sitios de impulso en vez del propio en las copias salía `seca lava`.
+- Fallo que queda: mezcla moldes del mismo largo con papeles iguales
+  (`lee te peso` de `pon te encima` + `lee el peso`).
+- El asistente comprueba además que cada paso **salió bien**: `accion` devuelve
+  `[texto, bien]`, `cumplir`/`hacer` devuelven si todo fue bien y el plan para
+  con «No he podido con «paso»: paro aqui.» (`TestAssistant.test_plan_stops_when_a_step_fails`).
+
+## Ola EN CURSO: voz (rama `voz`, 2026-12-17)
+
+Paso 1 de la ola SIGUIENTE. Decisión: voz **dentro del proceso** (whisper.cpp
+como submódulo y libespeak-ng), no programas externos por variable de
+entorno como `SOMA_EMBED_CMD`. Hecho y en verde (`make test` + ASan):
+`escuchar([wav])`, `decir(x [, wav])`, `soma_sim escuchar|decir|grabar`,
+`TestVoice`, demo `examples/vm_voz_demo.soma`, CI con submódulo y paquetes,
+docs en `LENGUAJE.md` («Voz»), banco de voz (`benchmarks/frases_voz.txt`,
+`grabar_voz.sh`, `bench_voz.c`/`bench_voz.py` compara modelos) y
+`tools/voz_dataset.py` (corta una grabación por pausas y la transcribe en
+LJSpeech a 22 050 Hz para entrenar una voz Piper).
+
+- Velocidad: el codificador de whisper trabaja sobre 30 s; recortar
+  `audio_ctx` a la duración + 64 da ~3 s por frase frente a ~21 s (small,
+  4 núcleos), a cambio de algo de precisión en frases muy cortas
+  (`SOMA_VOZ_COMPLETO=1` lo desactiva). `SOMA_VOZ_DEBUG=1` muestra por
+  stderr nivel, umbral, pico y el texto crudo de whisper. Modelos base: más rápidos pero
+  entienden bastante peor; se descartaron.
+- Alucinaciones: whisper devuelve «[Música]»/«[Silencio]» con silencio o
+  ruido. Se filtra por energía (pico < 0.003 → "" sin cargar el modelo),
+  `no_speech_prob` > 0.6 y quitando `[…]`, `(…)`, `*…*`.
+- espeak-ng es robótico: con su voz, palabras sueltas («adiós») se oyen mal;
+  los tests usan frases largas. Piper sonaría mejor (no instalado).
+- Falta: probarlo con voz real por micrófono (solo se comprobó que el
+  micrófono abre y devuelve "" en silencio), entrenar/probar la voz Piper y
+  publicar. El informe está escrito: §29 de
+  `SOMA_modelos_sinapsis_topologias.md` en el repo de docs.
+
+## Ola: palabras, combinaciones y secuencias (2026-12-17)
+
+Objetivo del usuario: que el diálogo aprenda de las respuestas, deduzca
+combinaciones no vistas y aprenda el orden. Demo
+`examples/vm_dialogo_aprende_demo.soma`; nativa 42 `parecido(a, b)`; tests en
+`TestLearningDialogue` y `test_parecido_relates_two_words`; benchmarks
+`bench_dialogo_aprende.py` (N frases), `bench_dialogo_combina.py` (N×N
+animal-color) y `bench_dialogo_orden.py` (K parejas con el orden invertido).
+Resultados con semillas nuevas (100–111) en `docs/LENGUAJE.md` («Un diálogo
+que aprende») y en el informe §27.
+
+- **Desnormales**: el 90 % del tiempo del diálogo eran conductancias y trazas
+  decayendo en números desnormales. `syn_flush` (synapse.h) corta a 0 por
+  debajo de 1e-200 en C, VM y eventos: bit a bit idéntico en 25
+  configuraciones, 7× más rápido. Si aparece otro decaimiento sin fin,
+  pasarlo también por `syn_flush`.
+- **Sinapsis quieta** = sin g, sin pendiente y, en triplet/BCM, con trazas a
+  0 (`chemical_traces_zero`). Antes las trazas se congelaban en 1 tras un
+  spike post; arreglado en `sim.c` y `vm_do_tick` a la vez (equivalencia),
+  fijado por `test_vm_triplet_quiet_traces_decay`. Cambia <1 % los spikes
+  de las redes triplet.
+- **Respuesta por partes + regla contrastiva** (ya en el prototipo): es lo
+  que generaliza (100 % en combinaciones 4×4 y 6×6 nunca vistas).
+- **Sinónimos**: una palabra nueva con `parecido` en [0.6, 1) comparte la
+  neurona de la conocida. Parecido 1 sin ser idéntica = otra tilde («té» y
+  «te»): no se une. Las palabras con tilde diacrítica (lista en
+  `vm_is_diacritic_word`) solo se parecen a sí mismas: el léxico unía «cómo»
+  con «comes» y confundía frases.
+- **Orden bajo demanda**: solo cuando dos lecciones tienen el mismo conjunto
+  de palabras en otro orden y otra respuesta (`vigilar_orden`; la misma
+  frase con otra respuesta es una corrección, no un conflicto), ese
+  conjunto se representa **solo** por parejas «a>b». Parejas siempre: 88 %
+  en vez de 100 % con 6 frases. Palabras + parejas: empatan (8 %).
+- `s`, `ms`… (unidades) como variable daban «Sentencia no valida»; ahora
+  «nombre de variable no valido (reservado)» (`_reject_reserved_assignment`).
+- Coste: cada `ensenar` repasa; con 16 frases una conversación del
+  benchmark (3 rondas + examen) tarda ~15 min de CPU.
+
+**Fallos previos arreglados después (2026-12-17, misma rama)**:
+
+- HH: `crossed` marca el cruce de 0 mV en cualquier subpaso (antes solo el
+  último: 19 spikes/s con dt 0.1 frente a 69). `example_hh.soma` da 14 en
+  200 ms por las dos vías; la HH calibrada ya responde (29 spikes, antes 1).
+- Sesiones: `vm_destroy` aborta la sesión abierta (`vm_abort_open_session`)
+  y `abrir_sesion` aborta las abiertas de un pid muerto del mismo host
+  (`vm_abort_dead_sessions`, `kill(pid, 0)`/ESRCH). La de un proceso vivo
+  o de otro host sigue dando conflicto.
+- Fechas: `vm_now_text` escribe UTC ISO 8601 con ms en todas las columnas
+  de fecha. Las filas viejas conservan el tiempo simulado (no se puede
+  recuperar la fecha real): al consultar por día, filtrar `LIKE '____-%'`.
+- Memoria por cuerpo: `vm_brain` (sesión o "default"). Filtran por cuerpo
+  la búsqueda literal, FTS (JOIN con engrams), el respaldo completo y la
+  etapa 2 de híbrida y similar (vec0 y engram_dims no pueden: se descartan
+  ahí). `MEM_FORGET` por saliencia y `consolidar` (GROUP BY brain_id,
+  contenido) no cruzan cuerpos. `vm_cand_sql` enlaza ?2 al cuerpo si la
+  consulta lo usa.
+
+- Sandbox: con salida > 64 KB el padre dejaba de leer, el hijo se bloqueaba
+  escribiendo y se informaba timeout. Ahora sigue leyendo, descarta lo que no
+  cabe y termina con `[salida recortada]` (caso en `test_cli.sh`).
+
+- Snapshot: `snapshot_synapses` tiene clave `(brain, syn_idx)` (antes
+  `(brain, pre, post)`), así que `cargar` conserva los números y una pareja
+  puede tener básica + química. Las DBs viejas se migran al abrir
+  (`vm_migrate_snapshot_syn_idx`) con la numeración que les daba la carga
+  antigua. El registro `synapses` del Apéndice B sigue con `UNIQUE (pre,
+  post)`: se inserta con `OR IGNORE` y guarda la primera de la pareja.
+
+## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
+
+**Dónde seguir (2026-12-18):** rama `voz` subida (v0.6.0, CI verde en GitHub) y
+PR #6 a `main` abierta (incluye la #5). La regla «Proteger main» pide 1 revisión
+aprobada: falta que Fabian decida cómo fusionarla. Docs subidas a
+`documentacion-soma` (§30–§31). `dist/soma_0.6.0_amd64.deb` hecho; la release de
+GitHub se publica cuando la PR esté en `main`. Sigue
+pendiente que Fabian pruebe el asistente (`soma vmrun
+…/examples/asistente.soma asistente.db`) y la voz con el micro externo.
+
+Asistente en el propio lenguaje (objetivo: algo como JARVIS). El usuario la
+quiere **después** de terminar lo pendiente de la ola `dialogo-aprende` (ya
+cerrada). Los fallos previos que la afectaban (sesiones bloqueadas, fechas
+simuladas, memoria compartida entre cuerpos) ya están arreglados. Patrón: primitivas que
+llaman a programas externos por variable de entorno, como `SOMA_EMBED_CMD`,
+con programas falsos en los tests para que `make test` no necesite modelos.
+
+1. **Voz**: en curso, ver la ola de arriba (dentro del proceso, no por
+   comandos externos). Equipo: 7 GB RAM, 4 núcleos.
+2. **Persona**: hecho (ver «Persona» arriba).
+3. **Memoria episódica**: hecho (ver «Memoria episódica» arriba).
+4. **Herramientas**: hecho (ver «Herramientas» arriba).
+5. **Comprensión y razonamiento**: DECIDIDO (2026-12-17) por el usuario:
+   «todo se tiene que hacer con soma, nada externo o híbrido». Nada de LLM
+   (`pensar()` vía `SOMA_LLM_CMD`) ni híbrido: se construye con la red y el
+   lenguaje de Soma, sin preentrenar. No volver a proponerlo.
+6. **Planificación**: hecho (ver «Planes»): enseñado, deducido, buscado para una
+   meta nueva y comprobado paso a paso (con lo aprendido y con el resultado).
+7. **Aprendizaje de correcciones**: hecho, conectado en
+   `examples/asistente.soma` (ver «import y asistente»).
 
 ## Ola: aprender sin olvidar (2026-12-16)
 
@@ -249,7 +531,7 @@ demo en `examples/vm_dialogo_demo.soma`.
 - Arreglado: un script lanzado con `ejecutar` heredaba la entrada estándar y
   podía llevarse las líneas del programa (`script-run` sí la conserva).
 - Recuperar: la búsqueda literal (`vm_find_literal`) ignora mayúsculas también
-  con tilde. `vm_normalize_words` es la única normalización de palabras y la
+  con tilde. `lex_normalize` (lexicon.c) es la única normalización de palabras y la
   comparten hashing, FTS y `vm_mem_recall_similar`.
 - `recuperar_similar` devuelve `""` si nada se relaciona: exige una palabra con
   contenido en común (misma palabra en otra forma, o sinónimo) o, solo con embedder externo, coseno ≥ 0.5
@@ -327,9 +609,6 @@ comprobado sobre la DB de la demo: 2 filas y vecino correcto).
   pide NOT NULL), `bytecode` siempre NULL (se guarda la fuente) y
   `aprobado` siempre 0.
 
-En el árbol queda **sin commitear** el `Makefile` (targets
-`install`/`uninstall`, trabajo en curso ajeno a estas olas): revisar su
-diff antes de commitearlo; `make test` no lo necesita.
 
 ## Pendientes declarados (no empezados)
 
@@ -385,5 +664,12 @@ diff antes de commitearlo; `make test` no lo necesita.
 - Verificación independiente entre rondas: no afirmar «fijado» sin test
   que lo cubra (pasó con INPUT no numérico; ya fijado en CLI).
 - El árbol debe quedar o verde entero o con la ola documentada como en
-  curso (este fichero). El `Makefile` modificado (install) es trabajo
-  en curso ajeno: no commitearlo junto a una ola sin revisarlo.
+  curso (este fichero).
+- Respaldo: los hooks `post-commit`/`pre-push` copian el repo a la bóveda
+  cifrada del disco NAILY (`~/1GITPERSONAL/Soma.git`, script
+  `~/.local/bin/respaldo-git`) si está abierta. El usuario lo quiere sí o
+  sí: commitear en local a menudo, aunque sea «En curso».
+- Publicar solo lo que esté al 100 % (tests, ASan, medido con semillas
+  nuevas y documentado), con la identidad git `Fabian` ya configurada en
+  local: código en este repo y docs en la rama `documentacion-soma` de
+  INFORMES-DOCUMENTACION.

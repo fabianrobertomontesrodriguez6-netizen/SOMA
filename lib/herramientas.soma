@@ -1,0 +1,43 @@
+# Biblioteca: herramientas del sistema para una IA hecha con Soma
+# (import herramientas).
+#
+# Una lista blanca: el programa declara que programas puede usar y con que
+# permiso, y solo esos se usan. Por debajo esta la primitiva general
+# proceso(cmd, args, permiso, tiempo, descripcion), que ejecuta sin shell, con
+# tiempo limite, confirmacion por la terminal si el permiso es "confirmar",
+# salida recortada a 64 KB y rastro en audit_log.
+#
+#   import herramientas
+#   herramienta("hora", "date +%H:%M", permiso = "libre")
+#   r = usar("hora")
+#   si r["ok"] { imprimir(r["salida"]) }
+#
+# usar devuelve {"ok", "salida", "codigo"}: codigo es el de salida del
+# programa, 127 si no existe, -1 si no se permitio, -2 si se acabo el tiempo y
+# -3 si la herramienta no esta declarada.
+
+HERRAMIENTAS = {}           # nombre -> {cmd, permiso, tiempo, descripcion}
+
+# Declara una herramienta. cmd se parte por espacios (sin shell: «;» o «$()»
+# llegan tal cual al programa). permiso: "confirmar" (pregunta antes) o
+# "libre". tiempo: segundos de CPU como maximo.
+fn herramienta(nombre, cmd, permiso = "confirmar", tiempo = 10, descripcion = "") {
+    si permiso != "libre" y permiso != "confirmar" {
+        imprimir("herramienta " + nombre + ": permiso es \"libre\" o \"confirmar\"")
+        retorna 0
+    }
+    HERRAMIENTAS[nombre] = {"cmd": cmd, "permiso": permiso, "tiempo": tiempo,
+                            "descripcion": descripcion}
+    retorna 1
+}
+
+# Usa una herramienta declarada, con args (una lista) como argumentos sueltos.
+fn usar(nombre, args = 0) {
+    si no contiene(HERRAMIENTAS, nombre) {
+        retorna {"ok": falso, "salida": "herramienta no declarada: " + nombre, "codigo": -3}
+    }
+    h = HERRAMIENTAS[nombre]
+    lista = []
+    si args { lista = args }
+    retorna proceso(h["cmd"], lista, h["permiso"], h["tiempo"], h["descripcion"])
+}

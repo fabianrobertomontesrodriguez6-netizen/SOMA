@@ -755,8 +755,8 @@ static void net_ev_eval_syn(NetEvCtx *ctx, long e, double t)
                                      : ctx->cfg->tau_decay_ms;
     double tau_r = ctx->syn_inhib[e] ? ctx->cfg->inhibitory_tau_rise_ms
                                      : ctx->cfg->tau_rise_ms;
-    s->g *= exp(-d / tau_d);
-    s->g_rise *= exp(-d / tau_r);
+    s->g = syn_flush(s->g * exp(-d / tau_d));
+    s->g_rise = syn_flush(s->g_rise * exp(-d / tau_r));
     ctx->syn_last[e] = t;
 }
 
@@ -1540,19 +1540,24 @@ int sim_run_network(FILE *out, const NetworkConfig *cfg, NetworkResult *result)
                 }
             } else {
                 ChemicalSynapse *s = &chems[e];
+                /* Quieta: sin conductancia, sin spike en camino y, en
+                 * triplet/BCM, con las trazas ya en 0 (un spike post las
+                 * sube aunque la sinapsis este quieta, y deben decaer). */
                 if (s->g == 0.0 && s->g_rise == 0.0 &&
-                    !s->pending_scheduled) {
-                    continue; /* nunca activada: sin coste */
+                    !s->pending_scheduled &&
+                    (cfg->plasticity_mode == SOMA_PLASTICITY_PAIRWISE ||
+                     chemical_traces_zero(s))) {
+                    continue; /* quieta: sin coste */
                 }
                 if (syn_inhib[e]) {
-                    s->g *= decay_g_inh;
-                    s->g_rise *= decay_rise_inh;
+                    s->g = syn_flush(s->g * decay_g_inh);
+                    s->g_rise = syn_flush(s->g_rise * decay_rise_inh);
                     chemical_deliver(s, t);
                     i_syn[post] += chemical_current_pa_peak(
                         s, neurons[post].v, chem_peak_inh);
                 } else {
-                    s->g *= decay_g;
-                    s->g_rise *= decay_rise;
+                    s->g = syn_flush(s->g * decay_g);
+                    s->g_rise = syn_flush(s->g_rise * decay_rise);
                     chemical_deliver(s, t);
                     i_syn[post] += chemical_current_pa_peak(
                         s, neurons[post].v, chem_peak);

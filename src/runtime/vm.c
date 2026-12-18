@@ -2,11 +2,13 @@
 
 #include "vm.h"
 #include "lexicon.h"
+#include "voz.h"
 
 #include "neuron.h"
 #include "synapse.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <signal.h>
@@ -150,6 +152,9 @@ struct Vm {
     long session_id;
     int session_version;
     char *session_brain;
+    /* Fuente de lo que se recuerda (fuente(), nativa 46): cada recordar
+     * la guarda en engrams.quien. NULL = ninguna. */
+    char *fuente;
     char *db_path;
     double dopamine;
     double dt_ms;
@@ -172,6 +177,7 @@ struct Vm {
     char *global_names[VM_MAX_GLOBALS];
     double global_values[VM_MAX_GLOBALS];
     int n_globals;
+    int readonly;        /* BD en solo lectura: el hijo del sandbox */
     int vec0_loaded;
     Lexicon *lexicon;    /* se carga al primer MEM_RECALL_SIMILAR */
     /* Textos vivos; un valor los referencia por indice (vm_text_value). */
@@ -191,6 +197,7 @@ struct Vm {
     char error[128];
     int error_line; /* posicion .soma de la instruccion en curso */
     int error_column;
+    const char *error_file; /* su modulo (apunta al programa) o NULL */
 };
 
 static int vm_fail(Vm *vm, const char *message)
@@ -389,6 +396,24 @@ static int vm_set_global(Vm *vm, const char *name, double value)
  * etapas (§5.5): candidatos por indice, reordenamiento por score. */
 #define VM_EMB_DIM 64
 #define VM_EMB_ALGO_VERSION "3"
+
+/* Fecha y hora reales en UTC, ISO 8601 con milisegundos
+ * ("2026-12-17T15:04:05.123Z"): se ordena como texto y la entienden las
+ * funciones de fecha de SQLite (date(creado_en, 'localtime')...). Las filas
+ * escritas antes de diciembre de 2026 guardan el tiempo simulado en ms. */
+static void vm_now_text(char *buf, size_t size)
+{
+    struct timespec now;
+    struct tm parts;
+    char base[32];
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0 ||
+        gmtime_r(&now.tv_sec, &parts) == NULL ||
+        strftime(base, sizeof(base), "%Y-%m-%dT%H:%M:%S", &parts) == 0) {
+        snprintf(buf, size, "1970-01-01T00:00:00.000Z");
+        return;
+    }
+    snprintf(buf, size, "%s.%03ldZ", base, now.tv_nsec / 1000000L);
+}
 
 /* Copia sin distincion de mayusculas (ver lex_lowercase), o NULL. */
 static char *vm_fold_case(const char *text)
@@ -1248,6 +1273,41 @@ static int vm_migrate_prototype_tables(sqlite3 *db)
     return 0;
 }
 
+/* snapshot_synapses: clave (brain, pre, post) -> (brain, syn_idx). Con
+ * la clave por pareja no cabian dos sinapsis entre las mismas neuronas
+ * (basica + quimica) y al cargar se renumeraban por (pre, post). Las filas
+ * viejas reciben el numero que les daba la carga antigua: cargar una BD
+ * vieja da la misma red que antes. */
+static int vm_migrate_snapshot_syn_idx(sqlite3 *db)
+{
+    if (vm_table_column(db, "snapshot_synapses", "syn_idx", NULL)) return 0;
+    static const char script[] =
+        "BEGIN;"
+        "CREATE TABLE snapshot_synapses_new ("
+        " brain TEXT NOT NULL, pre_idx INTEGER NOT NULL,"
+        " post_idx INTEGER NOT NULL, delay REAL NOT NULL,"
+        " conductance REAL NOT NULL, tau_rise REAL NOT NULL,"
+        " tau_decay REAL NOT NULL, reversal REAL NOT NULL,"
+        " w REAL NOT NULL, g REAL NOT NULL, g_rise REAL NOT NULL,"
+        " is_basic INTEGER DEFAULT 0,"
+        " active INTEGER DEFAULT 1,"
+        " nmda INTEGER DEFAULT 0,"
+        " rigidez REAL DEFAULT 0.0,"
+        " syn_idx INTEGER NOT NULL,"
+        " PRIMARY KEY(brain, syn_idx));"
+        "INSERT INTO snapshot_synapses_new"
+        " SELECT brain, pre_idx, post_idx, delay, conductance, tau_rise,"
+        " tau_decay, reversal, w, g, g_rise, is_basic, active, nmda,"
+        " rigidez,"
+        " ROW_NUMBER() OVER (PARTITION BY brain"
+        "  ORDER BY pre_idx, post_idx) - 1"
+        " FROM snapshot_synapses;"
+        "DROP TABLE snapshot_synapses;"
+        "ALTER TABLE snapshot_synapses_new RENAME TO snapshot_synapses;"
+        "COMMIT;";
+    return vm_exec_script(db, script);
+}
+
 /* schema_migrations.aplicada_en REAL -> TEXT (ultimo ts REAL). */
 static int vm_migrate_aplicada_en(sqlite3 *db)
 {
@@ -1326,6 +1386,7 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
     vm_seed(&vm->user_rng, 1.0);
     vm->elig_tau_ms = 500.0;
     const char *path = (db_path != NULL) ? db_path : ":memory:";
+    vm->readonly = readonly;
     int orc = readonly
         ? sqlite3_open_v2(path, &vm->db, VM_SQLITE_OPEN_READONLY, NULL)
         : sqlite3_open(path, &vm->db);
@@ -1356,7 +1417,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " procedencia TEXT,"
             " veces_acceso INTEGER NOT NULL DEFAULT 0,"
             " ultimo_acceso TEXT,"
-            " creado_en TEXT NOT NULL DEFAULT '');"
+            " creado_en TEXT NOT NULL DEFAULT '',"
+            " quien TEXT);"
             "CREATE TABLE IF NOT EXISTS scripts ("
             " id INTEGER PRIMARY KEY,"
             " brain_id TEXT NOT NULL REFERENCES brains(id),"
@@ -1403,7 +1465,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             " active INTEGER DEFAULT 1,"
             " nmda INTEGER DEFAULT 0,"
             " rigidez REAL DEFAULT 0.0,"
-            " PRIMARY KEY(brain, pre_idx, post_idx));"
+            " syn_idx INTEGER NOT NULL,"
+            " PRIMARY KEY(brain, syn_idx));"
             "CREATE TABLE IF NOT EXISTS sessions ("
             " id TEXT PRIMARY KEY,"
             " brain_id TEXT NOT NULL REFERENCES brains(id),"
@@ -1600,11 +1663,16 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
             }
         }
         if (vm_migrate_prototype_tables(vm->db) != 0 ||
-            vm_migrate_aplicada_en(vm->db) != 0) {
+            vm_migrate_aplicada_en(vm->db) != 0 ||
+            vm_migrate_snapshot_syn_idx(vm->db) != 0) {
             sqlite3_close(vm->db);
             free(vm);
             return NULL;
         }
+        /* Quien dijo cada recuerdo (memoria episodica). Va despues de las
+         * migraciones literales, que rehacen engrams sin esta columna; si
+         * ya existe, el ALTER falla y no pasa nada. */
+        vm_exec_quiet(vm->db, "ALTER TABLE engrams ADD COLUMN quien TEXT;");
         vm_exec_quiet(vm->db,
                       "CREATE INDEX IF NOT EXISTS idx_recalls_session"
                       " ON recalls(session_id, ts);");
@@ -1655,11 +1723,12 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
         /* Registro de migraciones aplicadas (INV6). */
         {
             char *merr2 = NULL;
-            double now = vm->time_ms;
+            char now[40];
             char sqlbuf[256];
+            vm_now_text(now, sizeof(now));
             snprintf(sqlbuf, sizeof(sqlbuf),
                      "INSERT OR IGNORE INTO schema_migrations(version,"
-                     " aplicada_en) VALUES(1, %f), (2, %f);", now, now);
+                     " aplicada_en) VALUES(1, '%s'), (2, '%s');", now, now);
             sqlite3_exec(vm->db, sqlbuf, NULL, NULL, &merr2);
             if (merr2 != NULL) sqlite3_free(merr2);
         }
@@ -1689,6 +1758,30 @@ Vm *vm_create_readonly(const char *db_path)
     return vm_create_internal(db_path, 1);
 }
 
+/* Marca como abortada la sesion que este Vm deja abierta al terminar (el
+ * programa fallo o no llamo a cerrar_sesion): si no, bloquearia el cuerpo
+ * para siempre. */
+static void vm_abort_open_session(Vm *vm)
+{
+    if (vm->db == NULL || vm->session_id == 0) return;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(vm->db,
+            "UPDATE sessions SET estado='abortada', fin=?2"
+            " WHERE id=?1 AND estado='abierta';", -1, &stmt, NULL)
+            != VM_SQLITE_OK || stmt == NULL) {
+        return;
+    }
+    char id_text[32];
+    char fin_text[40];
+    snprintf(id_text, sizeof(id_text), "%ld", vm->session_id);
+    vm_now_text(fin_text, sizeof(fin_text));
+    sqlite3_bind_text(stmt, 1, id_text, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, fin_text, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    vm->session_id = 0;
+}
+
 void vm_destroy(Vm *vm)
 {
     if (vm == NULL) {
@@ -1700,6 +1793,7 @@ void vm_destroy(Vm *vm)
             sqlite3_exec(vm->db, "ROLLBACK;", NULL, NULL, &err);
             if (err != NULL) sqlite3_free(err);
         }
+        vm_abort_open_session(vm);
         sqlite3_close(vm->db);
     }
     for (size_t i = 0; i < vm->n_colls; ++i) {
@@ -1718,6 +1812,7 @@ void vm_destroy(Vm *vm)
     free(vm->texts);
     vm_free_network(vm);
     lex_close(vm->lexicon);
+    free(vm->fuente);
     free(vm->session_brain);
     free(vm->db_path);
     free(vm);
@@ -1734,6 +1829,11 @@ int vm_error_position(const Vm *vm, int *line, int *column)
     if (line != NULL) *line = vm->error_line;
     if (column != NULL) *column = vm->error_column;
     return 1;
+}
+
+const char *vm_error_file(const Vm *vm)
+{
+    return (vm != NULL && vm->error_line > 0) ? vm->error_file : NULL;
 }
 
 /* --- Valores de la pila ------------------------------------------------
@@ -2035,6 +2135,13 @@ static const char *const VM_ENGRAM_TIPOS[6] = {
     "asociativa", "identidad", "emocional"
 };
 
+/* Cuerpo al que pertenece la memoria que se guarda y se busca: el de la
+ * sesion abierta o "default". Cada cuerpo solo ve sus propios recuerdos. */
+static const char *vm_brain(const Vm *vm)
+{
+    return vm->session_brain != NULL ? vm->session_brain : "default";
+}
+
 static int vm_mem_store(Vm *vm, const char *text, double score,
                         const char *tipo)
 {
@@ -2048,17 +2155,15 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
         "INSERT INTO engrams(contenido, saliencia, brain_id, tipo, procedencia,"
-        " veces_acceso, creado_en) VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6);",
+        " veces_acceso, creado_en, quien) VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6,"
+        " ?7);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare INSERT");
     }
     sqlite3_bind_text(stmt, 1, text, -1, VM_SQLITE_TRANSIENT);
     sqlite3_bind_double(stmt, 2, score);
-    sqlite3_bind_text(stmt, 3,
-                      vm->session_brain != NULL ? vm->session_brain
-                                                : "default",
-                      -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, tipo, -1, VM_SQLITE_TRANSIENT);
     if (proc != NULL) {
         sqlite3_bind_text(stmt, 5, proc, -1, VM_SQLITE_TRANSIENT);
@@ -2067,8 +2172,13 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
     }
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 6, tbuf, -1, VM_SQLITE_TRANSIENT);
+    }
+    if (vm->fuente != NULL) {
+        sqlite3_bind_text(stmt, 7, vm->fuente, -1, VM_SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 7);
     }
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -2092,7 +2202,7 @@ static void vm_touch_engram(Vm *vm, long long id)
     sqlite3_bind_double(stmt, 1, (double)id);
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 2, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     sqlite3_step(stmt);
@@ -2106,7 +2216,7 @@ static void vm_log_recall(Vm *vm, const char *query, long limite,
                           int usado)
 {
     char tbuf[64];
-    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+    vm_now_text(tbuf, sizeof(tbuf));
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
         "INSERT INTO recalls(session_id, consulta, limite,"
@@ -2162,11 +2272,13 @@ static long vm_find_literal(Vm *vm, const char *query, long max,
     sqlite3_stmt *stmt = NULL;
     if (folded == NULL) return vm_fail(vm, "sin memoria al recuperar");
     if (sqlite3_prepare_v2(vm->db,
-            "SELECT id, saliencia, contenido FROM engrams ORDER BY id DESC;",
+            "SELECT id, saliencia, contenido FROM engrams WHERE brain_id=?1"
+            " ORDER BY id DESC;",
             -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
         free(folded);
         return vm_fail(vm, "sqlite: prepare SELECT");
     }
+    sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     long n = 0;
     int rc = VM_SQLITE_DONE;
     while (n < max && (rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
@@ -2216,7 +2328,7 @@ static int vm_mem_recall(Vm *vm, const char *query, double *out,
 static void vm_ensure_brain(Vm *vm, const char *brain)
 {
     char tbuf[64];
-    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+    vm_now_text(tbuf, sizeof(tbuf));
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
         "INSERT OR IGNORE INTO brains(id, nombre, version,"
@@ -2245,7 +2357,7 @@ static void vm_audit_event(Vm *vm, const char *actor, const char *accion,
     if (rc != VM_SQLITE_OK || stmt == NULL) return;
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 1, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     if (vm->session_id != 0) {
@@ -2294,7 +2406,7 @@ static void vm_record_metric(Vm *vm, const char *nombre, double valor,
     }
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 5, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     sqlite3_step(stmt);
@@ -2333,7 +2445,7 @@ static int vm_audit2(Vm *vm, long merged, long forgotten, long replayed)
     sqlite3_bind_double(stmt, 6, (double)forgotten);
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 7, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     sqlite3_bind_text(stmt, 8, detalle, -1, VM_SQLITE_TRANSIENT);
@@ -2503,14 +2615,18 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         if (mlen > 0) {
             sqlite3_stmt *stmt = NULL;
             int rc = sqlite3_prepare_v2(vm->db,
-                "SELECT rowid FROM engrams_fts "
-                "WHERE engrams_fts MATCH ?1 ORDER BY rank LIMIT 1000;",
+                "SELECT engrams_fts.rowid FROM engrams_fts"
+                " JOIN engrams e ON e.id=engrams_fts.rowid"
+                " WHERE engrams_fts MATCH ?1 AND e.brain_id=?2"
+                " ORDER BY rank LIMIT 1000;",
                 -1, &stmt, NULL);
             if (rc != VM_SQLITE_OK || stmt == NULL) {
                 indexed_ok = 0;
                 if (stmt != NULL) sqlite3_finalize(stmt);
             } else {
                 sqlite3_bind_text(stmt, 1, match, -1, VM_SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, vm_brain(vm), -1,
+                                  VM_SQLITE_TRANSIENT);
                 rc = sqlite3_step(stmt);
                 while (rc == VM_SQLITE_ROW) {
                     if (vm_cand_push(&cand, &n_cand, &cap_cand,
@@ -2593,10 +2709,12 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
         cap_cand = 0;
         sqlite3_stmt *stmt = NULL;
         int rc = sqlite3_prepare_v2(vm->db,
-            "SELECT id FROM engrams ORDER BY id;", -1, &stmt, NULL);
+            "SELECT id FROM engrams WHERE brain_id=?1 ORDER BY id;", -1,
+            &stmt, NULL);
         if (rc != VM_SQLITE_OK || stmt == NULL) {
             return vm_fail(vm, "sqlite: prepare hibrida");
         }
+        sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
         rc = sqlite3_step(stmt);
         while (rc == VM_SQLITE_ROW) {
             if (vm_cand_push(&cand, &n_cand, &cap_cand,
@@ -2614,12 +2732,14 @@ static int vm_mem_recall_hybrid(Vm *vm, const char *query, long k,
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(vm->db,
         "SELECT e.contenido, v.vec FROM engrams e "
-        "LEFT JOIN engram_vectors v ON v.engram_id=e.id WHERE e.id=?1;",
+        "LEFT JOIN engram_vectors v ON v.engram_id=e.id"
+        " WHERE e.id=?1 AND e.brain_id=?2;", /* vec0 no filtra por cuerpo */
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         free(cand);
         return vm_fail(vm, "sqlite: prepare hibrida");
     }
+    sqlite3_bind_text(stmt, 2, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     char *folded = vm_fold_case(query);
     if (folded == NULL) {
         sqlite3_finalize(stmt);
@@ -2701,6 +2821,10 @@ static int vm_cand_sql(Vm *vm, const char *sql, const char *arg,
         return 1;
     }
     if (arg != NULL) sqlite3_bind_text(stmt, 1, arg, -1, VM_SQLITE_TRANSIENT);
+    /* ?2, si la consulta lo usa, es el cuerpo actual */
+    if (strstr(sql, "?2") != NULL) {
+        sqlite3_bind_text(stmt, 2, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
+    }
     int rc;
     while ((rc = sqlite3_step(stmt)) == VM_SQLITE_ROW) {
         if (vm_cand_push(cand, n, cap, sqlite3_column_int64(stmt, 0)) != 0) {
@@ -2776,7 +2900,9 @@ static int vm_cand_related(Vm *vm, const LexQuery *query, long long **cand,
     for (int i = 0; i < 2 && result == 0; ++i) {
         if (match[i] == NULL) continue;
         result = vm_cand_sql(vm,
-            "SELECT rowid FROM engrams_fts WHERE engrams_fts MATCH ?1"
+            "SELECT engrams_fts.rowid FROM engrams_fts"
+            " JOIN engrams e ON e.id=engrams_fts.rowid"
+            " WHERE engrams_fts MATCH ?1 AND e.brain_id=?2"
             " ORDER BY rank LIMIT 1000;", match[i], cand, n_cand, cap_cand);
     }
     free(match[0]);
@@ -2823,7 +2949,8 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
     }
     if (scan) {
         n_cand = 0;
-        int rc = vm_cand_sql(vm, "SELECT id FROM engrams;", NULL,
+        int rc = vm_cand_sql(vm, "SELECT id FROM engrams WHERE brain_id=?2;",
+                             NULL,
                              &cand, &n_cand, &cap_cand);
         if (rc != 0) {
             if (rc > 0) error = "sqlite: leer engramas";
@@ -2839,11 +2966,13 @@ static int vm_mem_recall_similar(Vm *vm, const char *query, long long *best)
     }
     if (sqlite3_prepare_v2(vm->db,
             "SELECT e.contenido, v.vec FROM engrams e "
-            "LEFT JOIN engram_vectors v ON v.engram_id=e.id WHERE e.id=?1;",
+            "LEFT JOIN engram_vectors v ON v.engram_id=e.id"
+            " WHERE e.id=?1 AND e.brain_id=?2;", /* vec0 no filtra */
             -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
         error = "sqlite: prepare SELECT";
         goto fail;
     }
+    sqlite3_bind_text(stmt, 2, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     for (size_t ci = 0; ci < n_cand; ++ci) {
         if (ci > 0 && cand[ci] == cand[ci - 1]) continue;
         sqlite3_bind_int64(stmt, 1, cand[ci]);
@@ -3040,7 +3169,7 @@ int vm_script_save_ex(Vm *vm, const char *name, const char *body,
     sqlite3_bind_text(stmt, 6, author_eff, -1, VM_SQLITE_TRANSIENT);
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 7, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     rc = sqlite3_step(stmt);
@@ -3185,6 +3314,83 @@ static int vm_resolve_sandbox_binary(char *out, size_t cap)
     return -1;
 }
 
+/* Lee del pipe del hijo lo que haya. Con el buffer lleno sigue leyendo y
+ * descarta: si el padre dejara de leer, el hijo se bloquearia al escribir
+ * (pipe lleno, ~64 KB) y se tomaria por un timeout. Devuelve los bytes
+ * leidos (0 si no habia nada o el hijo cerro). */
+static ssize_t vm_sandbox_read(int fd, char *out_buf, size_t out_cap,
+                               size_t *total, int *truncated)
+{
+    char scratch[4096];
+    ssize_t r;
+    if (*total + 1 < out_cap) {
+        r = read(fd, out_buf + *total, out_cap - 1 - *total);
+        if (r > 0) {
+            *total += (size_t)r;
+            out_buf[*total] = '\0';
+        }
+    } else {
+        r = read(fd, scratch, sizeof(scratch));
+        if (r > 0) *truncated = 1;
+    }
+    return r > 0 ? r : 0;
+}
+
+/* Salida recortada: se corta en la ultima linea completa que deje sitio
+ * al aviso, para no dejar media linea. */
+static void vm_sandbox_mark_truncated(char *out_buf, size_t out_cap,
+                                      size_t total)
+{
+    static const char mark[] = "[salida recortada]\n";
+    size_t mark_len = sizeof(mark) - 1;
+    if (out_cap <= mark_len) return;
+    size_t cut = total;
+    if (cut > out_cap - 1 - mark_len) cut = out_cap - 1 - mark_len;
+    while (cut > 0 && out_buf[cut - 1] != '\n') cut--;
+    memcpy(out_buf + cut, mark, mark_len + 1);
+}
+
+/* Espera a un hijo leyendo su salida (fd, el extremo de lectura del tubo)
+ * en out_buf, como mucho timeout_sec segundos; al pasarse lo mata. Lo que
+ * no cabe se descarta y la salida acaba en «[salida recortada]». Devuelve 1
+ * si vencio el tiempo; en *status, el estado de waitpid. */
+static int vm_child_collect(pid_t pid, int fd, double timeout_sec,
+                            char *out_buf, size_t out_cap, int *status)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    size_t total = 0;
+    int timed_out = 0;
+    int truncated = 0;
+    out_buf[0] = '\0';
+    for (;;) {
+        vm_sandbox_read(fd, out_buf, out_cap, &total, &truncated);
+        pid_t done = waitpid(pid, status, WNOHANG);
+        if (done == pid) break;
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        double elapsed = (double)(now_ts.tv_sec - start_ts.tv_sec) +
+                         (double)(now_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
+        if (elapsed > timeout_sec) {
+            kill(pid, SIGKILL);
+            waitpid(pid, status, 0);
+            timed_out = 1;
+            break;
+        }
+        struct timespec pause_ts;
+        pause_ts.tv_sec = 0;
+        pause_ts.tv_nsec = 10000000L; /* 10 ms */
+        nanosleep(&pause_ts, NULL);
+    }
+    /* Drenar lo que quede en el tubo. */
+    while (vm_sandbox_read(fd, out_buf, out_cap, &total, &truncated) > 0) {
+    }
+    if (truncated) vm_sandbox_mark_truncated(out_buf, out_cap, total);
+    return timed_out;
+}
+
 /* share_stdin: el hijo hereda la entrada estandar. Un script lanzado desde
  * un programa no debe: le quitaria lineas al programa que lo llama. */
 static int vm_sandbox_run(const char *db_path, const char *name,
@@ -3271,47 +3477,9 @@ static int vm_sandbox_run(const char *db_path, const char *name,
         return -1;
     }
     close(pipefd[1]);
-    int flags = fcntl(pipefd[0], F_GETFL, 0);
-    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
-
-    struct timespec start_ts;
-    clock_gettime(CLOCK_MONOTONIC, &start_ts);
-    size_t total = 0;
     int status = 0;
-    int timed_out = 0;
-    for (;;) {
-        if (total + 1 < out_cap) {
-            ssize_t r = read(pipefd[0], out_buf + total, out_cap - 1 - total);
-            if (r > 0) {
-                total += (size_t)r;
-                out_buf[total] = '\0';
-            }
-        }
-        pid_t done = waitpid(pid, &status, WNOHANG);
-        if (done == pid) break;
-        struct timespec now_ts;
-        clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        double elapsed = (double)(now_ts.tv_sec - start_ts.tv_sec) +
-                         (double)(now_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
-        if (elapsed > timeout_sec) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
-            timed_out = 1;
-            break;
-        }
-        struct timespec pause_ts;
-        pause_ts.tv_sec = 0;
-        pause_ts.tv_nsec = 10000000L; /* 10 ms */
-        nanosleep(&pause_ts, NULL);
-    }
-    /* Drenar lo que quede en el pipe. */
-    for (;;) {
-        if (total + 1 >= out_cap) break;
-        ssize_t r = read(pipefd[0], out_buf + total, out_cap - 1 - total);
-        if (r <= 0) break;
-        total += (size_t)r;
-        out_buf[total] = '\0';
-    }
+    int timed_out = vm_child_collect(pid, pipefd[0], timeout_sec, out_buf,
+                                     out_cap, &status);
     close(pipefd[0]);
     unlink(prog_tmpl);
     if (timed_out) return 1;
@@ -3372,7 +3540,7 @@ static int vm_snapshot_register(Vm *vm, const char *brain)
     sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
     {
         char tbuf[64];
-        snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+        vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 2, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
     rc = sqlite3_step(stmt);
@@ -3545,9 +3713,12 @@ static int vm_snapshot_register(Vm *vm, const char *brain)
     }
     sqlite3_finalize(stmt);
 
-    /* synapses: pre/post como filas de neurons (FK, invariante I1). */
+    /* synapses: pre/post como filas de neurons (FK, invariante I1). El
+     * Apendice B admite una sinapsis por pareja (UNIQUE (pre, post)): si una
+     * pareja tiene dos (basica + quimica), aqui queda la primera; la red
+     * completa esta en snapshot_synapses, que es lo que carga `cargar`. */
     rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO synapses(brain_id, pre, post, peso, retardo_ms,"
+        "INSERT OR IGNORE INTO synapses(brain_id, pre, post, peso, retardo_ms,"
         " regla, params_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
@@ -3676,6 +3847,12 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
         return vm_fail(vm, "sqlite: prepare snapshot");
     }
     for (int i = 0; i < vm->n_neurons; ++i) {
+        if (!isfinite(vm_neuron_v(vm, i))) {
+            sqlite3_finalize(stmt);
+            if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
+            return vm_fail(vm, "no se puede guardar: una neurona tiene un "
+                               "voltaje imposible (corriente excesiva)");
+        }
         LIF *n = &vm->neurons[i];
         sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
         sqlite3_bind_double(stmt, 2, (double)i);
@@ -3721,8 +3898,10 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
     sqlite3_finalize(stmt);
 
     rc = sqlite3_prepare_v2(vm->db,
-        "INSERT INTO snapshot_synapses VALUES"
-        "(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15);",
+        "INSERT INTO snapshot_synapses(brain, pre_idx, post_idx, delay,"
+        " conductance, tau_rise, tau_decay, reversal, w, g, g_rise,"
+        " is_basic, active, nmda, rigidez, syn_idx) VALUES"
+        "(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16);",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
@@ -3747,6 +3926,7 @@ static int vm_snapshot_save(Vm *vm, const char *brain)
         sqlite3_bind_double(stmt, 14,
                             (is_basic == 0 && s->nmda) ? 1.0 : 0.0);
         sqlite3_bind_double(stmt, 15, vm->syn_rigid[e]);
+        sqlite3_bind_double(stmt, 16, (double)e);
         if (sqlite3_step(stmt) != VM_SQLITE_DONE) {
             sqlite3_finalize(stmt);
             if (own_tx) vm_exec_sql(vm, "ROLLBACK;");
@@ -3904,7 +4084,7 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
         "SELECT pre_idx,post_idx,delay,conductance,tau_rise,tau_decay,"
         "reversal,w,g,g_rise,is_basic,active,nmda,rigidez "
         "FROM snapshot_synapses WHERE brain=?1 "
-        "ORDER BY pre_idx,post_idx;",
+        "ORDER BY syn_idx;",
         -1, &stmt, NULL);
     if (rc != VM_SQLITE_OK || stmt == NULL) {
         return vm_fail(vm, "sqlite: prepare carga");
@@ -4011,6 +4191,52 @@ int vm_registry_info(Vm *vm, const char *brain, VmRegistryInfo *out)
     return 0;
 }
 
+/* Una sesion abierta por un proceso de esta maquina que ya no existe (se
+ * cayo sin pasar por vm_destroy, p. ej. con kill -9) no puede cerrarse
+ * nunca: se marca como abortada para que no bloquee el cuerpo. Las de otra
+ * maquina o de un proceso vivo se respetan. */
+static void vm_abort_dead_sessions(Vm *vm, const char *brain)
+{
+    char host[256];
+    if (gethostname(host, sizeof(host)) != 0) return;
+    host[sizeof(host) - 1] = '\0';
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(vm->db,
+            "SELECT id, pid FROM sessions WHERE brain_id=?1"
+            " AND estado='abierta' AND host=?2;", -1, &stmt, NULL)
+            != VM_SQLITE_OK || stmt == NULL) {
+        return;
+    }
+    sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, host, -1, VM_SQLITE_TRANSIENT);
+    char dead[64][32];
+    int n_dead = 0;
+    while (n_dead < 64 && sqlite3_step(stmt) == VM_SQLITE_ROW) {
+        long pid = (long)sqlite3_column_int64(stmt, 1);
+        if (pid <= 0 || (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) {
+            continue; /* vivo, o no se puede saber: se respeta */
+        }
+        const char *id = (const char *)sqlite3_column_text(stmt, 0);
+        snprintf(dead[n_dead++], sizeof(dead[0]), "%s",
+                 id != NULL ? id : "");
+    }
+    sqlite3_finalize(stmt);
+    char fin_text[40];
+    vm_now_text(fin_text, sizeof(fin_text));
+    for (int i = 0; i < n_dead; ++i) {
+        if (sqlite3_prepare_v2(vm->db,
+                "UPDATE sessions SET estado='abortada', fin=?2 WHERE id=?1;",
+                -1, &stmt, NULL) != VM_SQLITE_OK || stmt == NULL) {
+            return;
+        }
+        sqlite3_bind_text(stmt, 1, dead[i], -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, fin_text, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        vm_audit_event(vm, "vm", "session_abort", brain, "{\"motivo\":\"proceso muerto\"}");
+    }
+}
+
 static int vm_session_open(Vm *vm, const char *brain)
 {
     if (vm->session_id != 0) {
@@ -4020,6 +4246,7 @@ static int vm_session_open(Vm *vm, const char *brain)
      * cuerpo sigue abierta (estado='abierta'); se falla antes de nada.
      * El bloqueo optimista al commitear sigue protegiendo la carrera
      * entre la apertura y el commit. */
+    vm_abort_dead_sessions(vm, brain);
     {
         sqlite3_stmt *chk = NULL;
         int crc = sqlite3_prepare_v2(vm->db,
@@ -4044,7 +4271,7 @@ static int vm_session_open(Vm *vm, const char *brain)
      * version actual y TX_COMMIT solo avanza si nadie la movio. */
     sqlite3_stmt *stmt = NULL;
     char time_text[64];
-    snprintf(time_text, sizeof(time_text), "%.6f", vm->time_ms);
+    vm_now_text(time_text, sizeof(time_text));
     int rc = sqlite3_prepare_v2(vm->db,
         "INSERT INTO brains(id, nombre, version, dim_embedding,"
         " creado_en, actualizado_en) VALUES(?1, ?1, 0, 64, ?2, ?2) "
@@ -4143,7 +4370,7 @@ static int vm_session_close(Vm *vm)
         char id_text[32];
         char fin_text[64];
         snprintf(id_text, sizeof(id_text), "%ld", vm->session_id);
-        snprintf(fin_text, sizeof(fin_text), "%.6f", vm->time_ms);
+        vm_now_text(fin_text, sizeof(fin_text));
         sqlite3_bind_text(stmt, 1, id_text, -1, VM_SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, fin_text, -1, VM_SQLITE_TRANSIENT);
     }
@@ -4260,12 +4487,15 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                 continue;
             }
             ChemicalSynapse *syn = &vm->synapses[e];
+            /* Quieta: como en sim.c, contando las trazas de triplet/BCM. */
             if (syn->g == 0.0 && syn->g_rise == 0.0 &&
-                !syn->pending_scheduled) {
-                continue; /* nunca activada: sin coste (como sim.c) */
+                !syn->pending_scheduled &&
+                ((vm->plasticity_mode != 1 && vm->plasticity_mode != 2) ||
+                 chemical_traces_zero(syn))) {
+                continue; /* quieta: sin coste (como sim.c) */
             }
-            syn->g *= vm->syn_decay_g[e];
-            syn->g_rise *= vm->syn_decay_rise[e];
+            syn->g = syn_flush(syn->g * vm->syn_decay_g[e]);
+            syn->g_rise = syn_flush(syn->g_rise * vm->syn_decay_rise[e]);
             chemical_deliver(syn, t);
             vm->i_syn[post] += chemical_current_pa_peak(
                 syn, vpost, vm->syn_peak[e]);
@@ -4365,7 +4595,7 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                 if (by_reward) {
                     /* Mismos pares que el pairwise, pero van a la traza:
                      * el peso espera a la recompensa. */
-                    vm->syn_elig[e] *= elig_decay;
+                    vm->syn_elig[e] = syn_flush(vm->syn_elig[e] * elig_decay);
                     if (vm->spiked[post]) {
                         vm->syn_elig[e] += chemical_stdp_delta(
                             &vm->synapses[e], vm->last_pre[pre], t);
@@ -5076,18 +5306,22 @@ static int vm_append_piece(Vm *vm, VmCollection *out, const char *s, size_t n)
                ? -1 : 0;
 }
 
-/* Parte un texto: por `sep`, por espacios si es NULL, o en caracteres. */
+/* Parte un texto: por `sep`, por espacios si es NULL, o en caracteres.
+ * Crear cada trozo puede mover `vm->texts`: `text` y `sep` apuntan ahí, así
+ * que se copian antes sus datos (los `data` no se mueven, los VmText sí). */
 static int vm_split(Vm *vm, const VmText *text, const VmText *sep, int chars)
 {
+    const char *p = text->data;
+    const char *sep_data = (sep != NULL) ? sep->data : NULL;
+    size_t sep_len = (sep != NULL) ? sep->len : 0;
     double value;
     VmCollection *out = vm_new_collection(vm, 0, 0, &value);
     if (out == NULL) return -1;
-    const char *p = text->data;
     if (chars) {
         for (size_t n; (n = vm_char_len(p)) > 0; p += n) {
             if (vm_append_piece(vm, out, p, n) != 0) return -1;
         }
-    } else if (sep == NULL) {
+    } else if (sep_data == NULL) {
         static const char blanks[] = " \t\n\r\f\v";
         while (*(p += strspn(p, blanks)) != '\0') {
             size_t n = strcspn(p, blanks);
@@ -5096,9 +5330,9 @@ static int vm_split(Vm *vm, const VmText *text, const VmText *sep, int chars)
         }
     } else {
         const char *end;
-        while ((end = strstr(p, sep->data)) != NULL) {
+        while ((end = strstr(p, sep_data)) != NULL) {
             if (vm_append_piece(vm, out, p, (size_t)(end - p)) != 0) return -1;
-            p = end + sep->len;
+            p = end + sep_len;
         }
         if (vm_append_piece(vm, out, p, strlen(p)) != 0) return -1;
     }
@@ -5893,6 +6127,473 @@ static int vm_native_stable(Vm *vm, long fn, long argc)
     }
 }
 
+/* Palabras con tilde diacritica: la tilde las hace otra palabra (como/cómo,
+ * te/té) y el lexico, que compara sin tildes, las confundiria con formas de
+ * otra («cómo» pasaria por «como», de comer). */
+static int vm_is_diacritic_word(const char *text)
+{
+    static const char *const words[] = {
+        "qué", "quién", "quiénes", "cuál", "cuáles", "cuánto", "cuánta",
+        "cuántos", "cuántas", "cómo", "dónde", "adónde", "cuándo", "tú",
+        "él", "mí", "sí", "té", "dé", "sé", "más", "aún", "sólo"
+    };
+    char *copy = vm_fold_case(text);
+    if (copy == NULL) return 0;
+    /* sin espacios alrededor */
+    char *start = copy;
+    while (*start == ' ') start++;
+    size_t len = strlen(start);
+    while (len > 0 && start[len - 1] == ' ') start[--len] = '\0';
+    int found = 0;
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        if (strcmp(start, words[i]) == 0) found = 1;
+    }
+    free(copy);
+    return found;
+}
+
+/* parecido(a, b): cuanto se relacionan dos palabras segun el lexico (ver
+ * lex_query_match): 1 iguales, 0.9 la misma en otra forma, 0.7 raiz aparente
+ * de palabras desconocidas, 0.6 sinonimos, 0 nada. Con varias palabras, el
+ * mejor par. Es la misma relacion que usa recuperar_similar, salvo que una
+ * palabra con tilde diacritica solo se parece a si misma. */
+static int vm_native_similar(Vm *vm, long argc)
+{
+    if (argc != 2) {
+        return vm_fail(vm, "parecido necesita dos textos");
+    }
+    const char *a;
+    const char *b;
+    if (vm_pop_text(vm, &b, NULL) != 0 || vm_pop_text(vm, &a, NULL) != 0) {
+        return -1;
+    }
+    if (vm_is_diacritic_word(a) || vm_is_diacritic_word(b)) {
+        char *x = vm_fold_case(a);
+        char *y = vm_fold_case(b);
+        int same = x != NULL && y != NULL && strcmp(x, y) == 0;
+        free(x);
+        free(y);
+        return vm_push(vm, same ? 1.0 : 0.0);
+    }
+    if (vm->lexicon == NULL) vm->lexicon = lex_open();
+    if (vm->lexicon == NULL) return vm_fail(vm, "sin memoria en parecido");
+    LexQuery *lq = lex_query_new(vm->lexicon, a);
+    char *words = lex_normalize(b);
+    if (lq == NULL || words == NULL) {
+        lex_query_free(lq);
+        free(words);
+        return vm_fail(vm, "sin memoria en parecido");
+    }
+    double best = 0.0;
+    const char *p = words;
+    const char *word;
+    size_t len;
+    while (lex_next_word(&p, &word, &len)) {
+        double m = lex_query_match(lq, word, len, NULL);
+        if (m > best) best = m;
+    }
+    lex_query_free(lq);
+    free(words);
+    return vm_push(vm, best);
+}
+
+/* Voz (nativas 43 y 44, ver voz.h).
+ *   escuchar([wav]): texto dicho por el microfono (espera hasta 10 s a que
+ *     se hable y graba hasta 30 s) o, con argumento, en ese WAV; "" si nadie
+ *     habla o no se entiende nada.
+ *   decir(texto [, wav]): lo dice por el altavoz o, con argumento, lo
+ *     escribe en ese WAV; devuelve 1. */
+static int vm_native_voice(Vm *vm, long fn, long argc)
+{
+    char err[512] = "";
+    const char *path = NULL;
+    if (fn == 43) {
+        if (argc > 1) return vm_fail(vm, "escuchar admite como mucho un WAV");
+        if (argc == 1 && vm_pop_text(vm, &path, NULL) != 0) return -1;
+        float *pcm = NULL;
+        size_t n = 0;
+        int rc = path != NULL
+            ? voz_leer_wav(path, &pcm, &n, err, sizeof(err))
+            : voz_grabar(10.0, 30.0, &pcm, &n, err, sizeof(err));
+        char *texto = NULL;
+        if (rc == 0 && n > 0) {
+            rc = voz_transcribir(pcm, n, &texto, err, sizeof(err));
+        }
+        free(pcm);
+        if (rc != 0) {
+            snprintf(vm->error, sizeof(vm->error), "escuchar: %.110s", err);
+            return -1;
+        }
+        if (texto == NULL) return vm_push_text(vm, "", 0);
+        return vm_push_text_owned(vm, texto, strlen(texto));
+    }
+    if (argc < 1 || argc > 2) {
+        return vm_fail(vm, "decir necesita un texto y, si acaso, un WAV");
+    }
+    if (argc == 2 && vm_pop_text(vm, &path, NULL) != 0) return -1;
+    double value;
+    if (vm_pop_value(vm, &value) != 0) return -1;
+    /* como imprimir: un numero se dice tal cual */
+    char num[64];
+    const char *texto = num;
+    if (vm_is_text(value)) {
+        const VmText *t = vm_text_of(vm, value);
+        if (t == NULL) return vm_fail(vm, "texto no valido");
+        texto = t->data;
+    } else if (vm_is_collection(value)) {
+        return vm_fail(vm, "decir necesita un texto o un numero");
+    } else {
+        snprintf(num, sizeof(num), "%g", value);
+    }
+    float *pcm = NULL;
+    size_t n = 0;
+    int rate = 0;
+    int rc = voz_sintetizar(texto, &pcm, &n, &rate, err, sizeof(err));
+    if (rc == 0) {
+        rc = path != NULL
+            ? voz_escribir_wav(path, pcm, n, rate, err, sizeof(err))
+            : voz_reproducir(pcm, n, rate, err, sizeof(err));
+    }
+    free(pcm);
+    if (rc != 0) {
+        snprintf(vm->error, sizeof(vm->error), "decir: %.110s", err);
+        return -1;
+    }
+    return vm_push(vm, 1.0);
+}
+
+/* configurar_voz(voz [, velocidad [, tono]]) (nativa 45): la voz de
+ * espeak-ng, las palabras por minuto y el tono (0-99) de decir. voz "",
+ * velocidad 0 y tono -1 dejan la de antes. Se comprueba ya: una voz que
+ * espeak-ng no tiene es error en esta llamada. push(1). */
+static int vm_native_configure_voice(Vm *vm, long argc)
+{
+    if (argc < 1 || argc > 3) {
+        return vm_fail(vm, "configurar_voz necesita una voz y, si acaso, "
+                           "velocidad y tono");
+    }
+    double vel = 0.0, tono = -1.0;
+    if (argc == 3 && vm_pop(vm, &tono) != 0) return -1;
+    if (argc >= 2 && vm_pop(vm, &vel) != 0) return -1;
+    const char *voz;
+    if (vm_pop_text(vm, &voz, NULL) != 0) return -1;
+    char err[256] = "";
+    if (voz_configurar(voz[0] != '\0' ? voz : NULL, (int)vel, (int)tono,
+                       err, sizeof(err)) != 0) {
+        snprintf(vm->error, sizeof(vm->error), "configurar_voz: %.110s", err);
+        return -1;
+    }
+    return vm_push(vm, 1.0);
+}
+
+/* Fuente y fecha de los recuerdos (nativas 46..50). Las fechas de
+ * engrams.creado_en son UTC ISO 8601; SQLite las pasa a la hora local del
+ * equipo ('localtime'). Las filas de antes de diciembre de 2026 guardaban
+ * tiempo simulado y no casan con el LIKE: no tienen fecha.
+ *   46 fuente([nombre]): con nombre, fija la fuente de lo que se recuerde
+ *      despues ("" = ninguna) y devuelve 1; sin el, devuelve la actual.
+ *   47 recuerdos_de(fuente, desde, hasta): lista de contenidos del cuerpo,
+ *      del mas reciente al mas antiguo (hasta 100). fuente "" = cualquiera;
+ *      desde/hasta: fechas locales "AAAA-MM-DD" incluidas, "" = sin limite.
+ *   48 fuente_de(texto): la fuente del recuerdo mas reciente con ese
+ *      contenido exacto, o "".
+ *   49 fecha_de(texto): su fecha local "AAAA-MM-DD HH:MM", o "".
+ *   50 fecha_local([dias]): la fecha local de hoy mas `dias`, "AAAA-MM-DD"
+ *      (no necesita base de datos). */
+#define VM_ISO_LIKE " creado_en LIKE '____-__-__T%'"
+
+static int vm_native_memory_source(Vm *vm, long fn, long argc)
+{
+    if (fn == 46) {
+        if (argc > 1) return vm_fail(vm, "fuente admite un nombre");
+        if (argc == 0) {
+            const char *f = vm->fuente != NULL ? vm->fuente : "";
+            return vm_push_text(vm, f, strlen(f));
+        }
+        const char *f;
+        if (vm_pop_text(vm, &f, NULL) != 0) return -1;
+        char *copy = NULL;
+        if (f[0] != '\0') {
+            copy = (char *)malloc(strlen(f) + 1);
+            if (copy == NULL) return vm_fail(vm, "sin memoria");
+            strcpy(copy, f);
+        }
+        free(vm->fuente);
+        vm->fuente = copy;
+        return vm_push(vm, 1.0);
+    }
+    if (fn == 50) {
+        if (argc > 1) return vm_fail(vm, "fecha_local admite un numero de dias");
+        double dias = 0.0;
+        if (argc == 1 && vm_pop(vm, &dias) != 0) return -1;
+        time_t t = time(NULL) + (time_t)(dias * 86400.0);
+        struct tm tm_local;
+        char buf[32];
+        if (localtime_r(&t, &tm_local) == NULL ||
+            strftime(buf, sizeof(buf), "%Y-%m-%d", &tm_local) == 0) {
+            return vm_fail(vm, "fecha_local: fecha no valida");
+        }
+        return vm_push_text(vm, buf, strlen(buf));
+    }
+    if (vm->db == NULL) return vm_fail(vm, "memoria sin base de datos");
+    if (fn == 47) {
+        if (argc != 3) {
+            return vm_fail(vm, "recuerdos_de necesita fuente, desde y hasta");
+        }
+        const char *fuente, *desde, *hasta;
+        if (vm_pop_text(vm, &hasta, NULL) != 0 ||
+            vm_pop_text(vm, &desde, NULL) != 0 ||
+            vm_pop_text(vm, &fuente, NULL) != 0) {
+            return -1;
+        }
+        static const char sql[] =
+            "SELECT contenido FROM engrams WHERE brain_id=?1"
+            " AND (?2 = '' OR quien = ?2)"
+            " AND (?3 = '' OR (" VM_ISO_LIKE
+            " AND date(creado_en, 'localtime') >= ?3))"
+            " AND (?4 = '' OR (" VM_ISO_LIKE
+            " AND date(creado_en, 'localtime') <= ?4))"
+            " ORDER BY id DESC LIMIT 100;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
+            stmt == NULL) {
+            return vm_fail(vm, "sqlite: recuerdos_de");
+        }
+        sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, fuente, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, desde, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, hasta, -1, VM_SQLITE_TRANSIENT);
+        double value;
+        VmCollection *out = vm_new_collection(vm, 0, 0, &value);
+        if (out == NULL) {
+            sqlite3_finalize(stmt);
+            return -1;
+        }
+        while (sqlite3_step(stmt) == VM_SQLITE_ROW) {
+            const char *t = sqlite3_column_text(stmt, 0);
+            if (t == NULL) continue;
+            if (vm_append_piece(vm, out, t, strlen(t)) != 0) {
+                sqlite3_finalize(stmt);
+                return -1;
+            }
+        }
+        sqlite3_finalize(stmt);
+        return vm_push_value(vm, value);
+    }
+    if (argc != 1) {
+        return vm_fail(vm, fn == 48 ? "fuente_de necesita un texto"
+                                    : "fecha_de necesita un texto");
+    }
+    const char *texto;
+    if (vm_pop_text(vm, &texto, NULL) != 0) return -1;
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = fn == 48
+        ? "SELECT quien FROM engrams WHERE brain_id=?1 AND contenido=?2"
+          " ORDER BY id DESC LIMIT 1;"
+        : "SELECT strftime('%Y-%m-%d %H:%M', creado_en, 'localtime')"
+          " FROM engrams WHERE brain_id=?1 AND contenido=?2"
+          " AND" VM_ISO_LIKE " ORDER BY id DESC LIMIT 1;";
+    if (sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
+        stmt == NULL) {
+        return vm_fail(vm, "sqlite: fuente o fecha de un recuerdo");
+    }
+    sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, texto, -1, VM_SQLITE_TRANSIENT);
+    const char *t = NULL;
+    if (sqlite3_step(stmt) == VM_SQLITE_ROW) t = sqlite3_column_text(stmt, 0);
+    int rc = vm_push_text(vm, t != NULL ? t : "", t != NULL ? strlen(t) : 0);
+    sqlite3_finalize(stmt);
+    return rc;
+}
+
+/* Pregunta por la terminal (/dev/tty, no la entrada estandar, que es del
+ * programa) si se permite usar una herramienta. Sin terminal: no. */
+static int vm_tool_confirm(const char *nombre, const char *descripcion,
+                           char *const *argv)
+{
+    FILE *tty = fopen("/dev/tty", "r+");
+    if (tty == NULL) return 0;
+    fprintf(tty, "Soma quiere ejecutar \"%s\"", nombre);
+    if (descripcion != NULL) fprintf(tty, " (%s)", descripcion);
+    fprintf(tty, ":");
+    for (char *const *a = argv; *a != NULL; ++a) fprintf(tty, " %s", *a);
+    fprintf(tty, "\n¿Permitir? (s/n) ");
+    fflush(tty);
+    char line[32];
+    int ok = 0;
+    if (fgets(line, sizeof(line), tty) != NULL) {
+        line[strcspn(line, "\r\n")] = '\0';
+        ok = strcmp(line, "s") == 0 || strcmp(line, "S") == 0 ||
+             strcmp(line, "si") == 0 || strcmp(line, "sí") == 0 ||
+             strcmp(line, "Si") == 0 || strcmp(line, "Sí") == 0;
+    }
+    fclose(tty);
+    return ok;
+}
+
+/* Diccionario {"ok": codigo == 0, "salida": texto, "codigo": codigo}. */
+static int vm_push_tool_result(Vm *vm, int codigo, const char *salida)
+{
+    double dict, k, v;
+    VmCollection *out = vm_new_collection(vm, 1, 3, &dict);
+    if (out == NULL) return -1;
+    if (vm_new_text(vm, "ok", 2, &k) != 0 ||
+        vm_dict_set(vm, out, k, codigo == 0 ? 1.0 : 0.0) != 0 ||
+        vm_new_text(vm, "salida", 6, &k) != 0 ||
+        vm_new_text(vm, salida, strlen(salida), &v) != 0 ||
+        vm_dict_set(vm, out, k, v) != 0 ||
+        vm_new_text(vm, "codigo", 6, &k) != 0 ||
+        vm_dict_set(vm, out, k, (double)codigo) != 0) {
+        return -1;
+    }
+    return vm_push_value(vm, dict);
+}
+
+/* proceso(cmd, args, permiso, tiempo [, descripcion]) (nativa 51):
+ * ejecuta cmd (partido por espacios) con los elementos de la lista args
+ * como argumentos sueltos, sin shell (`;` o `$(...)` llegan literales).
+ * permiso: "libre" o "confirmar" (pregunta antes por la terminal; sin
+ * terminal, no se permite). tiempo: segundos de CPU como maximo. Devuelve
+ * {"ok", "salida", "codigo"}: codigo es el de salida del programa, 127 si
+ * no existe, -1 si no se permitio y -2 si se acabo el tiempo. La salida se
+ * recorta a 64 KB. Cada llamada va a audit_log, y un script del sandbox
+ * (BD de solo lectura) no puede ejecutar procesos. Una lista blanca de
+ * programas se escribe en Soma: lib/herramientas.soma. */
+#define VM_TOOL_MAX_ARGS 64
+
+static int vm_native_tool(Vm *vm, long argc)
+{
+    if (argc < 4 || argc > 5) {
+        return vm_fail(vm, "proceso necesita cmd, args, permiso, tiempo y, "
+                           "si acaso, una descripcion");
+    }
+    double desc_v = 0.0, tiempo, permiso_v, args_v, cmd_v;
+    if (argc == 5 && vm_pop_value(vm, &desc_v) != 0) return -1;
+    if (vm_pop(vm, &tiempo) != 0 || vm_pop_value(vm, &permiso_v) != 0 ||
+        vm_pop_value(vm, &args_v) != 0 || vm_pop_value(vm, &cmd_v) != 0) {
+        return -1;
+    }
+    if (vm->readonly) {
+        return vm_fail(vm, "un script del sandbox no puede ejecutar procesos");
+    }
+    const VmText *cmd = vm_text_of(vm, cmd_v);
+    const VmText *permiso = vm_text_of(vm, permiso_v);
+    const VmText *desc = argc == 5 ? vm_text_of(vm, desc_v) : NULL;
+    if (cmd == NULL || cmd->len == 0) {
+        return vm_fail(vm, "proceso: cmd debe ser un texto no vacio");
+    }
+    if (permiso == NULL || (strcmp(permiso->data, "libre") != 0 &&
+                            strcmp(permiso->data, "confirmar") != 0)) {
+        return vm_fail(vm, "proceso: permiso es \"libre\" o \"confirmar\"");
+    }
+    if (!(tiempo > 0.0)) return vm_fail(vm, "proceso: tiempo debe ser > 0");
+    if (desc != NULL && desc->len == 0) desc = NULL;
+    const VmCollection *args = vm_collection_of(vm, args_v);
+    if (args == NULL || args->is_dict) {
+        return vm_fail(vm, "proceso: los argumentos van en una lista");
+    }
+
+    /* argv: las palabras de cmd y luego cada argumento, sin shell. */
+    char *cmd_copy = (char *)malloc(cmd->len + 1);
+    if (cmd_copy == NULL) return vm_fail(vm, "sin memoria");
+    memcpy(cmd_copy, cmd->data, cmd->len + 1);
+    char *argv[VM_TOOL_MAX_ARGS + 1];
+    char nums[VM_TOOL_MAX_ARGS][32];
+    int n = 0;
+    char *save = NULL;
+    for (char *w = strtok_r(cmd_copy, " \t", &save); w != NULL;
+         w = strtok_r(NULL, " \t", &save)) {
+        if (n == VM_TOOL_MAX_ARGS) break;
+        argv[n++] = w;
+    }
+    for (size_t i = 0; args != NULL && i < args->len; ++i) {
+        if (n == VM_TOOL_MAX_ARGS) {
+            free(cmd_copy);
+            return vm_fail(vm, "proceso: demasiados argumentos");
+        }
+        const VmText *t = vm_text_of(vm, args->vals[i]);
+        if (t != NULL) {
+            argv[n++] = t->data;
+        } else if (!vm_is_collection(args->vals[i])) {
+            snprintf(nums[n], sizeof(nums[n]), "%g", args->vals[i]);
+            argv[n] = nums[n];
+            n++;
+        } else {
+            free(cmd_copy);
+            return vm_fail(vm, "proceso: cada argumento es un texto o un numero");
+        }
+    }
+    argv[n] = NULL;
+
+    int codigo;
+    size_t cap = 65536;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) {
+        free(cmd_copy);
+        return vm_fail(vm, "sin memoria");
+    }
+    buf[0] = '\0';
+    int permitido = strcmp(permiso->data, "libre") == 0 ||
+                    vm_tool_confirm(argv[0],
+                                    desc != NULL ? desc->data : NULL, argv);
+    int pipefd[2];
+    if (!permitido) {
+        codigo = -1;
+    } else if (pipe(pipefd) != 0) {
+        free(buf);
+        free(cmd_copy);
+        return vm_fail(vm, "proceso: no se pudo crear el tubo");
+    } else {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            struct rlimit lim;
+            lim.rlim_cur = lim.rlim_max = (rlim_t)(tiempo + 1.0);
+            setrlimit(RLIMIT_CPU, &lim);
+            lim.rlim_cur = lim.rlim_max = 0;
+            setrlimit(RLIMIT_CORE, &lim);
+            int null_fd = open("/dev/null", O_RDONLY);
+            if (null_fd >= 0) {
+                dup2(null_fd, STDIN_FILENO);
+                close(null_fd);
+            }
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[0]);
+            close(pipefd[1]);
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        close(pipefd[1]);
+        if (pid < 0) {
+            close(pipefd[0]);
+            free(buf);
+            free(cmd_copy);
+            return vm_fail(vm, "proceso: no se pudo lanzar el programa");
+        }
+        int status = 0;
+        int timed_out = vm_child_collect(pid, pipefd[0], tiempo, buf, cap,
+                                         &status);
+        close(pipefd[0]);
+        codigo = timed_out ? -2
+               : WIFEXITED(status) ? WEXITSTATUS(status) : -2;
+    }
+    free(cmd_copy);
+    /* como una linea de leer_texto: sin el salto final */
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+        buf[--len] = '\0';
+    }
+    {
+        char detalle[96];
+        snprintf(detalle, sizeof(detalle),
+                 "{\"permitido\":%d,\"codigo\":%d}", permitido, codigo);
+        vm_audit_event(vm, "vm", "proceso", cmd->data, detalle);
+    }
+    int rc = vm_push_tool_result(vm, codigo, buf);
+    free(buf);
+    return rc;
+}
+
 /* Funciones nativas sobre colecciones (indices 14..23 de NATIVE_CALL). */
 static int vm_native_collection(Vm *vm, long fn, long argc)
 {
@@ -6088,6 +6789,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
         const VmInstr *in = &code[pc];
         vm->error_line = in->line;
         vm->error_column = in->column;
+        vm->error_file = in->file;
         if (vm->heap_bytes > vm->heap_gc_at) {
             vm_collect(vm);
             if (vm->heap_bytes > VM_MAX_HEAP_BYTES) {
@@ -6245,11 +6947,13 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             if (vm_pop(vm, &a) != 0) return -1;
             sqlite3_stmt *stmt = NULL;
             int rc = sqlite3_prepare_v2(vm->db,
-                "DELETE FROM engrams WHERE saliencia < ?1;", -1, &stmt, NULL);
+                "DELETE FROM engrams WHERE saliencia < ?1 AND brain_id=?2;",
+                -1, &stmt, NULL);
             if (rc != VM_SQLITE_OK || stmt == NULL) {
                 return vm_fail(vm, "sqlite: prepare FORGET");
             }
             sqlite3_bind_double(stmt, 1, a);
+            sqlite3_bind_text(stmt, 2, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
             rc = sqlite3_step(stmt);
             long deleted = (long)sqlite3_changes(vm->db);
             sqlite3_finalize(stmt);
@@ -6267,7 +6971,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             long merged = 0;
             if (vm_exec_count(vm,
                     "DELETE FROM engrams WHERE id NOT IN "
-                    "(SELECT MAX(id) FROM engrams GROUP BY contenido);",
+                    "(SELECT MAX(id) FROM engrams GROUP BY brain_id, contenido);",
                     &merged) != 0) {
                 return -1;
             }
@@ -6517,7 +7221,7 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 sqlite3_bind_double(stmt, 2, (double)vm->session_version);
                 {
                     char tbuf[64];
-                    snprintf(tbuf, sizeof(tbuf), "%.6f", vm->time_ms);
+                    vm_now_text(tbuf, sizeof(tbuf));
                     sqlite3_bind_text(stmt, 3, tbuf, -1,
                                       VM_SQLITE_TRANSIENT);
                 }
@@ -7188,6 +7892,26 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 if (vm_native_stable(vm, fn, argc) != 0) return -1;
                 break;
             }
+            if (fn == 42) {
+                if (vm_native_similar(vm, argc) != 0) return -1;
+                break;
+            }
+            if (fn == 43 || fn == 44) {
+                if (vm_native_voice(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn == 45) {
+                if (vm_native_configure_voice(vm, argc) != 0) return -1;
+                break;
+            }
+            if (fn >= 46 && fn <= 50) {
+                if (vm_native_memory_source(vm, fn, argc) != 0) return -1;
+                break;
+            }
+            if (fn == 51) {
+                if (vm_native_tool(vm, argc) != 0) return -1;
+                break;
+            }
             if (fn >= 32 && fn <= 37) {
                 if (vm_native_growth(vm, fn, argc) != 0) return -1;
                 break;
@@ -7568,6 +8292,7 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
     char *save = NULL;
     char *line = strtok_r(copy, "\n", &save);
     int failed = 0;
+    char *src_file = NULL; /* modulo de la linea en curso, hasta guardarla */
     while (line != NULL && !failed) {
         /* Comentario: recortar desde el primer '#' fuera de comillas. */
         char *hash = NULL;
@@ -7585,9 +8310,19 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
         int src_line = 0;
         int src_column = 0;
         if (hash != NULL) {
-            if (sscanf(hash, "#@%d:%d", &src_line, &src_column) != 2) {
+            /* #@linea:columna, o #@linea:columna@modulo.soma si la
+             * instruccion viene de un fichero importado */
+            int used = 0;
+            if (sscanf(hash, "#@%d:%d%n", &src_line, &src_column, &used) != 2) {
                 src_line = 0;
                 src_column = 0;
+            } else if (hash[used] == '@' && hash[used + 1] != '\0') {
+                const char *name = hash + used + 1;
+                size_t nl = strcspn(name, " \t\r\n");
+                src_file = (char *)malloc(nl + 1);
+                if (src_file == NULL) { failed = 1; break; }
+                memcpy(src_file, name, nl);
+                src_file[nl] = '\0';
             }
             *hash = '\0';
         }
@@ -7621,6 +8356,7 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
             instr.text = NULL;
             instr.line = src_line;
             instr.column = src_column;
+            instr.file = NULL; /* src_file pasa al guardar la instruccion */
             if (op_found == VM_PUSH_TEXT) {
                 instr.text = vm_unescape(arg);
                 if (instr.text == NULL) { failed = 1; break; }
@@ -7698,11 +8434,16 @@ int vm_load_text(const char *text, VmInstr **out_code, size_t *out_len)
                 *out_code = new_code;
                 cap = new_cap;
             }
+            instr.file = src_file;
+            src_file = NULL;
             (*out_code)[(*out_len)++] = instr;
         }
+        free(src_file); /* linea sin instruccion, o un fallo */
+        src_file = NULL;
         line = strtok_r(NULL, "\n", &save);
     }
     free(copy);
+    free(src_file);
     if (failed) {
         vm_free_program(*out_code, *out_len);
         *out_code = NULL;
@@ -7717,6 +8458,7 @@ void vm_free_program(VmInstr *code, size_t len)
     if (code == NULL) return;
     for (size_t i = 0; i < len; ++i) {
         free((void *)code[i].text);
+        free((void *)code[i].file);
     }
     free(code);
 }
