@@ -161,6 +161,19 @@ struct Vm {
     int plasticity_mode; /* 0 pairwise, 1 triplet, 2 BCM, 3 recompensa */
     double *syn_rigid; /* 0 = aprende del todo, 1 = fija */
     double *syn_elig; /* trazas de elegibilidad (modo 3) */
+    /* Modo 3, via rapida (vm_tick_reward): la traza se decae al usarla
+     * (syn_elig vale en el paso syn_elig_tick), y solo se calculan las
+     * sinapsis vivas (live) y las de las neuronas que disparan (adj_*). */
+    long *syn_elig_tick;
+    int *syn_live;       /* 1 si esta en live */
+    int *live;
+    int n_live;
+    int *adj_out_start, *adj_out, *adj_in_start, *adj_in;
+    long topo_gen;       /* sube al conectar, desconectar o cargar */
+    long adj_gen;        /* topo_gen con el que se hicieron adj_* y live */
+    int adj_n_syn, adj_n_neu; /* tamanos con los que se hicieron */
+    int adj_fast;        /* 1 si la red admite la via rapida */
+    int sin_atajo;       /* SOMA_VM_SIN_ATAJO: nunca la via rapida */
     double elig_tau_ms;
     unsigned long long user_rng; /* azar() del programa */
     double homeo_target_hz;
@@ -241,6 +254,8 @@ static int vm_fail(Vm *vm, const char *message)
     X(syn_peak) \
     X(syn_active) \
     X(syn_elig) \
+    X(syn_elig_tick) \
+    X(syn_live) \
     X(syn_rigid)
 
 /* Amplia un array a `cap` elementos; los nuevos quedan a cero. */
@@ -295,6 +310,11 @@ static void vm_free_network(Vm *vm)
     VM_NEURON_ARRAYS(X)
     VM_SYNAPSE_ARRAYS(X)
 #undef X
+    free(vm->live);
+    free(vm->adj_out_start);
+    free(vm->adj_out);
+    free(vm->adj_in_start);
+    free(vm->adj_in);
 }
 
 /* Voltaje actual de cualquier neurona (segun su modelo). */
@@ -1385,6 +1405,8 @@ static Vm *vm_create_internal(const char *db_path, int readonly)
     vm->replay_rng = 0x9E3779B97F4A7C15ULL;
     vm_seed(&vm->user_rng, 1.0);
     vm->elig_tau_ms = 500.0;
+    /* SOMA_VM_SIN_ATAJO: el modo 3 por la via general (para comparar). */
+    vm->sin_atajo = getenv("SOMA_VM_SIN_ATAJO") != NULL;
     const char *path = (db_path != NULL) ? db_path : ":memory:";
     vm->readonly = readonly;
     int orc = readonly
@@ -4092,6 +4114,7 @@ static int vm_snapshot_load(Vm *vm, const char *brain)
     sqlite3_bind_text(stmt, 1, brain, -1, VM_SQLITE_TRANSIENT);
     vm->n_synapses = 0;
     vm->n_dead = 0;
+    vm->topo_gen++;
     rc = sqlite3_step(stmt);
     while (rc == VM_SQLITE_ROW) {
         int e = vm->n_synapses;
@@ -4442,14 +4465,232 @@ static void vm_disconnect(Vm *vm, int e)
     vm->syn_active[e] = 0;
     vm->syn_elig[e] = 0.0;
     vm->n_dead++;
+    vm->topo_gen++;
     syn->g = 0.0;
     syn->g_rise = 0.0;
     syn->pending_scheduled = 0;
     syn->pending_count = 0;
 }
 
+/* --- Modo 3 (recompensa): via rapida ----------------------------------
+ * Una IA hecha en Soma tiene muchas sinapsis y casi todas quietas casi
+ * siempre. La via general recorre todas en cada paso (para ver si estan
+ * quietas y para decaer su traza); esta solo calcula:
+ *   - las sinapsis vivas (live): las que recibieron un spike y aun tienen
+ *     conductancia o entregas pendientes;
+ *   - las trazas cuando se usan: traza * exp(-pasos * dt / tau), en vez de
+ *     multiplicar en cada paso (mismo valor salvo redondeo);
+ *   - la plasticidad de las sinapsis de las neuronas que disparan (adj_*).
+ * Ademas da por apagado lo que ya no cuenta: una sinapsis cuya conductancia
+ * baja de VM_LIVE_MIN (aportaria ~1e-9 pA; con SYN_FLUSH seguiria viva unos
+ * 2 s simulados tras cada spike) y una LIF sin entrada a menos de
+ * VM_REST_EPS mV del reposo (se deja en el reposo y no se integra).
+ * Solo con sinapsis quimicas y sin homeostasis (si no, la general). Los
+ * modos 0-2 no la usan: deben dar lo mismo que la via C (sim.c). */
+
+#define VM_LIVE_MIN 1e-12
+#define VM_REST_EPS 1e-9
+
+/* La traza de la sinapsis e al paso actual (y la deja al dia). */
+static double vm_elig_now(Vm *vm, int e)
+{
+    long n = vm->tick_count - vm->syn_elig_tick[e];
+    double v = vm->syn_elig[e];
+    if (n > 0 && v != 0.0) {
+        v = syn_flush(v * exp(-(double)n * vm->dt_ms / vm->elig_tau_ms));
+        vm->syn_elig[e] = v;
+    }
+    vm->syn_elig_tick[e] = vm->tick_count;
+    return v;
+}
+
+static void vm_live_add(Vm *vm, int e)
+{
+    if (vm->syn_live[e]) return;
+    vm->syn_live[e] = 1;
+    vm->live[vm->n_live++] = e;
+}
+
+/* Rehace las listas de vecinos (CSR por neurona: sinapsis que salen y que
+ * llegan) y la de vivas si la red cambio. 1 si la red admite la via rapida,
+ * 0 si no, -1 sin memoria. */
+static int vm_tick_prepare(Vm *vm)
+{
+    if (vm->adj_gen == vm->topo_gen && vm->adj_n_syn == vm->n_synapses &&
+        vm->adj_n_neu == vm->n_neurons && vm->live != NULL) {
+        return vm->adj_fast;
+    }
+    int n = vm->n_neurons, m = vm->n_synapses;
+    vm->adj_fast = 1;
+    for (int e = 0; e < m; ++e) {
+        if (vm->syn_is_basic[e] != 0) vm->adj_fast = 0;
+    }
+    vm->adj_gen = vm->topo_gen;
+    vm->adj_n_syn = m;
+    vm->adj_n_neu = n;
+    int *grown[5];
+    size_t sizes[5] = {(size_t)n + 1, (size_t)m + 1, (size_t)n + 1,
+                       (size_t)m + 1, (size_t)m + 1};
+    int **fields[5] = {&vm->adj_out_start, &vm->adj_out, &vm->adj_in_start,
+                       &vm->adj_in, &vm->live};
+    for (int k = 0; k < 5; ++k) {
+        grown[k] = (int *)realloc(*fields[k], sizes[k] * sizeof(int));
+        if (grown[k] == NULL) return vm_fail(vm, "sin memoria para la red");
+        *fields[k] = grown[k];
+    }
+    if (!vm->adj_fast) return 0;
+    memset(vm->adj_out_start, 0, ((size_t)n + 1) * sizeof(int));
+    memset(vm->adj_in_start, 0, ((size_t)n + 1) * sizeof(int));
+    for (int e = 0; e < m; ++e) {
+        if (!vm->syn_active[e]) continue;
+        vm->adj_out_start[vm->syn_pre[e] + 1]++;
+        vm->adj_in_start[vm->syn_post[e] + 1]++;
+    }
+    for (int i = 0; i < n; ++i) {
+        vm->adj_out_start[i + 1] += vm->adj_out_start[i];
+        vm->adj_in_start[i + 1] += vm->adj_in_start[i];
+    }
+    /* Rellena en orden de sinapsis: cada lista queda ordenada. */
+    int *fill_out = (int *)malloc(((size_t)n + 1) * sizeof(int));
+    int *fill_in = (int *)malloc(((size_t)n + 1) * sizeof(int));
+    if (fill_out == NULL || fill_in == NULL) {
+        free(fill_out);
+        free(fill_in);
+        return vm_fail(vm, "sin memoria para la red");
+    }
+    memcpy(fill_out, vm->adj_out_start, ((size_t)n + 1) * sizeof(int));
+    memcpy(fill_in, vm->adj_in_start, ((size_t)n + 1) * sizeof(int));
+    for (int e = 0; e < m; ++e) {
+        if (!vm->syn_active[e]) continue;
+        vm->adj_out[fill_out[vm->syn_pre[e]]++] = e;
+        vm->adj_in[fill_in[vm->syn_post[e]]++] = e;
+    }
+    free(fill_out);
+    free(fill_in);
+    vm->n_live = 0;
+    for (int e = 0; e < m; ++e) {
+        const ChemicalSynapse *q = &vm->synapses[e];
+        vm->syn_live[e] = 0;
+        if (vm->syn_active[e] &&
+            (q->g != 0.0 || q->g_rise != 0.0 || q->pending_scheduled)) {
+            vm_live_add(vm, e);
+        }
+    }
+    return 1;
+}
+
+/* Avanza `steps` pasos por la via rapida. 1 si la red no la admite (la
+ * hace vm_do_tick por la general), 0 si bien, -1 si error. */
+static int vm_tick_reward(Vm *vm, long steps, int record_idx)
+{
+    if (vm->homeo_target_hz > 0.0 || vm->sin_atajo) return 1;   /* por la general */
+    int ok = vm_tick_prepare(vm);
+    if (ok <= 0) return ok < 0 ? -1 : 1;
+    double dt = vm->dt_ms;
+    for (long s = 0; s < steps; ++s) {
+        vm->time_ms += dt;
+        vm->tick_count++;
+        double t = vm->time_ms;
+        memset(vm->i_syn, 0, (size_t)vm->n_neurons * sizeof(double));
+        for (int k = 0; k < vm->n_live; ++k) {
+            int e = vm->live[k];
+            ChemicalSynapse *syn = &vm->synapses[e];
+            if (!syn->pending_scheduled && fabs(syn->g) < VM_LIVE_MIN &&
+                fabs(syn->g_rise) < VM_LIVE_MIN) {
+                syn->g = 0.0;
+                syn->g_rise = 0.0;
+            }
+            if (!vm->syn_active[e] ||
+                (syn->g == 0.0 && syn->g_rise == 0.0 &&
+                 !syn->pending_scheduled)) {
+                /* Quieta: fuera de la lista hasta su proximo spike. */
+                vm->syn_live[e] = 0;
+                vm->live[k--] = vm->live[--vm->n_live];
+                continue;
+            }
+            int post = vm->syn_post[e];
+            double vpost = vm_neuron_v(vm, post);
+            syn->g = syn_flush(syn->g * vm->syn_decay_g[e]);
+            syn->g_rise = syn_flush(syn->g_rise * vm->syn_decay_rise[e]);
+            chemical_deliver(syn, t);
+            vm->i_syn[post] += chemical_current_pa_peak(syn, vpost,
+                                                        vm->syn_peak[e]);
+        }
+        int any = 0;
+        for (int i = 0; i < vm->n_neurons; ++i) {
+            if (vm->neuron_kind[i] == 0 && vm->i_syn[i] == 0.0 &&
+                vm->base_ext[i] == 0.0) {
+                LIF *n = &vm->neurons[i];
+                if (fabs(n->v - n->v_rest) < VM_REST_EPS &&
+                    n->v_rest < n->v_thresh) {
+                    n->v = n->v_rest;   /* en reposo y sin entrada: nada */
+                    continue;
+                }
+            }
+            if (vm_step_neuron(vm, i, vm->i_syn[i], t)) {
+                vm->spiked[i] = 1;
+                vm->spike_counts[i]++;
+                any = 1;
+            }
+        }
+        if (record_idx >= 0) {
+            printf("%.6f,%.6f\n", t, vm_neuron_v(vm, record_idx));
+        }
+        if (any) {
+            /* Como la via general: por sinapsis, primero lo del post y
+             * luego lo del pre (con los ultimos tiempos aun sin cambiar). */
+            for (int p = 0; p < vm->n_neurons; ++p) {
+                if (!vm->spiked[p]) continue;
+                for (int k = vm->adj_in_start[p]; k < vm->adj_in_start[p + 1]; ++k) {
+                    int e = vm->adj_in[k];
+                    double v = vm_elig_now(vm, e);
+                    vm->syn_elig[e] = v + chemical_stdp_delta(
+                        &vm->synapses[e], vm->last_pre[vm->syn_pre[e]], t);
+                }
+            }
+            for (int p = 0; p < vm->n_neurons; ++p) {
+                if (!vm->spiked[p]) continue;
+                for (int k = vm->adj_out_start[p]; k < vm->adj_out_start[p + 1]; ++k) {
+                    int e = vm->adj_out[k];
+                    double v = vm_elig_now(vm, e);
+                    vm->syn_elig[e] = v + chemical_stdp_delta(
+                        &vm->synapses[e], t, vm->last_post[vm->syn_post[e]]);
+                    chemical_schedule(&vm->synapses[e], t);
+                    vm_live_add(vm, e);
+                }
+            }
+            for (int i = 0; i < vm->n_neurons; ++i) {
+                if (vm->spiked[i]) {
+                    vm->activity[i] = vm_activity(vm, i) + 1.0;
+                    if (vm->last_pre[i] >= 0.0) {
+                        vm->last_isi[i] = t - vm->last_pre[i];
+                    }
+                    vm->last_pre[i] = t;
+                    vm->last_post[i] = t;
+                    vm->spiked[i] = 0;
+                }
+            }
+        }
+        if (vm->prune_period_steps > 0 &&
+            (vm->tick_count % vm->prune_period_steps) == 0) {
+            for (int e = 0; e < vm->n_synapses; ++e) {
+                if (vm->syn_active[e] && vm->synapses[e].w <=
+                    vm->prune_w_threshold) {
+                    vm_disconnect(vm, e);
+                }
+            }
+            if (vm_tick_prepare(vm) < 0) return -1;
+        }
+    }
+    return 0;
+}
+
 static int vm_do_tick(Vm *vm, long steps, int record_idx)
 {
+    if (vm->plasticity_mode == VM_PLASTICITY_REWARD) {
+        int r = vm_tick_reward(vm, steps, record_idx);
+        if (r != 1) return r;   /* 1: la red no admite la via rapida */
+    }
     /* Decaimiento y pico por sinapsis: precomputados al crearla. */
     double dt = vm->dt_ms;
     double homeo_decay = (vm->homeo_target_hz > 0.0)
@@ -4467,6 +4708,16 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
         for (int e = 0; e < vm->n_synapses; ++e) {
             if (!vm->syn_active[e]) continue;
             int post = vm->syn_post[e];
+            if (vm->syn_is_basic[e] == 0) {
+                /* Quieta: como en sim.c, contando las trazas de triplet/BCM.
+                 * Antes de leer el voltaje: es lo que mas se repite. */
+                const ChemicalSynapse *q = &vm->synapses[e];
+                if (q->g == 0.0 && q->g_rise == 0.0 && !q->pending_scheduled &&
+                    ((vm->plasticity_mode != 1 && vm->plasticity_mode != 2) ||
+                     chemical_traces_zero(q))) {
+                    continue; /* quieta: sin coste (como sim.c) */
+                }
+            }
             double vpost = vm_neuron_v(vm, post);
             if (vm->syn_is_basic[e] == 2) {
                 /* Gap junction: instantanea y bidireccional. */
@@ -4487,13 +4738,6 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                 continue;
             }
             ChemicalSynapse *syn = &vm->synapses[e];
-            /* Quieta: como en sim.c, contando las trazas de triplet/BCM. */
-            if (syn->g == 0.0 && syn->g_rise == 0.0 &&
-                !syn->pending_scheduled &&
-                ((vm->plasticity_mode != 1 && vm->plasticity_mode != 2) ||
-                 chemical_traces_zero(syn))) {
-                continue; /* quieta: sin coste (como sim.c) */
-            }
             syn->g = syn_flush(syn->g * vm->syn_decay_g[e]);
             syn->g_rise = syn_flush(syn->g_rise * vm->syn_decay_rise[e]);
             chemical_deliver(syn, t);
@@ -4596,6 +4840,7 @@ static int vm_do_tick(Vm *vm, long steps, int record_idx)
                     /* Mismos pares que el pairwise, pero van a la traza:
                      * el peso espera a la recompensa. */
                     vm->syn_elig[e] = syn_flush(vm->syn_elig[e] * elig_decay);
+                    vm->syn_elig_tick[e] = vm->tick_count;   /* al dia */
                     if (vm->spiked[post]) {
                         vm->syn_elig[e] += chemical_stdp_delta(
                             &vm->synapses[e], vm->last_pre[pre], t);
@@ -5447,6 +5692,7 @@ static int vm_connect(Vm *vm, int pre, int post, double ns, double delay)
         }
         e = vm->n_synapses++;
     }
+    vm->topo_gen++;
     chemical_init(&vm->synapses[e], delay, fabs(ns), 0.5, 5.0,
                   ns > 0.0 ? 0.0 : VM_INHIBITORY_REVERSAL, post);
     vm->syn_is_basic[e] = 0;
@@ -5478,7 +5724,7 @@ static double vm_reward(Vm *vm, double r)
         if (!vm_learns_by_reward(vm, e)) continue;
         ChemicalSynapse *syn = &vm->synapses[e];
         double before = syn->w;
-        syn->w += r * (1.0 - vm->syn_rigid[e]) * vm->syn_elig[e];
+        syn->w += r * (1.0 - vm->syn_rigid[e]) * vm_elig_now(vm, e);
         if (syn->w < syn->w_min) syn->w = syn->w_min;
         if (syn->w > syn->w_max) syn->w = syn->w_max;
         total += fabs(syn->w - before);

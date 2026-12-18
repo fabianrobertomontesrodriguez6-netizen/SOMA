@@ -12,8 +12,8 @@ sys.path.insert(0, os.getcwd())
 from src.soma.vm_codegen import soma_vm_text
 
 S = tempfile.mkdtemp(prefix="soma_comb_")
-open(S + "/dlg.txt", "w").write(soma_vm_text(open(
-    os.environ.get("DEMO", "examples/vm_dialogo_aprende_demo.soma")).read()))
+DEMO = os.environ.get("DEMO", "examples/vm_dialogo_aprende_demo.soma")
+open(S + "/dlg.txt", "w").write(soma_vm_text(open(DEMO).read(), path=DEMO))
 ANIMALES = [("perro", "dog"), ("gato", "cat"), ("pájaro", "bird"),
             ("caballo", "horse"), ("pez", "fish"), ("vaca", "cow")]
 COLORES = [("rojo", "red"), ("azul", "blue"), ("verde", "green"),
@@ -51,6 +51,8 @@ def run(a):
         for i, j in orden:
             q, ans = frase(i, j)
             say("bien" if say(q) == ans else "no: " + ans)
+    if os.environ.get("DORMIR"):
+        say("duerme")   # una noche entre aprender y examinarse
     vis = sum(say(frase(i, j)[0]) == frase(i, j)[1] for i, j in vistos)
     nue = sum(say(frase(i, j)[0]) == frase(i, j)[1] for i, j in nuevos)
     p.stdin.write("adios\n")

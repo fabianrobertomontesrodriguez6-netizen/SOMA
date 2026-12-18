@@ -1865,6 +1865,39 @@ class TestReward(TestTextBase):
 fn ensayo() { excitar 0 con 260 pensar 1000 excitar 0 con -260 }
 """
 
+    def test_fast_path_matches_general_path(self):
+        """En modo recompensa la VM calcula solo sinapsis vivas y decae las
+        trazas al usarlas; SOMA_VM_SIN_ATAJO fuerza la via general. Mismos
+        pesos y spikes."""
+        body = """
+semilla(7)
+aprender_con_recompensa(200)
+ins = [crear_neurona(0), crear_neurona(0), crear_neurona(0)]
+outs = [crear_neurona(0), crear_neurona(0)]
+para pre en ins { para post en outs { fijar_peso(conectar(pre, post, 20), 0.3 + azar() * 0.4) } }
+para vuelta en rango(20) {
+    pensar 300
+    excitar ins[0] con 300 excitar ins[1] con 300
+    pensar 200
+    excitar ins[0] con -300 excitar ins[1] con -300
+    si vuelta % 2 == 0 { recompensar(1) } sino { recompensar(-0.5) }
+}
+para c en conexiones() { imprimir(c[2]) }
+imprimir(spikes(outs[0]), spikes(outs[1]))
+"""
+        rapida = self.run_body(body)
+        os.environ["SOMA_VM_SIN_ATAJO"] = "1"
+        try:
+            general = self.run_body(body)
+        finally:
+            del os.environ["SOMA_VM_SIN_ATAJO"]
+        self.assertEqual(rapida.returncode, 0, rapida.stderr)
+        self.assertEqual(general.returncode, 0, general.stderr)
+        lines = rapida.stdout.splitlines()
+        self.assertEqual(len(lines), 8)
+        self.assertNotEqual(lines[:6], ["0.5"] * 6)   # ha aprendido algo
+        self.assertEqual(lines, general.stdout.splitlines())
+
     def test_connect_and_weights(self):
         self.assertOutput("""
 a = conectar(0, 1, 60) b = conectar(1, 2, -30, 2.5)
@@ -2412,6 +2445,19 @@ class TestLearningDialogue(unittest.TestCase):
         out = [x for x in r.stdout.splitlines() if not x.startswith("Gracias")]
         self.assertEqual(out[4:9], ["red cat", "red dog", "blue car",
                                     "red car", "Hasta luego."])
+
+    def test_sleep_consolidates(self):
+        """«duerme» repasa lo aprendido (dormir, lib/aprende) y deduce."""
+        demo = str(EXAMPLES / "vm_dialogo_aprende_demo.soma")
+        r = subprocess.run(
+            [sys.executable, "-m", "src.soma", "vmrun", demo],
+            capture_output=True, text=True, cwd=ROOT, timeout=300,
+            input="perro rojo\nno: red dog\ngato azul\nno: blue cat\n"
+                  "perro azul\nno: blue dog\nduerme\ngato rojo\nadios\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout.splitlines()
+        self.assertRegex(out[-3], r"^Zzz: \d+ repasos, \d+ conexiones podadas\.$")
+        self.assertEqual(out[-2:], ["red cat", "Hasta luego."])
 
     def test_searches_and_checks_plan_for_new_goal(self):
         """responder (lib/aprende): un paso que no encaja en lo enseñado

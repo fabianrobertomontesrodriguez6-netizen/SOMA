@@ -19,7 +19,7 @@ from src.soma.vm_codegen import soma_vm_text
 
 S = tempfile.mkdtemp(prefix="soma_planes_")
 demo = S + "/dialogo.soma"
-shutil.copy("examples/vm_dialogo_aprende_demo.soma", demo)
+shutil.copy(os.environ.get("DEMO", "examples/vm_dialogo_aprende_demo.soma"), demo)
 # import busca primero junto al programa: asi se puede cambiar la biblioteca.
 shutil.copy(os.environ.get("LIB", "lib/aprende.soma"), S + "/aprende.soma")
 open(S + "/dlg.txt", "w").write(soma_vm_text(open(demo).read(), path=demo))
@@ -63,6 +63,8 @@ def run(a):
         for i, j in orden:
             q, ans = plan(i, j)
             say("bien" if say(q) == ans else "no: " + ans)
+    if os.environ.get("DORMIR"):
+        say("duerme")   # una noche entre aprender y examinarse
     vis = sum(say(plan(i, j)[0]) == plan(i, j)[1] for i, j in vistos)
     nue = 0
     for i, j in nuevos:

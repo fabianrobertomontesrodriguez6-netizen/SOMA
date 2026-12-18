@@ -8,8 +8,11 @@
 #     respuesta con «;» es un plan: la posicion cuenta dentro de cada paso
 #     («echa te» y «compra te» ponen «te» en el mismo sitio de su paso);
 #   - ensenar(secuencia, respuesta) la entrena con recompensa (R-STDP) hasta
-#     saberla con holgura y repasa lo que pudo estropear; si no basta, la red
-#     crece (aprender_caso).
+#     saberla con holgura; si no basta, la red crece (aprender_caso). Solo esa
+#     leccion: responde enseguida.
+#   - dormir() consolida: repasa todo lo aprendido mezclado hasta que nada
+#     necesite correccion y poda las conexiones inertes. Arregla lo que las
+#     lecciones del dia desordenaron en lo anterior.
 # Deduce combinaciones que no vio («gato rojo» tras «perro rojo», «gato
 # azul» y «perro azul») y entiende sinonimos por el lexico (parecido).
 #
@@ -21,7 +24,7 @@
 #   sec = secuencia_de("hola")
 #   ensenar(sec, ["buenos", "dias", FIN])
 #   imprimir(leer_respuesta(activar(entradas_de(sec), [])))
-# Guardar y seguir otro dia: guardar "x" + recordar apuntar(); al volver,
+# Guardar y seguir otro dia: dormir() + guardar "x" + recordar apuntar(); al volver,
 # cargar "x" + leer_apunte(recuperar_texto("nombres\t")).
 # Explicado en docs/LENGUAJE.md («Un dialogo que aprende»).
 
@@ -33,7 +36,9 @@ salidas = []                # todas las neuronas de respuesta
 lecciones = {}              # lo enseñado: [entradas, respuesta, palabras en orden]
 con_orden = {}              # conjuntos de palabras cuyo orden cambia la respuesta
 esperado = {}
-HOLGURA = 6                 # spikes de ventaja con los que da algo por sabido
+pendientes = {}             # lecciones aprendidas despierta, sin consolidar
+HOLGURA = 6
+ESFUERZO = 40               # practicas como mucho al aprender, despierta                 # spikes de ventaja con los que da algo por sabido
 FIN = "."                   # marca el final de la respuesta
 PASO = ";"                  # separa los pasos de un plan
 
@@ -103,6 +108,15 @@ fn leer_apunte(apunte) {
 
 # Conexion que nace floja: gana o pierde fuerza cuando se le enseña.
 fn unir_floja(pre, post) { fijar_peso(conectar(pre, post, 20), 0.2) }
+
+# Las palabras de una leccion con las de su respuesta, si dormir podo esa
+# conexion (por inerte) y ahora hace falta.
+fn enlazar(lista, buenas) {
+    para i en lista {
+        para j en buenas { si conexion(i, j) < 0 { unir_floja(i, j) } }
+    }
+    retorna 0
+}
 
 fn limpiar(frase) {
     para signo en ["¿", "?", "¡", "!", ".", ",", ";", ":"] {
@@ -244,6 +258,7 @@ fn practicar(lista, respuesta, tope) {
     buenas = [] k = 0
     sitios = lugares(respuesta)
     para p en respuesta { agregar(buenas, ranuras[sitios[k]][p]) k = k + 1 }
+    enlazar(lista, buenas)
     para vez en rango(tope) {
         v = ventaja(activar(lista, []), respuesta)
         si v >= HOLGURA { retorna vez }
@@ -281,23 +296,68 @@ fn vigilar_orden(sec, respuesta) {
     retorna falso
 }
 
-# Aprende y repasa lo que eso puede haber estropeado: lo que comparte palabras
-# o, si hay palabras de respuesta nuevas que compiten, todo.
+# Aprende despierta: practica esta leccion y repasa lo que pudo estropear (lo
+# que comparte palabras con ella o, si hay palabras de respuesta nuevas que
+# compiten, todo), como mucho ESFUERZO practicas: con poco aprendido alcanza
+# para todo; con mucho, la respuesta no se hace esperar y lo que falte lo
+# consolida dormir(). Si el orden empieza a importar para estas palabras, sus
+# lecciones pasan a parejas «a>b» y se repasan.
 fn ensenar(sec, respuesta) {
     todo = preparar(respuesta)
-    vigilar_orden(sec, respuesta)
+    nuevo_orden = vigilar_orden(sec, respuesta)
     lista = entradas_de(sec)
-    lecciones[texto(sec)] = [lista, respuesta, sec]
+    clave = texto(sec)
+    lecciones[clave] = [lista, respuesta, sec]
+    pendientes[clave] = 1
+    gasto = practicar(lista, respuesta, 8) + 1
     para repaso en rango(6) {
         correcciones = 0
-        para clave en lecciones {
-            caso = lecciones[clave]
-            si todo o comparten(caso[0], lista) {
-                correcciones = correcciones + practicar(caso[0], caso[1], 8)
+        para c en lecciones {
+            caso = lecciones[c]
+            si gasto < ESFUERZO y (todo o nuevo_orden o comparten(caso[0], lista)) {
+                v = practicar(caso[0], caso[1], 8)
+                gasto = gasto + v + 1
+                correcciones = correcciones + v
             }
         }
         si correcciones == 0 { retorna 0 }
     }
+    retorna 0
+}
+
+# Una ronda de repaso: cada leccion se practica hasta saberla con holgura.
+# Primero las pendientes, luego las demas, intercaladas: repasar todo mezclado
+# es lo que evita que lo nuevo borre lo viejo. Devuelve cuantas correcciones.
+fn repasar_todo() {
+    correcciones = 0
+    para clave en pendientes {
+        caso = lecciones[clave]
+        correcciones = correcciones + practicar(caso[0], caso[1], 8)
+    }
+    para clave en lecciones {
+        si no contiene(pendientes, clave) {
+            caso = lecciones[clave]
+            correcciones = correcciones + practicar(caso[0], caso[1], 8)
+        }
+    }
+    retorna correcciones
+}
+
+# Consolidacion «como al dormir»: sin nadie esperando una respuesta, la red
+# repite lo aprendido (replay) hasta que ninguna leccion necesite correccion
+# (como mucho «rondas» veces) y poda las conexiones que el aprendizaje dejo
+# inertes (peso < PODA: ya no mueven nada y cuestan tiempo; si una leccion
+# vuelve a necesitar una, enlazar la recrea). Devuelve [rondas hechas,
+# conexiones podadas].
+PODA = 0.02
+fn dormir(rondas = 6) {
+    hechas = 0 seguir = verdadero
+    mientras seguir y hechas < rondas {
+        hechas = hechas + 1
+        si repasar_todo() == 0 { seguir = falso }
+    }
+    para clave en claves(pendientes) { quitar(pendientes, clave) }
+    retorna [hechas, podar(PODA)]
 }
 
 # --- Planes ---------------------------------------------------------------

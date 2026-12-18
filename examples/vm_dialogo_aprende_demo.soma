@@ -3,11 +3,12 @@
 # es otra neurona, distinta segun su posicion. Tu contestas si esta bien:
 #   no: respuesta  le enseña la respuesta correcta
 #   bien           la confirma
-#   adios          guarda lo aprendido y termina
+#   duerme         consolida lo aprendido (como al dormir)
+#   adios          consolida, guarda lo aprendido y termina
 # Con una base de datos sigue aprendiendo otro dia:
 #   soma vmrun examples/vm_dialogo_aprende_demo.soma memoria.db
 # Prueba a enseñarle «perro rojo» = «red dog», «gato azul» = «blue cat» y
-# «perro azul» = «blue dog», y preguntale despues por «gato rojo».
+# «perro azul» = «blue dog», di «duerme» y preguntale por «gato rojo».
 # Una palabra que no conoce pero es sinonimo de una que si («automóvil» y
 # «coche») sabe lo mismo que ella. Y si le enseñas las mismas palabras en otro
 # orden con otra respuesta («perro muerde hombre» / «hombre muerde perro»),
@@ -34,7 +35,10 @@ seguir = verdadero
 mientras seguir y hay_entrada() {
     frase = leer_texto()
     orden = minusculas(frase)
-    si orden == "adios" { seguir = falso } sino si orden == "bien" {
+    si orden == "adios" { seguir = falso } sino si orden == "duerme" {
+        r = dormir()
+        imprimir("Zzz: " + texto(r[0]) + " repasos, " + texto(r[1]) + " conexiones podadas.")
+    } sino si orden == "bien" {
         si dicho { ensenar(secuencia, dicho + [FIN]) imprimir("Apuntado.") }
     } sino si trozo(orden, 0, 3) == "no:" {
         correcta = dividir(trozo(frase, 3))
@@ -51,6 +55,7 @@ mientras seguir y hay_entrada() {
         }
     }
 }
+dormir()                    # consolida lo del dia antes de guardarlo
 guardar "dialogo"
 recordar apuntar() como semantica
 imprimir("Hasta luego.")
