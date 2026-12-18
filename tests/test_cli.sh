@@ -195,11 +195,11 @@ printf 'PUSH_CONST 20000\nPUSH_CONST 123456789\nPRINT\nLOOP 1\nHALT\n' > "$OUT_D
 largo_out=$("$BIN" script-run "$OUT_DIR/soma.db" largo 3)
 [ "$(printf '%s\n' "$largo_out" | tail -1)" = "[salida recortada]" ]
 [ "$(printf '%s\n' "$largo_out" | head -1)" = "1.23457e+08" ]
-# Un script del sandbox no puede usar herramientas (aunque las declare).
-printf 'PUSH_TEXT "e"\nPUSH_CONST 0\nNATIVE_CALL 51 2\nPOP\nPUSH_TEXT "e"\nNATIVE_CALL 52 1\nHALT\n' > "$OUT_DIR/herr.txt"
+# Un script del sandbox no puede ejecutar procesos (proceso, nativa 51).
+printf 'PUSH_TEXT "echo"\nBUILD_VECTOR 0\nPUSH_TEXT "libre"\nPUSH_CONST 1\nNATIVE_CALL 51 4\nHALT\n' > "$OUT_DIR/herr.txt"
 "$BIN" script-save "$OUT_DIR/soma.db" herr "$OUT_DIR/herr.txt" >/dev/null
 if "$BIN" script-run "$OUT_DIR/soma.db" herr 3 2>"$OUT_DIR/herr.err"; then exit 1; fi
-grep -q "sandbox no puede usar herramientas" "$OUT_DIR/herr.err"
+grep -q "sandbox no puede ejecutar procesos" "$OUT_DIR/herr.err"
 
 echo "CLI OK: LIF 250pA=$spikes spikes, LIF 0pA=0, Izh I=10 $izh_spikes spikes, Izh I=0 0"
 echo "CLI OK: two chemical pre=$chem_pre post=$chem_post; basic pre=$basic_pre post=$basic_post"

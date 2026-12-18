@@ -6,15 +6,12 @@
 neuron LIF { i_ext: 0pA }
 launch { dt 0.1 }
 
-# Quien habla: nombre, voz de espeak-ng (es+f3: femenina), palabras por
-# minuto y tono (0-100). decir() usa esta voz; persona("nombre") lo da.
-persona {
-    nombre: "Ada"
-    voz: "es+f3"
-    velocidad: 165
-    tono: 55
-    estilo: "cercano"
-}
+# Quien habla (lib/persona.soma): nombre, voz de espeak-ng (es+f3:
+# femenina), palabras por minuto y tono (0-99). decir() usa esta voz;
+# persona("nombre") lo da.
+import persona
+ser({"nombre": "Ada", "voz": "es+f3", "velocidad": 165, "tono": 55,
+     "estilo": "cercano"})
 
 fn es_pregunta(frase: texto) {
     f = minusculas(frase)

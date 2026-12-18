@@ -61,7 +61,6 @@ class Parser:
         self._for_depth = 0
         self._max_for_depth = 0
         self._tx_depth = 0
-        self._n_decl = 0  # persona/herramienta ya puestas al principio
 
     def _peek(self):
         if self.pos < self.len:
@@ -128,9 +127,9 @@ class Parser:
         "crear_neurona": (0, 1), "desconectar": 1, "podar": 1, "brotar": 4,
         "plasticidad": 1, "fijar_plasticidad": 2, "calibrar": 1,
         "aprender_caso": (4, 5), "parecido": (2, 2),
-        "escuchar": (0, 1), "decir": (1, 2), "persona": 1,
-        "interlocutor": (0, 1), "recuerdos": (1, 2), "quien_dijo": 1,
-        "cuando": 1, "usar": (1, 2),
+        "escuchar": (0, 1), "decir": (1, 2), "configurar_voz": (1, 3),
+        "fuente": (0, 1), "recuerdos_de": 3, "fuente_de": 1, "fecha_de": 1,
+        "fecha_local": (0, 1), "proceso": (4, 5),
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 
@@ -164,10 +163,7 @@ class Parser:
             if self._module is not None and (
                     (tok.type == "KEYWORD" and tok.value in
                      self.NEURON_KEYWORDS | self.SYNAPSE_KEYWORDS
-                     | self.NETWORK_KEYWORDS | self.LAUNCH_KEYWORDS)
-                    or ((self._at_word("persona") or self._at_word(
-                        "herramienta")) and self._peek_at(1) is not None
-                        and self._peek_at(1).type in ("LBRACE", "IDENT"))):
+                     | self.NETWORK_KEYWORDS | self.LAUNCH_KEYWORDS)):
                 raise SyntaxError(
                     f"{tok.value}: solo en el programa principal, no en un "
                     "modulo", tok.line, tok.column)
@@ -204,16 +200,16 @@ class Parser:
             elif self._at_word("fn"):
                 self._parse_function_header()
 
-            elif (self._at_word("persona") and self._peek_at(1) is not None
-                  and self._peek_at(1).type == "LBRACE"):
-                if program.persona is not None:
-                    raise SyntaxError("solo puede haber un bloque persona",
-                                      tok.line, tok.column)
-                program.persona = self._parse_persona(program)
-
-            elif (self._at_word("herramienta") and self._peek_at(1) is not None
-                  and self._peek_at(1).type == "IDENT"):
-                self._parse_tool(program)
+            elif self._peek_at(1) is not None and (
+                    (self._at_word("persona")
+                     and self._peek_at(1).type == "LBRACE")
+                    or (self._at_word("herramienta")
+                        and self._peek_at(1).type == "IDENT")):
+                # Antes eran bloques del lenguaje; ahora son bibliotecas.
+                lib = "persona" if self._at_word("persona") else "herramientas"
+                raise SyntaxError(
+                    f"{tok.value} {{ }} ya no es parte del lenguaje: usa "
+                    f"import {lib} (lib/{lib}.soma)", tok.line, tok.column)
 
             # Sentencia del cuerpo (pensar/recordar/...) tras las declaraciones
             elif self._at_body_statement():
@@ -516,148 +512,6 @@ class Parser:
         for function in own:
             _tag_positions(function.body, fname)
         program.body.extend(module.body)
-
-    # Campos de persona con tipo fijo (los demas son libres: texto o numero).
-    PERSONA_TEXTS = {"nombre", "voz", "estilo"}
-    PERSONA_NUMBERS = {"velocidad": (80, 450), "tono": (0, 100)}
-
-    def _parse_persona(self, program):
-        """persona { nombre: "Ada", voz: "es+f3", velocidad: 150, ... }
-
-        Cada campo es `clave: valor` (texto o numero, comas opcionales). Se
-        compila como la primera sentencia del cuerpo: la nativa interna
-        `_persona` con un diccionario, que fija la voz de decir y lo que
-        devuelve persona(clave)."""
-        start = self._consume("IDENT")
-        self._expect("LBRACE", "se esperaba '{' tras persona")
-        fields = {}
-        pairs = []
-        while self._peek() is not None and self._peek().type != "RBRACE":
-            key_tok = self._peek()
-            if key_tok.type not in ("IDENT", "KEYWORD"):
-                raise SyntaxError(
-                    f"se esperaba el nombre de un campo de persona, "
-                    f"recibido {key_tok.value}", key_tok.line,
-                    key_tok.column)
-            self._consume()
-            key = key_tok.value
-            if key in fields:
-                raise SyntaxError(f"campo de persona repetido: {key}",
-                                  key_tok.line, key_tok.column)
-            self._expect("COLON", f"se esperaba ':' tras {key}")
-            val_tok = self._peek()
-            if val_tok is not None and val_tok.type == "NUMBER":
-                value = float(self._consume("NUMBER").value)
-            elif val_tok is not None and (
-                    val_tok.type == "STRING" or (val_tok.type == "UNKNOWN"
-                                                 and val_tok.value == '"')):
-                value = self._parse_string_value()
-            else:
-                at = val_tok or key_tok
-                raise SyntaxError(
-                    f"persona: {key} necesita un texto o un numero",
-                    at.line, at.column)
-            if key in self.PERSONA_TEXTS and not isinstance(value, str):
-                raise SyntaxError(f"persona: {key} debe ser un texto",
-                                  val_tok.line, val_tok.column)
-            if key in self.PERSONA_NUMBERS:
-                lo, hi = self.PERSONA_NUMBERS[key]
-                if isinstance(value, str) or not lo <= value <= hi:
-                    raise SyntaxError(
-                        f"persona: {key} debe ser un numero de {lo} a {hi}",
-                        val_tok.line, val_tok.column)
-            fields[key] = value
-            at = (val_tok.line, val_tok.column)
-            pairs += [Expr("texto", text=key, pos=at),
-                      Expr("texto", text=value, pos=at)
-                      if isinstance(value, str) else value]
-            if self._peek() is not None and self._peek().type == "COMMA":
-                self._consume("COMMA")
-        self._expect("RBRACE", "falta '}' al final de persona")
-        at = (start.line, start.column)
-        self._declare(program, "_persona",
-                      [Expr("diccionario", pairs, pos=at)], at)
-        return fields
-
-    def _declare(self, program, native, args, at):
-        """Pone la declaracion (llamada a una nativa interna) al principio
-        del cuerpo, tras las anteriores: rige desde el principio."""
-        program.body.insert(self._n_decl, BodyStatement(
-            kind="expresion", pos=at,
-            value=Expr("llamada", args, name=native, pos=at)))
-        self._n_decl += 1
-
-    TOOL_PERMISOS = ("libre", "confirmar")
-
-    def _parse_tool(self, program):
-        """herramienta nombre { cmd: "date +%H:%M", permiso: "libre",
-        tiempo: 10 }
-
-        cmd: programa y argumentos fijos, separados por espacios (no pasa
-        por un shell). permiso: "confirmar" (por defecto: pregunta antes en
-        la terminal) o "libre". tiempo: segundos, de 0.1 a 600 (10)."""
-        start = self._consume("IDENT")
-        name_tok = self._consume("IDENT")
-        name = name_tok.value
-        if name in program.herramientas:
-            raise SyntaxError(f"herramienta repetida: {name}",
-                              name_tok.line, name_tok.column)
-        self._expect("LBRACE", f"se esperaba '{{' tras herramienta {name}")
-        fields = {}
-        while self._peek() is not None and self._peek().type != "RBRACE":
-            key_tok = self._peek()
-            if key_tok.type not in ("IDENT", "KEYWORD") or key_tok.value \
-                    not in ("cmd", "permiso", "tiempo", "descripcion"):
-                raise SyntaxError(
-                    f"campo de herramienta desconocido: {key_tok.value} "
-                    "(cmd, permiso, tiempo, descripcion)",
-                    key_tok.line, key_tok.column)
-            self._consume()
-            key = key_tok.value
-            if key in fields:
-                raise SyntaxError(f"campo de herramienta repetido: {key}",
-                                  key_tok.line, key_tok.column)
-            self._expect("COLON", f"se esperaba ':' tras {key}")
-            val_tok = self._peek()
-            if key == "tiempo":
-                if val_tok is None or val_tok.type != "NUMBER":
-                    at = val_tok or key_tok
-                    raise SyntaxError("tiempo debe ser un numero de segundos",
-                                      at.line, at.column)
-                value = float(self._consume("NUMBER").value)
-                if self._peek() is not None and self._peek().type == "UNIT":
-                    self._consume("UNIT")
-                if not 0.1 <= value <= 600:
-                    raise SyntaxError("tiempo va de 0.1 a 600 segundos",
-                                      val_tok.line, val_tok.column)
-            else:
-                value = self._parse_string_value()
-            fields[key] = value
-            if self._peek() is not None and self._peek().type == "COMMA":
-                self._consume("COMMA")
-        end = self._expect("RBRACE", f"falta '}}' al final de herramienta {name}")
-        if not fields.get("cmd", "").split():
-            raise SyntaxError(f"herramienta {name}: falta cmd",
-                              end.line, end.column)
-        fields.setdefault("permiso", "confirmar")
-        if fields["permiso"] not in self.TOOL_PERMISOS:
-            raise SyntaxError(
-                f"herramienta {name}: permiso es \"libre\" o \"confirmar\"",
-                start.line, start.column)
-        fields.setdefault("tiempo", 10.0)
-        program.herramientas[name] = fields
-        at = (start.line, start.column)
-        pairs = []
-        for key in ("cmd", "permiso", "tiempo", "descripcion"):
-            if key not in fields:
-                continue
-            value = fields[key]
-            pairs += [Expr("texto", text=key, pos=at),
-                      Expr("texto", text=value, pos=at)
-                      if isinstance(value, str) else value]
-        self._declare(program, "_herramienta",
-                      [Expr("texto", text=name, pos=at),
-                       Expr("diccionario", pairs, pos=at)], at)
 
     def _parse_launch(self) -> Launch:
         """Parsea LAUNCH { duration 100 dt 0.1 solver euler mode spikes inject 250pA }"""

@@ -2457,92 +2457,90 @@ def _whisper_model():
 
 
 class TestPersona(TestTextBase):
-    """Bloque persona { nombre, voz, velocidad, tono, estilo, ... }."""
+    """lib/persona.soma (escrita en Soma) y la primitiva configurar_voz."""
 
-    def test_fields_and_order(self):
-        # Rige desde el principio aunque se escriba despues de usarla.
+    def test_fields(self):
         self.assertOutput("""
-imprimir(persona("nombre"))
-persona {
-    nombre: "Ada", estilo: "cercano"
-    edad: 3
-}
-imprimir(persona("estilo"), persona("edad") + 1, persona("nada") == "")
-""", ["Ada", "cercano", "4", "1"])
-        # Sin bloque, cualquier campo es "".
-        self.assertOutput('imprimir(persona("nombre") == "")', ["1"])
-
-    def test_check_shows_the_persona(self):
-        with tempfile.TemporaryDirectory(prefix="soma_per_") as tmp:
-            path = Path(tmp) / "p.soma"
-            path.write_text(self.HEAD + 'persona { nombre: "Ada" }\n',
-                            encoding="utf-8")
-            r, _ = run_soma_cli("check", str(path))
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertTrue(r.stdout.rstrip().endswith("; persona Ada"))
-            # La via C no tiene cuerpo: la rechaza con un error claro.
-            r, _ = run_soma_cli("run", str(path))
-            self.assertEqual(r.returncode, 1)
-            self.assertIn("soma vmrun", r.stderr)
+import persona
+imprimir(persona("nombre") == "")
+ser({"nombre": "Ada", "estilo": "cercano", "edad": 3})
+imprimir(persona("nombre"), persona("estilo"), persona("edad") + 1)
+ser({"nombre": "Eva"})
+imprimir(persona("nombre"), persona("estilo") == "")
+""", ["1", "Ada", "cercano", "4", "Eva", "1"])
 
     def test_voice_follows_the_persona(self):
-        def size(persona):
+        def size(body):
             with tempfile.TemporaryDirectory(prefix="soma_per_") as tmp:
                 wav = Path(tmp) / "x.wav"
                 r = self.run_body(
-                    persona + f'\ndecir("Una frase para medir la voz", '
+                    body + f'\ndecir("Una frase para medir la voz", '
                     f'"{wav}")')
                 self.assertEqual(r.returncode, 0, r.stderr)
                 return wav.stat().st_size, wav.read_bytes()
         normal = size("")
-        rapida = size("persona { velocidad: 300 }")
-        aguda = size("persona { tono: 90 }")
+        rapida = size('configurar_voz("", 300)')
+        aguda = size('configurar_voz("", 0, 90)')
         self.assertLess(rapida[0], normal[0] * 0.8)
         self.assertNotEqual(aguda[1], normal[1])
+        # La biblioteca usa la misma primitiva.
+        self.assertEqual(size('import persona\nser({"velocidad": 300})'),
+                         rapida)
 
     def test_errors(self):
+        self.assertFails('configurar_voz("xx-no-existe")',
+                         "configurar_voz: espeak-ng no tiene la voz "
+                         "xx-no-existe")
+        self.assertFails("configurar_voz(3)", "texto")
         for body, message in {
-            'persona { nombre: "a" } persona { estilo: "b" }':
-                "solo puede haber un bloque persona",
-            'persona { nombre: "a", nombre: "b" }': "campo de persona repetido",
-            "persona { nombre: 3 }": "nombre debe ser un texto",
-            'persona { velocidad: "rapido" }': "velocidad debe ser un numero",
-            "persona { velocidad: 20 }": "de 80 a 450",
-            "persona { tono: 101 }": "de 0 a 100",
-            "persona { estilo: x }": "necesita un texto o un numero",
-            'persona { nombre "a" }': "se esperaba ':'",
-            'persona { nombre: "a"': "falta '}'",
-            "x = persona()": "persona",
+            "x = configurar_voz()": "configurar_voz",
+            # Los bloques de antes dicen que biblioteca usar.
+            'persona { nombre: "a" }': "import persona",
+            'herramienta x { cmd: "ls" }': "import herramientas",
         }.items():
             with self.subTest(body=body):
                 self.assertRejected(body, message)
-        self.assertFails('persona { voz: "xx-no-existe" }',
-                         "persona: espeak-ng no tiene la voz xx-no-existe")
-        self.assertFails("imprimir(persona(3))", "texto")
 
 
 class TestEpisodic(TestTextBase):
-    """Memoria episodica: interlocutor, recuerdos, quien_dijo y cuando."""
+    """Fuente y fecha de los recuerdos (primitivas) y lib/episodica.soma:
+    con_quien, interlocutor, recuerdos, quien_dijo y cuando."""
 
     def _run_db(self, db, body):
         with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
             src = Path(tmp) / "p.soma"
-            src.write_text(self.HEAD + body, encoding="utf-8")
+            src.write_text(self.HEAD + "import episodica\n" + body,
+                           encoding="utf-8")
             r = subprocess.run(
                 [sys.executable, "-m", "src.soma", "vmrun", str(src), db],
                 capture_output=True, text=True, cwd=ROOT, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.splitlines()
 
+    def test_primitives(self):
+        hoy = datetime.date.today()
+        self.assertOutput("""
+imprimir(fuente() == "")
+recordar "sin fuente"
+fuente("sensor 1") recordar "dato del sensor"
+imprimir(fuente(), fuente_de("dato del sensor"), fuente_de("sin fuente") == "")
+imprimir(recuerdos_de("sensor 1", fecha_local(), fecha_local()))
+imprimir(recuerdos_de("sensor 1", fecha_local(1), ""), longitud(recuerdos_de("", "", "")))
+imprimir(fecha_local(), fecha_local(-1), longitud(fecha_de("sin fuente")))
+""", ["1", "sensor 1", "sensor 1", "1", '["dato del sensor"]', "[]", "2",
+      hoy.isoformat(), (hoy - datetime.timedelta(days=1)).isoformat(), "16"],
+            db=True)
+
     def test_who_said_what(self):
         self.assertOutput("""
+import episodica
 imprimir(interlocutor() == "")
 recordar "el cielo es azul"
-interlocutor("Fabian") imprimir(interlocutor())
+con_quien("Fabian") imprimir(interlocutor())
 recordar "mi perro se llama Toby"
 recordar "manana voy al taller"
-interlocutor("Ana") recordar "me gusta el te"
-interlocutor("")
+con_quien("Ana") recordar "me gusta el te"
+con_quien("")
 imprimir(recuerdos("Fabian"), recuerdos("Ana", "hoy"), longitud(recuerdos("")))
 imprimir(quien_dijo("me gusta el te"), quien_dijo("el cielo es azul") == "",
          quien_dijo("nada") == "")
@@ -2583,7 +2581,7 @@ imprimir(cuando("hace diez dias"))"""), [
         with tempfile.TemporaryDirectory(prefix="soma_epi_") as tmp:
             db = str(Path(tmp) / "m.db")
             self.assertEqual(self._run_db(db, """
-interlocutor("Fabian") recordar "dato de default"
+con_quien("Fabian") recordar "dato de default"
 abrir_sesion "otro" recordar "dato de otro"
 imprimir(recuerdos("Fabian"), quien_dijo("dato de default") == "")
 cerrar_sesion
@@ -2599,7 +2597,7 @@ imprimir(recuerdos("Fabian"))"""), ['["dato de otro"]', "1",
             con.commit()
             con.close()
             self.assertEqual(self._run_db(db, """
-interlocutor("Ana") recordar "nuevo"
+con_quien("Ana") recordar "nuevo"
 imprimir(recuerdos("Ana"), quien_dijo("viejo") == "")"""),
                              ['["nuevo"]', "1"])
 
@@ -2627,20 +2625,23 @@ imprimir(recuerdos("Ana"), quien_dijo("viejo") == "")"""),
             "No lo se.", "Hasta luego."])
 
     def test_errors(self):
-        self.assertFails('x = recuerdos("", "luego")', "cuando es")
-        self.assertFails("x = recuerdos(1)", "texto")
-        self.assertFails("interlocutor(3)", "texto")
+        self.assertOutput('import episodica\nimprimir(recuerdos("", "luego"))',
+                          ['recuerdos: cuando es "", "hoy", "ayer", '
+                           '"semana" o "mes"', "[]"], db=True)
+        self.assertFails("x = recuerdos_de(1, \"\", \"\")", "texto")
+        self.assertFails("fuente(3)", "texto")
         for body, message in {
-            "x = recuerdos()": "recuerdos",
-            'x = interlocutor("a", "b")': "interlocutor",
-            "x = cuando()": "cuando",
+            "x = recuerdos_de()": "recuerdos_de",
+            'x = fuente("a", "b")': "fuente",
+            "x = fecha_de()": "fecha_de",
+            "x = fecha_local(1, 2)": "fecha_local",
         }.items():
             with self.subTest(body=body):
                 self.assertRejected(body, message)
 
 
 class TestTools(TestTextBase):
-    """herramienta nombre { cmd, permiso, tiempo } y usar(nombre, args)."""
+    """La primitiva proceso() y lib/herramientas.soma (herramienta, usar)."""
 
     def _run(self, body, db=None):
         # Sin terminal de control (nueva sesion): «confirmar» no puede
@@ -2655,36 +2656,48 @@ class TestTools(TestTextBase):
                                   cwd=ROOT, timeout=60, stdin=subprocess.DEVNULL,
                                   start_new_session=True)
 
-    def test_whitelist_without_shell(self):
+    def test_process_without_shell(self):
         r = self._run("""
-r = usar("eco", ["mundo", 3, "$(whoami); ls"])
+r = proceso("echo hola", ["mundo", 3, "$(whoami); ls"], "libre", 10)
 imprimir(r["ok"], r["salida"], r["codigo"])
-herramienta eco { cmd: "echo hola", permiso: "libre" }
-herramienta falla { cmd: "false", permiso: "libre" }
-herramienta nada { cmd: "programa-que-no-existe-xyz", permiso: "libre" }
-herramienta lenta { cmd: "sleep 5", permiso: "libre", tiempo: 0.5 }
-herramienta borrar { cmd: "rm --" }
-imprimir(usar("falla")["codigo"], usar("nada")["codigo"])
-imprimir(usar("lenta")["codigo"], usar("borrar", ["/tmp/x"])["codigo"])
+imprimir(proceso("false", [], "libre", 10)["codigo"],
+         proceso("programa-que-no-existe-xyz", [], "libre", 10)["codigo"])
+imprimir(proceso("sleep 5", [], "libre", 0.5)["codigo"],
+         proceso("rm --", ["/tmp/x"], "confirmar", 10, "borra")["codigo"])
 """)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines(), [
             "1", "hola mundo 3 $(whoami); ls", "0", "1", "127", "-2", "-1"])
 
+    def test_whitelist_in_soma(self):
+        r = self._run("""
+import herramientas
+imprimir(usar("eco")["codigo"], usar("eco")["salida"])
+herramienta("eco", "echo hola", permiso = "libre")
+herramienta("borrar", "rm --")
+imprimir(usar("eco", ["mundo"])["salida"], usar("borrar", ["/tmp/x"])["codigo"])
+imprimir(herramienta("x", "ls", permiso = "siempre"))
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "-3", "herramienta no declarada: eco", "hola mundo", "-1",
+            'herramienta x: permiso es "libre" o "confirmar"', "0"])
+
     def test_each_use_is_audited(self):
         with tempfile.TemporaryDirectory(prefix="soma_her_") as tmp:
             db = str(Path(tmp) / "m.db")
-            r = self._run('herramienta eco { cmd: "echo", permiso: "libre" }\n'
-                          'herramienta rm { cmd: "rm" }\n'
+            r = self._run('import herramientas\n'
+                          'herramienta("eco", "echo", permiso = "libre")\n'
+                          'herramienta("rm", "rm")\n'
                           'usar("eco") usar("rm", ["x"])', db)
             self.assertEqual(r.returncode, 0, r.stderr)
             con = sqlite3.connect(db)
             rows = con.execute("SELECT objeto, detalle_json FROM audit_log"
-                               " WHERE accion='herramienta' ORDER BY id"
+                               " WHERE accion='proceso' ORDER BY id"
                                ).fetchall()
             con.close()
         self.assertEqual(rows, [
-            ("eco", '{"permitido":1,"codigo":0}'),
+            ("echo", '{"permitido":1,"codigo":0}'),
             ("rm", '{"permitido":0,"codigo":-1}')])
 
     def test_demo(self):
@@ -2709,7 +2722,8 @@ imprimir(usar("lenta")["codigo"], usar("borrar", ["/tmp/x"])["codigo"])
         with tempfile.TemporaryDirectory(prefix="soma_her_") as tmp:
             path = Path(tmp) / "p.soma"
             path.write_text(self.HEAD + """
-herramienta eco { cmd: "echo", permiso: "confirmar", descripcion: "repite" }
+import herramientas
+herramienta("eco", "echo", descripcion = "repite")
 imprimir(usar("eco", ["uno"])["salida"], usar("eco", ["dos"])["codigo"])
 """, encoding="utf-8")
             cmd = f"{sys.executable} -m src.soma vmrun {path}"
@@ -2728,34 +2742,23 @@ imprimir(usar("eco", ["uno"])["salida"], usar("eco", ["dos"])["codigo"])
                 out = out.replace("(s/n)", "(respondido)")
             rest, _ = feeder.communicate(timeout=60)
         out += rest
-        self.assertIn('usar la herramienta "eco" (repite): echo uno', out)
+        self.assertIn('ejecutar "echo" (repite): echo uno', out)
         self.assertIn("\nuno", out.replace("\r", ""))
         self.assertTrue(out.replace("\r", "").rstrip().endswith("-1"), out)
 
     def test_errors(self):
         for body, message in {
-            'herramienta x { permiso: "libre" }': "falta cmd",
-            'herramienta x { cmd: "" }': "falta cmd",
-            'herramienta x { cmd: "ls", permiso: "siempre" }':
-                "permiso es",
-            'herramienta x { cmd: "ls", tiempo: 0 }': "de 0.1 a 600",
-            'herramienta x { cmd: "ls", tiempo: "mucho" }':
-                "numero de segundos",
-            'herramienta x { cmd: "ls", shell: "si" }':
-                "campo de herramienta desconocido",
-            'herramienta x { cmd: "ls", cmd: "pwd" }': "repetido",
-            'herramienta x { cmd: "ls" } herramienta x { cmd: "pwd" }':
-                "herramienta repetida",
-            "x = usar()": "usar",
+            "x = proceso()": "proceso",
+            'x = proceso("ls", [], "libre")': "proceso",
         }.items():
             with self.subTest(body=body):
                 self.assertRejected(body, message)
         for body, message in {
-            'usar("nada")': "herramienta no declarada: nada",
-            'herramienta e { cmd: "echo", permiso: "libre" } usar("e", 3)':
-                "lista",
-            'herramienta e { cmd: "echo", permiso: "libre" } '
-            'usar("e", [[1]])': "texto o un numero",
+            'proceso("", [], "libre", 1)': "cmd debe ser un texto no vacio",
+            'proceso("ls", [], "siempre", 1)': "permiso es",
+            'proceso("ls", [], "libre", 0)': "tiempo debe ser > 0",
+            'proceso("echo", 3, "libre", 1)': "lista",
+            'proceso("echo", [[1]], "libre", 1)': "texto o un numero",
         }.items():
             with self.subTest(body=body):
                 r = self._run(body)
@@ -2799,7 +2802,8 @@ imprimir("cargando")
                 "import nada": "no se encuentra el modulo nada",
                 "import a": "b.soma l1:c8: import circular: a -> b -> a",
                 "import conneu": "neuron: solo en el programa principal",
-                "import conper": "persona: solo en el programa principal",
+                "import conper": "conper.soma l1:c1: persona { } ya no es "
+                                 "parte del lenguaje",
                 "import calc como c": "import ... como: aun no",
             }.items():
                 with self.subTest(main=main):

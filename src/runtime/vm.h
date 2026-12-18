@@ -192,14 +192,14 @@ extern "C" {
  *                        43 escuchar([wav]): texto oido (microfono o
  *                        WAV), 44 decir(x [, wav]): habla (altavoz o
  *                        WAV), push(1): ver vm_native_voice y voz.h;
- *                        45 (interna) fija la persona: pop un diccionario
- *                        (bloque persona), push(1); 46 persona(clave):
- *                        ese campo, "" si no esta: ver vm_native_persona;
- *                        47 interlocutor([nombre]), 48 recuerdos(quien
- *                        [, cuando]), 49 quien_dijo(texto), 50
- *                        cuando(texto): ver vm_native_episodic;
- *                        51 (interna) declara una herramienta, 52
- *                        usar(nombre [, args]): ver vm_native_tool)
+ *                        45 configurar_voz(voz [, velocidad [, tono]]):
+ *                        ver vm_native_configure_voice;
+ *                        46 fuente([nombre]), 47 recuerdos_de(fuente,
+ *                        desde, hasta), 48 fuente_de(texto), 49
+ *                        fecha_de(texto), 50 fecha_local([dias]): ver
+ *                        vm_native_memory_source;
+ *                        51 proceso(cmd, args, permiso, tiempo
+ *                        [, descripcion]): ver vm_native_tool)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)

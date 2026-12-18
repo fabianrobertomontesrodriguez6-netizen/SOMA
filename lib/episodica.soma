@@ -1,0 +1,39 @@
+# Biblioteca: memoria episodica de una conversacion (import episodica).
+#
+# Quien dijo cada cosa y cuando. Se apoya en dos primitivas generales de la
+# memoria: la fuente de cada recuerdo (fuente([nombre]): todo lo que se
+# recuerde despues queda marcado con ella) y su fecha real (fecha_de,
+# recuerdos_de entre dos fechas, fecha_local).
+#
+#   import episodica
+#   con_quien("Fabian")
+#   recordar "me gusta el te"
+#   imprimir(recuerdos("Fabian", "hoy"))      # ["me gusta el te"]
+#   imprimir(quien_dijo("me gusta el te"), cuando("me gusta el te"))
+#
+# Los recuerdos van del mas reciente al mas antiguo (hasta 100). Los que se
+# guardaron con versiones de antes de diciembre de 2026 no tienen fecha real.
+
+# Fija con quien se habla ("" = nadie): lo que se recuerde despues es suyo.
+fn con_quien(nombre) { retorna fuente(nombre) }
+
+# Con quien se habla ahora ("" si nadie).
+fn interlocutor() { retorna fuente() }
+
+# Lo que dijo `quien` ("" = cualquiera) en un periodo: "" (siempre), "hoy",
+# "ayer", "semana" (los ultimos 7 dias) o "mes" (los ultimos 30).
+fn recuerdos(quien, periodo = "") {
+    si periodo == "" { retorna recuerdos_de(quien, "", "") }
+    si periodo == "hoy" { retorna recuerdos_de(quien, fecha_local(0), fecha_local(0)) }
+    si periodo == "ayer" { retorna recuerdos_de(quien, fecha_local(-1), fecha_local(-1)) }
+    si periodo == "semana" { retorna recuerdos_de(quien, fecha_local(-7), fecha_local(0)) }
+    si periodo == "mes" { retorna recuerdos_de(quien, fecha_local(-30), fecha_local(0)) }
+    imprimir("recuerdos: cuando es \"\", \"hoy\", \"ayer\", \"semana\" o \"mes\"")
+    retorna []
+}
+
+# Quien dijo el recuerdo mas reciente con ese texto exacto, o "".
+fn quien_dijo(t) { retorna fuente_de(t) }
+
+# Su fecha local "AAAA-MM-DD HH:MM", o "".
+fn cuando(t) { retorna fecha_de(t) }

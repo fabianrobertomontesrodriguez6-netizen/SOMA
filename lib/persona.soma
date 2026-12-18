@@ -1,0 +1,28 @@
+# Biblioteca: la persona de una IA hecha con Soma (import persona).
+#
+# Quien es (nombre, estilo...) y como suena. No es parte del lenguaje: es un
+# diccionario de este modulo y una llamada a la primitiva general de voz,
+# configurar_voz(voz, velocidad, tono), que usa decir().
+#
+#   import persona
+#   ser({"nombre": "Ada", "voz": "es+f3", "velocidad": 165, "estilo": "cercano"})
+#   imprimir("Soy " + persona("nombre"))
+#
+# Campos con significado para la voz: voz (texto, una voz de espeak-ng),
+# velocidad (palabras por minuto, 80-450) y tono (0-99). Los demas son libres.
+
+PERSONA = {}                # los datos de la persona: campo -> valor
+
+# Fija la persona (se puede llamar otra vez para cambiarla) y su voz.
+fn ser(datos) {
+    para clave en claves(PERSONA) { quitar(PERSONA, clave) }
+    para clave en datos { PERSONA[clave] = datos[clave] }
+    si contiene(datos, "voz") o contiene(datos, "velocidad") o contiene(datos, "tono") {
+        configurar_voz(obtener(datos, "voz", ""), obtener(datos, "velocidad", 0),
+                       obtener(datos, "tono", -1))
+    }
+    retorna 1
+}
+
+# El valor de un campo de la persona, o "" si no lo tiene.
+fn persona(clave) { retorna obtener(PERSONA, clave, "") }

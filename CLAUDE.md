@@ -176,6 +176,31 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Lo del asistente, en Soma (rama `voz`, 2026-12-18)
+
+DECISIÓN del usuario: el lenguaje es para neurociencia e ingeniería de IA;
+**todo lo propio de un asistente se escribe en Soma** (bibliotecas de `lib/`),
+y en el runtime solo quedan primitivas generales. No volver a meter conducta
+de agente en el parser o la VM.
+
+- Primitivas (nativas, sin huecos): 45 `configurar_voz(voz [, vel [, tono]])`
+  (`vm_native_configure_voice`), 46 `fuente([n])`, 47 `recuerdos_de(fuente,
+  desde, hasta)`, 48 `fuente_de(t)`, 49 `fecha_de(t)`, 50 `fecha_local([dias])`
+  (`vm_native_memory_source`; `vm->fuente` va a `engrams.quien`), 51
+  `proceso(cmd, args, permiso, tiempo [, descripcion])` (`vm_native_tool`:
+  sin shell, confirmación por `/dev/tty`, tiempo, 64 KB, `audit_log` con
+  acción `proceso`, prohibida en el sandbox).
+- Bibliotecas: `lib/persona.soma` (`ser`, `persona`), `lib/herramientas.soma`
+  (`herramienta`, `usar`; lista blanca, código -3 si no está declarada),
+  `lib/episodica.soma` (`con_quien`, `interlocutor`, `recuerdos`, `quien_dijo`,
+  `cuando`; los periodos se calculan en Soma con `fecha_local`, «semana» =
+  desde hace 7 días naturales).
+- Ya no existen `persona { }`, `herramienta x { }` ni las nativas viejas; el
+  parser da un error que dice qué `import` usar. `Program.persona` y
+  `.herramientas` y el resumen «; persona X» de `soma check` se quitaron.
+- Las secciones de abajo (Persona, Memoria episódica, Herramientas) son la
+  historia de la primera versión; manda esta.
+
 ## Persona (rama `voz`, 2026-12-17; paso 2 de la ola SIGUIENTE)
 
 `persona { nombre: "Ada", voz: "es+f3", velocidad: 165, tono: 55, estilo:

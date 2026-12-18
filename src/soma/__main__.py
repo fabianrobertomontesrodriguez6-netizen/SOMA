@@ -82,8 +82,6 @@ def _cmd_check(archivo: str) -> int:
         f"{len(program.synapses)} sinapsis, "
         f"{len(program.networks)} network(s); "
         f"duration={program.launch.duration_ms:g}ms dt={program.launch.dt_ms:g}ms"
-        + (f"; persona {program.persona.get('nombre', '(sin nombre)')}"
-           if program.persona is not None else "")
     )
     return 0
 

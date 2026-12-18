@@ -152,9 +152,9 @@ struct Vm {
     long session_id;
     int session_version;
     char *session_brain;
-    /* Con quien se habla (interlocutor(), nativa 47): cada recordar guarda
-     * ese nombre en engrams.quien. NULL = nadie. */
-    char *interlocutor;
+    /* Fuente de lo que se recuerda (fuente(), nativa 46): cada recordar
+     * la guarda en engrams.quien. NULL = ninguna. */
+    char *fuente;
     char *db_path;
     double dopamine;
     double dt_ms;
@@ -177,12 +177,6 @@ struct Vm {
     char *global_names[VM_MAX_GLOBALS];
     double global_values[VM_MAX_GLOBALS];
     int n_globals;
-    /* Diccionario del bloque persona (nativa 45), o 0 si no hay: raiz del
-     * recolector como las globales. */
-    double persona;
-    /* Herramientas declaradas (nativa 51): diccionario nombre -> campos, o
-     * 0. Raiz del recolector. */
-    double herramientas;
     int readonly;        /* BD en solo lectura: el hijo del sandbox */
     int vec0_loaded;
     Lexicon *lexicon;    /* se carga al primer MEM_RECALL_SIMILAR */
@@ -1818,7 +1812,7 @@ void vm_destroy(Vm *vm)
     free(vm->texts);
     vm_free_network(vm);
     lex_close(vm->lexicon);
-    free(vm->interlocutor);
+    free(vm->fuente);
     free(vm->session_brain);
     free(vm->db_path);
     free(vm);
@@ -2075,8 +2069,6 @@ static void vm_collect(Vm *vm)
     vm_mark_values(vm, vm->stack, (size_t)vm->sp, &pending);
     vm_mark_values(vm, vm->locals, VM_MAX_LOCALS, &pending);
     vm_mark_values(vm, vm->global_values, (size_t)vm->n_globals, &pending);
-    vm_mark_values(vm, &vm->persona, 1, &pending);
-    vm_mark_values(vm, &vm->herramientas, 1, &pending);
     while (pending >= 0) {
         const VmCollection *coll = vm->colls[pending];
         pending = coll->next_marked;
@@ -2183,8 +2175,8 @@ static int vm_mem_store(Vm *vm, const char *text, double score,
         vm_now_text(tbuf, sizeof(tbuf));
         sqlite3_bind_text(stmt, 6, tbuf, -1, VM_SQLITE_TRANSIENT);
     }
-    if (vm->interlocutor != NULL) {
-        sqlite3_bind_text(stmt, 7, vm->interlocutor, -1, VM_SQLITE_TRANSIENT);
+    if (vm->fuente != NULL) {
+        sqlite3_bind_text(stmt, 7, vm->fuente, -1, VM_SQLITE_TRANSIENT);
     } else {
         sqlite3_bind_null(stmt, 7);
     }
@@ -6270,145 +6262,107 @@ static int vm_native_voice(Vm *vm, long fn, long argc)
     return vm_push(vm, 1.0);
 }
 
-/* Valor de la clave de texto `clave` en el diccionario `dict`, o NULL si
- * dict no es un diccionario o no la tiene. */
-static const double *vm_dict_field(const Vm *vm, double dict,
-                                   const char *clave)
+/* configurar_voz(voz [, velocidad [, tono]]) (nativa 45): la voz de
+ * espeak-ng, las palabras por minuto y el tono (0-99) de decir. voz "",
+ * velocidad 0 y tono -1 dejan la de antes. Se comprueba ya: una voz que
+ * espeak-ng no tiene es error en esta llamada. push(1). */
+static int vm_native_configure_voice(Vm *vm, long argc)
 {
-    const VmCollection *coll = vm_collection_of(vm, dict);
-    if (coll == NULL || !coll->is_dict) return NULL;
-    for (size_t i = 0; i < coll->len; ++i) {
-        const VmText *k = vm_text_of(vm, coll->keys[i]);
-        if (k != NULL && strcmp(k->data, clave) == 0) return &coll->vals[i];
+    if (argc < 1 || argc > 3) {
+        return vm_fail(vm, "configurar_voz necesita una voz y, si acaso, "
+                           "velocidad y tono");
     }
-    return NULL;
-}
-
-/* Campo `clave` de la persona, o NULL si no hay persona o no lo tiene. */
-static const double *vm_persona_field(const Vm *vm, const char *clave)
-{
-    return vm_dict_field(vm, vm->persona, clave);
-}
-
-/* Bloque persona (nativas 45 y 46).
- *   45 (la emite el compilador al empezar): fija el diccionario de la
- *     persona y configura la voz de decir con voz, velocidad y tono.
- *   46 persona(clave): el valor de ese campo, "" si la persona no lo
- *     tiene (o no hay persona). */
-static int vm_native_persona(Vm *vm, long fn, long argc)
-{
-    if (fn == 46) {
-        if (argc != 1) return vm_fail(vm, "persona necesita una clave");
-        const char *clave;
-        if (vm_pop_text(vm, &clave, NULL) != 0) return -1;
-        const double *v = vm_persona_field(vm, clave);
-        return v != NULL ? vm_push_value(vm, *v) : vm_push_text(vm, "", 0);
-    }
-    double dict;
-    if (argc != 1 || vm_pop_value(vm, &dict) != 0) return -1;
-    const VmCollection *coll = vm_collection_of(vm, dict);
-    if (coll == NULL || !coll->is_dict) {
-        return vm_fail(vm, "persona necesita un diccionario");
-    }
-    vm->persona = dict;
-    const double *voz = vm_persona_field(vm, "voz");
-    const double *vel = vm_persona_field(vm, "velocidad");
-    const double *tono = vm_persona_field(vm, "tono");
-    const VmText *voz_t = voz != NULL ? vm_text_of(vm, *voz) : NULL;
-    if (voz != NULL && voz_t == NULL) {
-        return vm_fail(vm, "persona: voz debe ser un texto");
-    }
-    if ((vel != NULL && (vm_is_text(*vel) || vm_is_collection(*vel))) ||
-        (tono != NULL && (vm_is_text(*tono) || vm_is_collection(*tono)))) {
-        return vm_fail(vm, "persona: velocidad y tono deben ser numeros");
-    }
+    double vel = 0.0, tono = -1.0;
+    if (argc == 3 && vm_pop(vm, &tono) != 0) return -1;
+    if (argc >= 2 && vm_pop(vm, &vel) != 0) return -1;
+    const char *voz;
+    if (vm_pop_text(vm, &voz, NULL) != 0) return -1;
     char err[256] = "";
-    if (voz_configurar(voz_t != NULL ? voz_t->data : NULL,
-                       vel != NULL ? (int)*vel : 0,
-                       tono != NULL ? (int)*tono : -1,
+    if (voz_configurar(voz[0] != '\0' ? voz : NULL, (int)vel, (int)tono,
                        err, sizeof(err)) != 0) {
-        snprintf(vm->error, sizeof(vm->error), "persona: %.110s", err);
+        snprintf(vm->error, sizeof(vm->error), "configurar_voz: %.110s", err);
         return -1;
     }
     return vm_push(vm, 1.0);
 }
 
-/* Memoria episodica (nativas 47..50): quien dijo cada recuerdo y cuando.
- * Las fechas de engrams.creado_en son UTC ISO 8601; SQLite las pasa a la
- * hora local del equipo ('localtime'). Las filas de antes de diciembre de
- * 2026 guardaban tiempo simulado y no casan con el LIKE: no tienen fecha.
- *   47 interlocutor([nombre]): con nombre, fija con quien se habla ("" =
- *      nadie) y devuelve 1; sin el, devuelve el actual ("" si nadie).
- *   48 recuerdos(quien [, cuando]): lista de contenidos, del mas reciente
- *      al mas antiguo (hasta 100). quien "" = cualquiera; cuando: "" (todo),
- *      "hoy", "ayer", "semana" (7 dias) o "mes" (30 dias).
- *   49 quien_dijo(texto): quien dijo el recuerdo mas reciente con ese
+/* Fuente y fecha de los recuerdos (nativas 46..50). Las fechas de
+ * engrams.creado_en son UTC ISO 8601; SQLite las pasa a la hora local del
+ * equipo ('localtime'). Las filas de antes de diciembre de 2026 guardaban
+ * tiempo simulado y no casan con el LIKE: no tienen fecha.
+ *   46 fuente([nombre]): con nombre, fija la fuente de lo que se recuerde
+ *      despues ("" = ninguna) y devuelve 1; sin el, devuelve la actual.
+ *   47 recuerdos_de(fuente, desde, hasta): lista de contenidos del cuerpo,
+ *      del mas reciente al mas antiguo (hasta 100). fuente "" = cualquiera;
+ *      desde/hasta: fechas locales "AAAA-MM-DD" incluidas, "" = sin limite.
+ *   48 fuente_de(texto): la fuente del recuerdo mas reciente con ese
  *      contenido exacto, o "".
- *   50 cuando(texto): su fecha local "AAAA-MM-DD HH:MM", o "". */
+ *   49 fecha_de(texto): su fecha local "AAAA-MM-DD HH:MM", o "".
+ *   50 fecha_local([dias]): la fecha local de hoy mas `dias`, "AAAA-MM-DD"
+ *      (no necesita base de datos). */
 #define VM_ISO_LIKE " creado_en LIKE '____-__-__T%'"
 
-static int vm_native_episodic(Vm *vm, long fn, long argc)
+static int vm_native_memory_source(Vm *vm, long fn, long argc)
 {
-    if (fn == 47) {
-        if (argc > 1) return vm_fail(vm, "interlocutor admite un nombre");
+    if (fn == 46) {
+        if (argc > 1) return vm_fail(vm, "fuente admite un nombre");
         if (argc == 0) {
-            const char *who = vm->interlocutor != NULL ? vm->interlocutor
-                                                       : "";
-            return vm_push_text(vm, who, strlen(who));
+            const char *f = vm->fuente != NULL ? vm->fuente : "";
+            return vm_push_text(vm, f, strlen(f));
         }
-        const char *who;
-        if (vm_pop_text(vm, &who, NULL) != 0) return -1;
+        const char *f;
+        if (vm_pop_text(vm, &f, NULL) != 0) return -1;
         char *copy = NULL;
-        if (who[0] != '\0') {
-            copy = (char *)malloc(strlen(who) + 1);
+        if (f[0] != '\0') {
+            copy = (char *)malloc(strlen(f) + 1);
             if (copy == NULL) return vm_fail(vm, "sin memoria");
-            strcpy(copy, who);
+            strcpy(copy, f);
         }
-        free(vm->interlocutor);
-        vm->interlocutor = copy;
+        free(vm->fuente);
+        vm->fuente = copy;
         return vm_push(vm, 1.0);
     }
-    if (vm->db == NULL) return vm_fail(vm, "memoria episodica sin base de datos");
-    if (fn == 48) {
-        if (argc < 1 || argc > 2) {
-            return vm_fail(vm, "recuerdos necesita quien y, si acaso, cuando");
+    if (fn == 50) {
+        if (argc > 1) return vm_fail(vm, "fecha_local admite un numero de dias");
+        double dias = 0.0;
+        if (argc == 1 && vm_pop(vm, &dias) != 0) return -1;
+        time_t t = time(NULL) + (time_t)(dias * 86400.0);
+        struct tm tm_local;
+        char buf[32];
+        if (localtime_r(&t, &tm_local) == NULL ||
+            strftime(buf, sizeof(buf), "%Y-%m-%d", &tm_local) == 0) {
+            return vm_fail(vm, "fecha_local: fecha no valida");
         }
-        const char *cuando = "";
-        const char *quien;
-        if (argc == 2 && vm_pop_text(vm, &cuando, NULL) != 0) return -1;
-        if (vm_pop_text(vm, &quien, NULL) != 0) return -1;
-        static const struct { const char *nombre, *sql; } ventanas[] = {
-            {"", "1"},
-            {"hoy", "date(creado_en, 'localtime') = date('now', 'localtime')"},
-            {"ayer", "date(creado_en, 'localtime') ="
-                     " date('now', 'localtime', '-1 day')"},
-            {"semana", "julianday(creado_en) >= julianday('now', '-7 days')"},
-            {"mes", "julianday(creado_en) >= julianday('now', '-30 days')"},
-        };
-        const char *ventana = NULL;
-        for (size_t i = 0; i < sizeof(ventanas) / sizeof(ventanas[0]); ++i) {
-            if (strcmp(cuando, ventanas[i].nombre) == 0) {
-                ventana = ventanas[i].sql;
-            }
+        return vm_push_text(vm, buf, strlen(buf));
+    }
+    if (vm->db == NULL) return vm_fail(vm, "memoria sin base de datos");
+    if (fn == 47) {
+        if (argc != 3) {
+            return vm_fail(vm, "recuerdos_de necesita fuente, desde y hasta");
         }
-        if (ventana == NULL) {
-            return vm_fail(vm, "recuerdos: cuando es \"\", \"hoy\", "
-                               "\"ayer\", \"semana\" o \"mes\"");
+        const char *fuente, *desde, *hasta;
+        if (vm_pop_text(vm, &hasta, NULL) != 0 ||
+            vm_pop_text(vm, &desde, NULL) != 0 ||
+            vm_pop_text(vm, &fuente, NULL) != 0) {
+            return -1;
         }
-        char sql[512];
-        snprintf(sql, sizeof(sql),
-                 "SELECT contenido FROM engrams WHERE brain_id=?1"
-                 " AND (?2 = '' OR quien = ?2)"
-                 " AND (?3 = '' OR (%s AND %s))"
-                 " ORDER BY id DESC LIMIT 100;", VM_ISO_LIKE, ventana);
+        static const char sql[] =
+            "SELECT contenido FROM engrams WHERE brain_id=?1"
+            " AND (?2 = '' OR quien = ?2)"
+            " AND (?3 = '' OR (" VM_ISO_LIKE
+            " AND date(creado_en, 'localtime') >= ?3))"
+            " AND (?4 = '' OR (" VM_ISO_LIKE
+            " AND date(creado_en, 'localtime') <= ?4))"
+            " ORDER BY id DESC LIMIT 100;";
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
             stmt == NULL) {
-            return vm_fail(vm, "sqlite: recuerdos");
+            return vm_fail(vm, "sqlite: recuerdos_de");
         }
         sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, quien, -1, VM_SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 3, cuando, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, fuente, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, desde, -1, VM_SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, hasta, -1, VM_SQLITE_TRANSIENT);
         double value;
         VmCollection *out = vm_new_collection(vm, 0, 0, &value);
         if (out == NULL) {
@@ -6427,13 +6381,13 @@ static int vm_native_episodic(Vm *vm, long fn, long argc)
         return vm_push_value(vm, value);
     }
     if (argc != 1) {
-        return vm_fail(vm, fn == 49 ? "quien_dijo necesita un texto"
-                                    : "cuando necesita un texto");
+        return vm_fail(vm, fn == 48 ? "fuente_de necesita un texto"
+                                    : "fecha_de necesita un texto");
     }
     const char *texto;
     if (vm_pop_text(vm, &texto, NULL) != 0) return -1;
     sqlite3_stmt *stmt = NULL;
-    const char *sql = fn == 49
+    const char *sql = fn == 48
         ? "SELECT quien FROM engrams WHERE brain_id=?1 AND contenido=?2"
           " ORDER BY id DESC LIMIT 1;"
         : "SELECT strftime('%Y-%m-%d %H:%M', creado_en, 'localtime')"
@@ -6441,7 +6395,7 @@ static int vm_native_episodic(Vm *vm, long fn, long argc)
           " AND" VM_ISO_LIKE " ORDER BY id DESC LIMIT 1;";
     if (sqlite3_prepare_v2(vm->db, sql, -1, &stmt, NULL) != VM_SQLITE_OK ||
         stmt == NULL) {
-        return vm_fail(vm, "sqlite: memoria episodica");
+        return vm_fail(vm, "sqlite: fuente o fecha de un recuerdo");
     }
     sqlite3_bind_text(stmt, 1, vm_brain(vm), -1, VM_SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, texto, -1, VM_SQLITE_TRANSIENT);
@@ -6459,7 +6413,7 @@ static int vm_tool_confirm(const char *nombre, const char *descripcion,
 {
     FILE *tty = fopen("/dev/tty", "r+");
     if (tty == NULL) return 0;
-    fprintf(tty, "Soma quiere usar la herramienta \"%s\"", nombre);
+    fprintf(tty, "Soma quiere ejecutar \"%s\"", nombre);
     if (descripcion != NULL) fprintf(tty, " (%s)", descripcion);
     fprintf(tty, ":");
     for (char *const *a = argv; *a != NULL; ++a) fprintf(tty, " %s", *a);
@@ -6495,71 +6449,48 @@ static int vm_push_tool_result(Vm *vm, int codigo, const char *salida)
     return vm_push_value(vm, dict);
 }
 
-/* Herramientas (nativas 51 y 52): programas del sistema que el programa
- * declara con `herramienta nombre { cmd, permiso, tiempo }`.
- *   51 (la emite el compilador): registra nombre -> {cmd, permiso, tiempo}.
- *   52 usar(nombre [, args]): ejecuta cmd (partido por espacios) con args
- *     como argumentos sueltos, sin shell. Devuelve {"ok", "salida",
- *     "codigo"}: codigo es el de salida del programa, 127 si no existe, -1
- *     si no se permitio y -2 si se acabo el tiempo. Con permiso
- *     "confirmar" pregunta antes por la terminal. Cada uso va a audit_log.
- * Solo existen las herramientas declaradas (lista blanca), y un script del
- * sandbox (BD de solo lectura) no puede usarlas. */
+/* proceso(cmd, args, permiso, tiempo [, descripcion]) (nativa 51):
+ * ejecuta cmd (partido por espacios) con los elementos de la lista args
+ * como argumentos sueltos, sin shell (`;` o `$(...)` llegan literales).
+ * permiso: "libre" o "confirmar" (pregunta antes por la terminal; sin
+ * terminal, no se permite). tiempo: segundos de CPU como maximo. Devuelve
+ * {"ok", "salida", "codigo"}: codigo es el de salida del programa, 127 si
+ * no existe, -1 si no se permitio y -2 si se acabo el tiempo. La salida se
+ * recorta a 64 KB. Cada llamada va a audit_log, y un script del sandbox
+ * (BD de solo lectura) no puede ejecutar procesos. Una lista blanca de
+ * programas se escribe en Soma: lib/herramientas.soma. */
 #define VM_TOOL_MAX_ARGS 64
 
-static int vm_native_tool(Vm *vm, long fn, long argc)
+static int vm_native_tool(Vm *vm, long argc)
 {
-    if (fn == 51) {
-        double nombre, campos;
-        if (argc != 2 || vm_pop_value(vm, &campos) != 0 ||
-            vm_pop_value(vm, &nombre) != 0) {
-            return -1;
-        }
-        double tabla = vm->herramientas;
-        VmCollection *coll = vm_collection_of(vm, tabla);
-        if (coll == NULL) {
-            coll = vm_new_collection(vm, 1, 4, &tabla);
-            if (coll == NULL) return -1;
-            vm->herramientas = tabla;
-        }
-        if (vm_dict_set(vm, coll, nombre, campos) != 0) return -1;
-        return vm_push(vm, 1.0);
+    if (argc < 4 || argc > 5) {
+        return vm_fail(vm, "proceso necesita cmd, args, permiso, tiempo y, "
+                           "si acaso, una descripcion");
     }
-    if (argc < 1 || argc > 2) {
-        return vm_fail(vm, "usar necesita una herramienta y, si acaso, una "
-                           "lista de argumentos");
-    }
-    double args_v = 0.0, nombre_v;
-    if (argc == 2 && vm_pop_value(vm, &args_v) != 0) return -1;
-    if (vm_pop_value(vm, &nombre_v) != 0) return -1;
-    const VmText *nombre = vm_text_of(vm, nombre_v);
-    if (nombre == NULL) return vm_fail(vm, "usar necesita el nombre como texto");
-    if (vm->readonly) {
-        return vm_fail(vm, "un script del sandbox no puede usar herramientas");
-    }
-    const VmCollection *tabla = vm_collection_of(vm, vm->herramientas);
-    long pos = tabla != NULL ? vm_dict_find(vm, tabla, nombre_v) : -1;
-    if (pos < 0) {
-        snprintf(vm->error, sizeof(vm->error),
-                 "herramienta no declarada: %.80s", nombre->data);
+    double desc_v = 0.0, tiempo, permiso_v, args_v, cmd_v;
+    if (argc == 5 && vm_pop_value(vm, &desc_v) != 0) return -1;
+    if (vm_pop(vm, &tiempo) != 0 || vm_pop_value(vm, &permiso_v) != 0 ||
+        vm_pop_value(vm, &args_v) != 0 || vm_pop_value(vm, &cmd_v) != 0) {
         return -1;
     }
-    double campos = tabla->vals[pos];
-    const double *cmd_v = vm_dict_field(vm, campos, "cmd");
-    const double *permiso_v = vm_dict_field(vm, campos, "permiso");
-    const double *tiempo_v = vm_dict_field(vm, campos, "tiempo");
-    const VmText *cmd = cmd_v != NULL ? vm_text_of(vm, *cmd_v) : NULL;
-    const VmText *permiso = permiso_v != NULL ? vm_text_of(vm, *permiso_v)
-                                              : NULL;
-    if (cmd == NULL || permiso == NULL || tiempo_v == NULL) {
-        return vm_fail(vm, "herramienta mal declarada");
+    if (vm->readonly) {
+        return vm_fail(vm, "un script del sandbox no puede ejecutar procesos");
     }
-    const VmCollection *args = NULL;
-    if (argc == 2) {
-        args = vm_collection_of(vm, args_v);
-        if (args == NULL || args->is_dict) {
-            return vm_fail(vm, "usar: los argumentos van en una lista");
-        }
+    const VmText *cmd = vm_text_of(vm, cmd_v);
+    const VmText *permiso = vm_text_of(vm, permiso_v);
+    const VmText *desc = argc == 5 ? vm_text_of(vm, desc_v) : NULL;
+    if (cmd == NULL || cmd->len == 0) {
+        return vm_fail(vm, "proceso: cmd debe ser un texto no vacio");
+    }
+    if (permiso == NULL || (strcmp(permiso->data, "libre") != 0 &&
+                            strcmp(permiso->data, "confirmar") != 0)) {
+        return vm_fail(vm, "proceso: permiso es \"libre\" o \"confirmar\"");
+    }
+    if (!(tiempo > 0.0)) return vm_fail(vm, "proceso: tiempo debe ser > 0");
+    if (desc != NULL && desc->len == 0) desc = NULL;
+    const VmCollection *args = vm_collection_of(vm, args_v);
+    if (args == NULL || args->is_dict) {
+        return vm_fail(vm, "proceso: los argumentos van en una lista");
     }
 
     /* argv: las palabras de cmd y luego cada argumento, sin shell. */
@@ -6578,7 +6509,7 @@ static int vm_native_tool(Vm *vm, long fn, long argc)
     for (size_t i = 0; args != NULL && i < args->len; ++i) {
         if (n == VM_TOOL_MAX_ARGS) {
             free(cmd_copy);
-            return vm_fail(vm, "usar: demasiados argumentos");
+            return vm_fail(vm, "proceso: demasiados argumentos");
         }
         const VmText *t = vm_text_of(vm, args->vals[i]);
         if (t != NULL) {
@@ -6589,7 +6520,7 @@ static int vm_native_tool(Vm *vm, long fn, long argc)
             n++;
         } else {
             free(cmd_copy);
-            return vm_fail(vm, "usar: cada argumento es un texto o un numero");
+            return vm_fail(vm, "proceso: cada argumento es un texto o un numero");
         }
     }
     argv[n] = NULL;
@@ -6602,10 +6533,8 @@ static int vm_native_tool(Vm *vm, long fn, long argc)
         return vm_fail(vm, "sin memoria");
     }
     buf[0] = '\0';
-    const double *desc_v = vm_dict_field(vm, campos, "descripcion");
-    const VmText *desc = desc_v != NULL ? vm_text_of(vm, *desc_v) : NULL;
     int permitido = strcmp(permiso->data, "libre") == 0 ||
-                    vm_tool_confirm(nombre->data,
+                    vm_tool_confirm(argv[0],
                                     desc != NULL ? desc->data : NULL, argv);
     int pipefd[2];
     if (!permitido) {
@@ -6613,13 +6542,13 @@ static int vm_native_tool(Vm *vm, long fn, long argc)
     } else if (pipe(pipefd) != 0) {
         free(buf);
         free(cmd_copy);
-        return vm_fail(vm, "usar: no se pudo crear el tubo");
+        return vm_fail(vm, "proceso: no se pudo crear el tubo");
     } else {
         fflush(stdout);
         pid_t pid = fork();
         if (pid == 0) {
             struct rlimit lim;
-            lim.rlim_cur = lim.rlim_max = (rlim_t)(*tiempo_v + 1.0);
+            lim.rlim_cur = lim.rlim_max = (rlim_t)(tiempo + 1.0);
             setrlimit(RLIMIT_CPU, &lim);
             lim.rlim_cur = lim.rlim_max = 0;
             setrlimit(RLIMIT_CORE, &lim);
@@ -6639,10 +6568,10 @@ static int vm_native_tool(Vm *vm, long fn, long argc)
             close(pipefd[0]);
             free(buf);
             free(cmd_copy);
-            return vm_fail(vm, "usar: no se pudo lanzar el programa");
+            return vm_fail(vm, "proceso: no se pudo lanzar el programa");
         }
         int status = 0;
-        int timed_out = vm_child_collect(pid, pipefd[0], *tiempo_v, buf, cap,
+        int timed_out = vm_child_collect(pid, pipefd[0], tiempo, buf, cap,
                                          &status);
         close(pipefd[0]);
         codigo = timed_out ? -2
@@ -6658,7 +6587,7 @@ static int vm_native_tool(Vm *vm, long fn, long argc)
         char detalle[96];
         snprintf(detalle, sizeof(detalle),
                  "{\"permitido\":%d,\"codigo\":%d}", permitido, codigo);
-        vm_audit_event(vm, "vm", "herramienta", nombre->data, detalle);
+        vm_audit_event(vm, "vm", "proceso", cmd->data, detalle);
     }
     int rc = vm_push_tool_result(vm, codigo, buf);
     free(buf);
@@ -7971,16 +7900,16 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
                 if (vm_native_voice(vm, fn, argc) != 0) return -1;
                 break;
             }
-            if (fn == 45 || fn == 46) {
-                if (vm_native_persona(vm, fn, argc) != 0) return -1;
+            if (fn == 45) {
+                if (vm_native_configure_voice(vm, argc) != 0) return -1;
                 break;
             }
-            if (fn >= 47 && fn <= 50) {
-                if (vm_native_episodic(vm, fn, argc) != 0) return -1;
+            if (fn >= 46 && fn <= 50) {
+                if (vm_native_memory_source(vm, fn, argc) != 0) return -1;
                 break;
             }
-            if (fn == 51 || fn == 52) {
-                if (vm_native_tool(vm, fn, argc) != 0) return -1;
+            if (fn == 51) {
+                if (vm_native_tool(vm, argc) != 0) return -1;
                 break;
             }
             if (fn >= 32 && fn <= 37) {

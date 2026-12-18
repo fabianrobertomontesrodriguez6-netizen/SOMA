@@ -12,7 +12,7 @@
 #     src/runtime/*.c *.h   las fuentes que `soma run` compila con gcc
 #     extensions/           lexico, sinonimos y vec0.so
 #     modelos/              el modelo de whisper de escuchar(), si existe
-#     lib/                  modulos para `import` (aprende.soma)
+#     lib/                  modulos para `import` (aprende, persona, herramientas, episodica)
 #     examples/  VERSION
 #   /usr/bin/soma           lanzador del frontend
 #   /usr/bin/soma_sim       enlace al runtime

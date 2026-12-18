@@ -49,7 +49,7 @@ PulseAudio):
 ```sh
 make deb                                      # -> dist/soma_*_amd64.deb
 sudo apt install ./dist/soma_*_amd64.deb
-soma --version                                # -> soma 0.5.0 (la de VERSION)
+soma --version                                # -> soma 0.6.0 (la de VERSION)
 soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
 ```
 
@@ -102,9 +102,8 @@ neuron LIF { ... }
 synapse chemical { ... }
 network default { ... }
 
-# quién habla y qué comandos puede usar (opcional; ver la sección 9)
-persona { nombre: "Ada", voz: "es+f3" }
-herramienta hora { cmd: "date +%H:%M", permiso: "libre" }
+# bibliotecas escritas en Soma (opcional; ver «Módulos» en la sección 9)
+import aprende
 
 # motor de simulación (opcional; por defecto duration 100 ms, dt 0.1 ms)
 launch {
@@ -395,38 +394,51 @@ Tipos de engrama: `episodica` (0), `semantica` (1), `procedimental` (2), `asocia
   desde la misma máquina. Solo da «conflicto al abrir» la sesión de un programa que sigue
   vivo, o la de otra máquina.
 
-#### Quién y cuándo (memoria episódica)
+#### Fuente y fecha de los recuerdos
 
-Cada recuerdo guarda **quién** lo dijo y **cuándo**, para responder a «¿qué te dije ayer?»
-o «¿quién te habló del coche?».
+Cada recuerdo guarda **de dónde** vino (su fuente: un sensor, un experimento, una persona)
+y **cuándo**, con la fecha real. Son primitivas generales de la memoria:
 
 ```soma
-interlocutor("Fabian")            # desde aquí, lo que se recuerde lo dijo Fabian
-recordar "mañana llevo el coche al taller"
-interlocutor("Ana")
-recordar "me encanta el té verde"
+fuente("sensor 1")                 # desde aquí, lo que se recuerde viene de «sensor 1»
+recordar "temperatura alta"
+fuente("")                         # sin fuente
 
-imprimir(recuerdos("Fabian"))              # ["mañana llevo el coche al taller"]
-imprimir(recuerdos("", "hoy"))             # todo lo de hoy, de cualquiera
-imprimir(quien_dijo("me encanta el té verde"))   # Ana
-imprimir(cuando("me encanta el té verde"))       # 2026-12-17 14:17 (hora local)
+imprimir(fuente_de("temperatura alta"))                   # sensor 1
+imprimir(fecha_de("temperatura alta"))                    # 2026-12-18 10:31 (hora local)
+imprimir(recuerdos_de("sensor 1", fecha_local(-7), ""))   # lo de la última semana
 ```
 
-- `interlocutor(nombre)` fija con quién se habla; `interlocutor("")` lo quita e
-  `interlocutor()` devuelve el actual (`""` si nadie). Cada `recordar` posterior guarda
-  ese nombre; sin interlocutor, el recuerdo no tiene autor.
-- `recuerdos(quien [, cuando])` devuelve una lista de textos, del más reciente al más
-  antiguo (hasta 100). `quien` es `""` para cualquiera y se compara exacto (mayúsculas y
-  tildes incluidas). `cuando` es `""` (siempre), `"hoy"`, `"ayer"`, `"semana"` (últimos 7
-  días) o `"mes"` (últimos 30). Hoy y ayer son días de la hora local del equipo.
-- `quien_dijo(texto)` y `cuando(texto)` buscan el recuerdo más reciente con ese contenido
-  exacto (por ejemplo, el que devuelve `recuperar_similar`) y dan su autor o su fecha
-  local `AAAA-MM-DD HH:MM`; `""` si no hay. Los recuerdos de antes de diciembre de 2026
-  guardaban tiempo simulado: no tienen fecha y no entran en ninguna ventana salvo `""`.
-- Respetan el cuerpo de la sesión, como las demás búsquedas. `consolidar` puede fundir el
-  mismo texto dicho por dos personas en un solo recuerdo.
-- Demo: `examples/vm_episodica_demo.soma` (por texto: «soy Ana», «que te dije hoy»,
-  «quien te dijo algo del coche?»).
+- `fuente(nombre)` fija la fuente de lo que se recuerde después (`""` la quita) y
+  `fuente()` devuelve la actual.
+- `recuerdos_de(fuente, desde, hasta)` devuelve una lista de textos del cuerpo, del más
+  reciente al más antiguo (hasta 100). `fuente` es `""` para cualquiera y se compara
+  exacta; `desde` y `hasta` son fechas locales `AAAA-MM-DD`, incluidas, o `""` sin
+  límite.
+- `fuente_de(texto)` y `fecha_de(texto)` buscan el recuerdo más reciente con ese contenido
+  exacto (por ejemplo, el que devuelve `recuperar_similar`) y dan su fuente o su fecha
+  local `AAAA-MM-DD HH:MM`; `""` si no hay.
+- `fecha_local([dias])` es la fecha local de hoy más `dias` (`-1` = ayer), `AAAA-MM-DD`.
+- Los recuerdos de antes de diciembre de 2026 guardaban tiempo simulado: no tienen fecha y
+  solo salen con `desde` y `hasta` vacíos. Respetan el cuerpo de la sesión, como las demás
+  búsquedas. `consolidar` puede fundir el mismo texto de dos fuentes en un recuerdo.
+
+**Memoria episódica de una conversación** (`import episodica`, `lib/episodica.soma`,
+escrita en Soma sobre esas primitivas): quién dijo cada cosa y cuándo.
+
+```soma
+import episodica
+con_quien("Fabian")                # lo que se recuerde, lo dijo Fabian
+recordar "mañana llevo el coche al taller"
+imprimir(recuerdos("Fabian"))      # ["mañana llevo el coche al taller"]
+imprimir(recuerdos("", "hoy"))     # todo lo de hoy, de cualquiera
+imprimir(quien_dijo("mañana llevo el coche al taller"), interlocutor())   # Fabian Fabian
+```
+
+`recuerdos(quien [, periodo])` acepta `""` (siempre), `"hoy"`, `"ayer"`, `"semana"`
+(desde hace 7 días) y `"mes"` (desde hace 30); `cuando(texto)` es `fecha_de`. Demo:
+`examples/vm_episodica_demo.soma` (por texto: «soy Ana», «que te dije hoy», «quien te
+dijo algo del coche?»).
 
 ### Variables, expresiones y control de flujo
 
@@ -465,11 +477,12 @@ comparaciones: para negar una, escribe `no (a < b)`.
 | `parecido(a, b)` | cuánto se relacionan dos palabras según el léxico, de 0 a 1 (ver «Textos») |
 | `escuchar()` `escuchar(wav)` | lo que se dice al micrófono (o en un WAV), como texto (ver «Voz») |
 | `decir(x)` `decir(x, wav)` | dice x por el altavoz (o lo escribe en un WAV); devuelve 1 |
-| `persona(clave)` | ese campo del bloque `persona`, o `""` (ver «Persona») |
-| `interlocutor(nombre)` `interlocutor()` | fija o lee con quién se habla (ver «Quién y cuándo») |
-| `recuerdos(quien [, cuando])` | lista de recuerdos de esa persona en ese periodo |
-| `quien_dijo(texto)` `cuando(texto)` | autor y fecha local de ese recuerdo, o `""` |
-| `usar(nombre [, args])` | ejecuta una herramienta declarada (ver «Herramientas») |
+| `configurar_voz(voz [, velocidad [, tono]])` | voz de `decir` (ver «Voz») |
+| `fuente(nombre)` `fuente()` | fija o lee la fuente de lo que se recuerde (ver «Fuente y fecha») |
+| `recuerdos_de(fuente, desde, hasta)` | lista de recuerdos de esa fuente entre dos fechas |
+| `fuente_de(texto)` `fecha_de(texto)` | fuente y fecha local de ese recuerdo, o `""` |
+| `fecha_local([dias])` | fecha local de hoy más `dias`, `AAAA-MM-DD` |
+| `proceso(cmd, args, permiso, tiempo [, descripcion])` | ejecuta un programa del sistema (ver «Procesos y herramientas») |
 | `trozo(x, inicio, fin)` `dividir(t, sep)` `unir(lista, sep)` | partes de un texto o una lista (ver «Listas y diccionarios») |
 | `agregar` `quitar` `ordenar` `copiar` `claves` `obtener` | funciones de listas y diccionarios |
 | `azar()` `semilla(n)` | número al azar en [0, 1); la misma semilla repite la serie |
@@ -853,79 +866,75 @@ si oido != "" {
   `metadata.csv` antes de entrenar. `decir` sigue usando espeak-ng: Piper se entrena
   aparte y no está integrado.
 
-### Persona
+### Configurar la voz y la persona
 
-Un programa puede declarar **quién es** el cuerpo que habla: su nombre, su voz y lo que
-quieras que sepa de sí mismo. Es el primer paso hacia un asistente con identidad propia.
+`configurar_voz(voz [, velocidad [, tono]])` cambia la voz de `decir`: una voz de
+espeak-ng (`es+f1`…`es+f5` femeninas, `es+m1`…`es+m7` masculinas), las palabras por
+minuto (80–450) y el tono (0–99). `""`, `0` y `-1` dejan lo que había. Manda sobre
+`SOMA_VOZ` y `SOMA_VOZ_VELOCIDAD`, y una voz que espeak-ng no tiene es un error en esa
+llamada. `espeak-ng --voices=es` lista las voces y `espeak-ng --voices=variant` las
+variantes (`+f3`…).
+
+**Persona** (`import persona`, `lib/persona.soma`, escrita en Soma): quién es la IA que
+habla. No es parte del lenguaje: es un diccionario y una llamada a `configurar_voz`.
 
 ```soma
-persona {
-    nombre: "Ada"
-    voz: "es+f3"        # voz de espeak-ng: es+f1..f5 femeninas, es+m1..m7 masculinas
-    velocidad: 165      # palabras por minuto, de 80 a 450
-    tono: 55            # de 0 a 100
-    estilo: "cercano"   # campo libre: lo usa el programa
-}
-
+import persona
+ser({"nombre": "Ada", "voz": "es+f3", "velocidad": 165, "tono": 55,
+     "estilo": "cercano"})
 decir("Hola, soy " + persona("nombre"))
 ```
 
-- Cada campo es `clave: valor`, con un texto o un número; las comas son opcionales.
-  `nombre`, `voz` y `estilo` tienen que ser textos; `velocidad` y `tono`, números en su
-  rango. Cualquier otra clave (`edad: 3`, `saludo: "..."`) se admite tal cual.
-- `voz`, `velocidad` y `tono` cambian la voz de `decir` y mandan sobre `SOMA_VOZ` y
-  `SOMA_VOZ_VELOCIDAD`. Una voz que espeak-ng no tiene da error en la línea de `persona`.
-  `espeak-ng --voices=es` lista las voces y `espeak-ng --voices=variant` las variantes
-  (`+f3`…).
-- `persona("clave")` devuelve ese campo, o `""` si no existe (o no hay bloque).
-- Solo un bloque por programa. Rige desde el principio, aunque esté escrito después de
-  usarlo: el compilador lo pone como primera sentencia del cuerpo.
-- Solo vía VM (`soma vmrun`): con `persona` el programa tiene cuerpo, y `soma run` lo
-  rechaza. `soma check` muestra el nombre al final del resumen.
-- No se guarda en la memoria: es parte del programa, como sus neuronas.
-- Demo: `examples/vm_voz_demo.soma` (Ada se presenta y responde a «¿cómo te llamas?»).
+`ser(datos)` fija (o cambia) la persona y su voz; `persona(clave)` devuelve ese campo o
+`""`. Los campos aparte de la voz son libres. No se guarda en la memoria: es parte del
+programa. Demo: `examples/vm_voz_demo.soma` (Ada se presenta y responde a «¿cómo te
+llamas?»).
 
-### Herramientas
+### Procesos y herramientas
 
-Un programa puede usar comandos del sistema, pero **solo los que declara**. Es la forma
-de que el asistente actúe (mirar la hora, el espacio libre, mover un archivo…) sin poder
-hacer cualquier cosa.
+Un programa puede ejecutar programas del sistema con la primitiva **`proceso`**, con las
+protecciones en el runtime:
 
 ```soma
-herramienta hora   { cmd: "date +%H:%M", permiso: "libre" }
-herramienta borrar { cmd: "rm --", permiso: "confirmar", tiempo: 5,
-                     descripcion: "borra un archivo" }
-
-r = usar("hora")                     # {"ok": 1, "salida": "14:38", "codigo": 0}
-imprimir("Son las " + r["salida"])
-r = usar("borrar", ["notas.txt"])    # pregunta antes en la terminal
+r = proceso("date +%H:%M", [], "libre", 10)       # {"ok": 1, "salida": "14:38", "codigo": 0}
+r = proceso("rm --", ["notas.txt"], "confirmar", 5, "borra un archivo")   # pregunta antes
 si r["codigo"] == -1 { imprimir("No me dejaron.") }
 ```
 
-- **Lista blanca.** `usar(nombre [, argumentos])` solo acepta herramientas declaradas con
-  `herramienta nombre { … }`; cualquier otra es un error. Las declaraciones rigen desde
-  el principio, como `persona`.
 - **Sin shell.** `cmd` es el programa y sus argumentos fijos, separados por espacios (se
-  busca en el `PATH`). La lista de `usar` se añade como argumentos sueltos: un `;`, un
-  `$(…)` o un `*` llegan tal cual al programa y no se ejecutan. Un argumento fijo con
-  espacios no cabe en `cmd`: pásalo en la lista.
-- **Permiso.** `"confirmar"` (lo que se aplica si no se dice nada) pregunta en la terminal
-  antes de cada uso, mostrando la `descripcion` y la orden completa; se acepta con `s` o
-  `si`. La pregunta va a la terminal (`/dev/tty`), no a la entrada estándar, para que un
-  texto del programa no pueda contestar por el usuario. Sin terminal (un servicio, una
-  tubería desde otra sesión), se deniega. `"libre"` no pregunta: resérvalo para lo que
-  solo mira.
-- **Límites.** `tiempo` (segundos, de 0.1 a 600; 10 si no se dice) corta la ejecución y
-  limita su CPU; la entrada del programa es `/dev/null` y su salida se guarda hasta
-  64 KB (con `[salida recortada]` si pasa). La salida de errores va a la tuya.
-- **Resultado.** Un diccionario: `"ok"` (1 si terminó con código 0), `"salida"` (sin el
-  salto de línea final) y `"codigo"`: el del programa, 127 si no existe, -1 si no se
-  permitió y -2 si se acabó el tiempo.
-- **Rastro.** Cada uso queda en `audit_log` (acción `herramienta`, con si se permitió y el
-  código), si el programa tiene base de datos.
-- Un script lanzado con `ejecutar` (sandbox) no puede usar herramientas.
-- Demo: `examples/vm_herramientas_demo.soma` (hora, fecha, espacio libre y una con
-  confirmación).
+  busca en el `PATH`). La lista se añade como argumentos sueltos: un `;`, un `$(…)` o un
+  `*` llegan tal cual al programa y no se ejecutan. Un argumento con espacios va en la
+  lista.
+- **Permiso.** `"confirmar"` pregunta en la terminal antes, mostrando la descripción y la
+  orden completa; se acepta con `s` o `si`. La pregunta va a la terminal (`/dev/tty`), no
+  a la entrada estándar, para que un texto del programa no pueda contestar por el
+  usuario. Sin terminal (un servicio, una tubería desde otra sesión), se deniega.
+  `"libre"` no pregunta: resérvalo para lo que solo mira.
+- **Límites.** `tiempo` (segundos, > 0) corta la ejecución y limita su CPU; la entrada del
+  programa es `/dev/null` y su salida se guarda hasta 64 KB (con `[salida recortada]` si
+  pasa). La salida de errores va a la tuya.
+- **Resultado.** `"ok"` (1 si terminó con código 0), `"salida"` (sin el salto de línea
+  final) y `"codigo"`: el del programa, 127 si no existe, -1 si no se permitió y -2 si se
+  acabó el tiempo.
+- **Rastro.** Cada llamada queda en `audit_log` (acción `proceso`, objeto el comando, con
+  si se permitió y el código), si el programa tiene base de datos.
+- Un script lanzado con `ejecutar` (sandbox) no puede ejecutar procesos.
+
+**Herramientas** (`import herramientas`, `lib/herramientas.soma`, escrita en Soma): una
+lista blanca. El programa declara qué puede usar y solo eso usa.
+
+```soma
+import herramientas
+herramienta("hora", "date +%H:%M", permiso = "libre")
+herramienta("borrar", "rm --", tiempo = 5, descripcion = "borra un archivo")  # confirmar
+imprimir("Son las " + usar("hora")["salida"])
+r = usar("borrar", ["notas.txt"])
+```
+
+`herramienta(nombre, cmd, permiso = "confirmar", tiempo = 10, descripcion = "")` declara;
+`usar(nombre [, args])` devuelve lo mismo que `proceso`, con código -3 si la herramienta no
+está declarada. Demo: `examples/vm_herramientas_demo.soma` (hora, fecha, espacio libre y
+una con confirmación).
 
 ### Módulos: `import`
 
@@ -949,8 +958,8 @@ imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))   # buenos di
   ejemplo, crear sus diccionarios) se ejecutan en ese punto.
 - **Una vez**: importar dos veces el mismo módulo no lo repite. Un ciclo (`a` importa `b`
   y `b` importa `a`) es un error que muestra la cadena.
-- **Qué no puede tener un módulo**: `neuron`, `synapse`, `network`, `launch`, `persona` ni
-  `herramienta`; eso es del programa principal. Un módulo que necesite neuronas las crea
+- **Qué no puede tener un módulo**: `neuron`, `synapse`, `network` ni `launch`; eso es del
+  programa principal. Un módulo que necesite neuronas las crea
   con `crear_neurona` (por eso `aprende` pide una neurona declarada antes del `import`).
 - **Errores**: dicen el fichero, `Sintaxis error aprende.soma l12:c5: ...` o
   `error VM calc.soma l2:c29: division por cero`.
@@ -961,12 +970,16 @@ Módulos que trae Soma en `lib/`:
 
 | Módulo | Qué da |
 |---|---|
+| `persona` | quién es la IA y cómo suena: `ser`, `persona` (ver «Configurar la voz y la persona») |
+| `herramientas` | lista blanca de programas: `herramienta`, `usar` (ver «Procesos y herramientas») |
+| `episodica` | quién dijo qué y cuándo: `con_quien`, `interlocutor`, `recuerdos`, `quien_dijo`, `cuando` (ver «Fuente y fecha») |
 | `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `apuntar`/`leer_apunte`, `limpiar`, `FIN`, `responder` (la respuesta comprobada), y para planes `PASO`, `pasos` y `conoce` (ver «Un diálogo que aprende» y «El asistente») |
 
 ### El asistente
 
-`examples/asistente.soma` junta todo lo anterior en un programa: persona, voz opcional,
-interlocutor, memoria episódica, herramientas y la red de `aprende`. No trae respuestas:
+`examples/asistente.soma` junta todo lo anterior en un programa, **escrito entero en
+Soma**: importa `aprende`, `persona`, `herramientas` y `episodica` de `lib/`, y usa voz
+opcional. No trae respuestas:
 las aprende de ti, y una palabra de la respuesta que empieza por `!` es una **acción** que
 se cambia por su resultado al decirla.
 
@@ -989,7 +1002,7 @@ son las 15:02                ← nunca se lo enseñaron así: lo deduce la red
 
 Acciones: `!hora`, `!fecha`, `!espacio` (herramientas), `!nombre` (de la persona), `!tu`
 (con quién habla) y `!hoy` (lo que esa persona le ha contado hoy). Para añadir una,
-declara la herramienta y añade su caso en la función `accion`. Lo que entiende lo decide
+declárala con `herramienta(...)` y añade su caso en la función `accion`. Lo que entiende lo decide
 la red, no reglas escritas: entender es aprender qué acción va con cada frase. Con
 `VOZ = verdadero` escucha por el micrófono y habla.
 

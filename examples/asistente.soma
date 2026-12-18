@@ -28,13 +28,17 @@
 neuron LIF { i_ext: 0pA }   # molde de las neuronas que crea la red
 launch { dt 0.1 }
 
-persona { nombre: "Ada", voz: "es+f3", velocidad: 165, estilo: "cercano" }
+# Todo lo del asistente esta escrito en Soma, en bibliotecas de lib/:
+import aprende          # la red que aprende a responder
+import persona          # quien es y como suena
+import herramientas     # que programas del sistema puede usar
+import episodica        # quien le dijo que y cuando
 
-herramienta hora    { cmd: "date +%H:%M", permiso: "libre" }
-herramienta fecha   { cmd: "date +%d/%m/%Y", permiso: "libre" }
-herramienta espacio { cmd: "df -h --output=avail /", permiso: "libre" }
+ser({"nombre": "Ada", "voz": "es+f3", "velocidad": 165, "estilo": "cercano"})
 
-import aprende
+herramienta("hora", "date +%H:%M", permiso = "libre")
+herramienta("fecha", "date +%d/%m/%Y", permiso = "libre")
+herramienta("espacio", "df -h --output=avail /", permiso = "libre")
 
 VOZ = falso
 
@@ -134,7 +138,7 @@ mientras seguir y (VOZ o hay_entrada()) {
     si orden == "adios" o orden == "adiós" {
         seguir = falso
     } sino si trozo(orden, 0, 4) == "soy " {
-        interlocutor(trozo(frase, 4))
+        con_quien(trozo(frase, 4))
         hablar("Hola, " + interlocutor() + ".")
     } sino si orden == "bien" {
         si dicho { ensenar(secuencia, dicho + [FIN]) hablar("Apuntado.") }
@@ -155,6 +159,6 @@ mientras seguir y (VOZ o hay_entrada()) {
     }
 }
 guardar "asistente"
-interlocutor("")    # el apunte de la red no lo dijo nadie
+con_quien("")       # el apunte de la red no lo dijo nadie
 recordar apuntar() como semantica
 hablar("Hasta luego.")

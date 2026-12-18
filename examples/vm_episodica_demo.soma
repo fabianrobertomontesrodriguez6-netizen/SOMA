@@ -10,7 +10,9 @@
 neuron LIF { i_ext: 0pA }
 launch { dt 0.1 }
 
-persona { nombre: "Ada", estilo: "cercano" }
+import persona            # lib/persona.soma
+import episodica          # lib/episodica.soma: con_quien, recuerdos...
+ser({"nombre": "Ada", "estilo": "cercano"})
 
 # "hoy", "ayer", "semana" o "" (todo) segun lo que diga la pregunta.
 fn ventana(frase: texto) {
@@ -34,7 +36,7 @@ mientras seguir y hay_entrada() {
         seguir = falso
     } sino si trozo(f, 0, 4) == "soy " {
         nombre = trozo(frase, 4, longitud(frase))
-        interlocutor(nombre)
+        con_quien(nombre)
         imprimir("Encantada, " + nombre + ".")
     } sino si interlocutor() == "" {
         imprimir("Antes dime quien eres: soy NOMBRE")
