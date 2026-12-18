@@ -463,7 +463,7 @@ que aprende») y en el informe §27.
 
 ## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 
-**Dónde seguir (2026-12-18):** rama `voz` subida (v0.6.0, CI verde en GitHub) y
+**Dónde seguir (2026-12-18, tarde):** v0.6.0 publicada en main; ola de escala y dormir (v0.7.0) subida en `escalar-aprendizaje`. Antes:
 PR #6 a `main` abierta (incluye la #5). La regla «Proteger main» pide 1 revisión
 aprobada: falta que Fabian decida cómo fusionarla. Docs subidas a
 `documentacion-soma` (§30–§31). `dist/soma_0.6.0_amd64.deb` hecho; la release de

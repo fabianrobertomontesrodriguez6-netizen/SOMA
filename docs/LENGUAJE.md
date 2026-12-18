@@ -49,7 +49,7 @@ PulseAudio):
 ```sh
 make deb                                      # -> dist/soma_*_amd64.deb
 sudo apt install ./dist/soma_*_amd64.deb
-soma --version                                # -> soma 0.6.0 (la de VERSION)
+soma --version                                # -> soma 0.7.0 (la de VERSION)
 soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
 ```
 
