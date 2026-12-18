@@ -1036,10 +1036,11 @@ comprueba cada paso **con lo que la red aprendió**, sin reglas escritas a mano:
 2. *Moldes.* Cada paso enseñado se guarda como molde: sus palabras y, para cada una, de
    qué sitio de su frase venía lo que la impulsaba. En `seca leche` (tras «lava leche»),
    «seca» viene del 1.º sitio y «leche» del 2.º, y además «leche» es una copia de la frase.
-   Una palabra que no impulsa nada de su frase («;», «el» en algunos casos) es fija.
+   Una palabra que no impulsa nada de su frase es fija.
 3. *Un paso vale* si sigue algún molde: las palabras fijas iguales; en cada sitio con
    impulso, una palabra a la que impulse la palabra de ese mismo sitio de la frase de
-   ahora («red cat» para «gato rojo»: a «cat» la impulsa «gato»); y donde el molde copiaba,
+   ahora y que la red haya aprendido en ese mismo papel («red cat» para «gato rojo»: a
+   «cat» la impulsa «gato», como a «dog» «perro»); y donde el molde copiaba,
    la palabra de ahora copiada (aunque la red aún no tenga neurona para «arroz» después de
    «seca»).
 4. Si todo lo más votado vale, se dice tal cual (`responder` devuelve `[respuesta,
@@ -1051,10 +1052,15 @@ comprueba cada paso **con lo que la red aprendió**, sin reglas escritas a mano:
    comprobado.
 
 Así la red propone y lo aprendido comprueba; nada se inventa fuera de lo que la red vota.
-Medido con `bench_planes.py` (semillas nuevas 200–211): nunca vistos **RES4** frente a
-**BASE4** sin comprobar; 6×6 (semillas 200–203): **RES6** frente a **BASE6**. Lo de
-siempre no empeora: combinaciones (`bench_dialogo_combina.py`) **RESC** frente a **BASEC** y
-orden (`bench_dialogo_orden.py`) **RESO** frente a **BASEO**.
+Medido con `bench_planes.py` y semillas nuevas (300–311 a 4×4, 300–303 a 6×6), los planes
+nunca vistos salen enteros el **99 %** (mínimo 88 %) a 4×4 y el **100 %** a 6×6, frente a
+66 % y 68 % sin comprobar. Lo que ya hacía no cambia: combinaciones nunca vistas
+(`bench_dialogo_combina.py`, 4×4, semillas 300–307) y orden (`bench_dialogo_orden.py`, 3
+parejas) siguen al 100 %. El fallo que queda mezcla dos moldes del mismo largo cuyas
+palabras tienen el mismo papel: «pesa te» → `lee te peso` (de `pon te encima` y `lee el
+peso`). Probado por partes: sin el **papel** de cada palabra (solo la sustituye una
+aprendida impulsada desde el mismo sitio y en un paso del mismo largo), un molde como
+`hierve agua` daba por buena `seca leche` y la búsqueda casi no cambiaba nada (69 % a 6×6).
 
 El asistente, además, **comprueba que cada paso salió bien antes del siguiente**: si una
 acción falla (una herramienta que no responde, o una `!x` que no sabe hacer), lo dice y

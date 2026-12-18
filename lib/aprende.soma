@@ -386,14 +386,19 @@ fn neurona_en(clave, p) {
 
 # Los moldes: [palabras, sitios, copia] por paso enseñado. sitios: por
 # palabra, los sitios de su frase que la impulsaban ([] si es fija); copia:
-# si la palabra era una de su frase.
+# si la palabra era una de su frase. Ademas apunta en memo["papeles"] el papel
+# de cada palabra en su posicion: «posicion|palabra» -> papeles «sitios|largo».
 fn moldes(memo) {
     vistos = {}
+    si no contiene(memo, "papeles") { memo["papeles"] = {} }
+    papeles = memo["papeles"]
     para clave en lecciones {
         sec = lecciones[clave][2]
         np = 0
         para paso en pasos(lecciones[clave][1]) {
             fijas = [] sitios = [] copia = [] k = 0
+            largo = longitud(paso)
+            para p en paso { si p == FIN { largo = largo - 1 } }
             para p en paso {
                 si p != FIN {
                     agregar(fijas, p)
@@ -405,8 +410,15 @@ fn moldes(memo) {
                             si j >= 0 y no contiene(donde, j) { agregar(donde, j) }
                         }
                     }
+                    copiada = contiene(palabras, p) y contiene(sec, palabras[p])
+                    # Una copia viene del sitio donde estaba en su frase.
+                    si copiada { donde = [sitio(sec, palabras[p])] }
                     agregar(sitios, ordenar(donde))
-                    agregar(copia, contiene(palabras, p) y contiene(sec, palabras[p]))
+                    agregar(copia, copiada)
+                    clave_papel = ranura(np, k) + "|" + p
+                    si no contiene(papeles, clave_papel) { papeles[clave_papel] = [] }
+                    papel = texto(ordenar(donde)) + "|" + texto(largo)
+                    si no contiene(papeles[clave_papel], papel) { agregar(papeles[clave_papel], papel) }
                 }
                 k = k + 1
             }
@@ -440,6 +452,16 @@ fn vale_palabra(p, molde, k, clave, sec, nombres, memo) {
     si molde[2][k] {
         para i en sitios { si i < longitud(sec) y p == nombres[i] { retorna verdadero } }
         retorna falso
+    }
+    # Solo la sustituye una palabra que la red aprendio en ese mismo papel:
+    # impulsada desde el mismo sitio y en un paso del mismo largo («cat» por
+    # «dog», pero no «leche», que es una copia, por «agua»; ni «sirve», de
+    # «sirve la taza», por «cierra», que es un paso de una palabra).
+    si p != molde[0][k] {
+        clave_papel = clave + "|" + p
+        papel = texto(sitios) + "|" + texto(longitud(molde[0]))
+        si no contiene(memo["papeles"], clave_papel) { retorna falso }
+        si no contiene(memo["papeles"][clave_papel], papel) { retorna falso }
     }
     # Si la impulsaban varias (una sola leccion no deja saber cual), la de
     # ahora tiene que estar impulsada por todas ellas.

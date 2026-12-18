@@ -7,7 +7,9 @@ mitad: traspaso (qué hay commiteado, qué falta y decisiones tomadas).
 
 ## Proyecto
 
-Soma: lenguaje de simulación neuronal. Frontend Python sin dependencias
+Soma: lenguaje de simulación neuronal **para construir IAs** (algo como DeepSeek)
+que mejoren con las interacciones, no con entrenamiento previo. El lenguaje no es
+un agente: `examples/asistente.soma` y `lib/` son programas hechos con él. Frontend Python sin dependencias
 (`src/soma/`) + runtime C11 (`src/runtime/`). Docs de proyecto (tesis,
 informes) en `../../Documentos/SOMA` (repo **INFORMES-DOCUMENTACION**, rama
 `documentacion-soma`); código en
@@ -260,6 +262,28 @@ benchmark `benchmarks/bench_planes.py` (`LIB=` cambia la biblioteca, `VER=1`).
   objeto para unos verbos y una palabra fija para otros (interacción).
 - `s` no vale como variable (unidad): por eso `np`.
 
+**Buscar y comprobar (2026-12-18)**: `responder(sec)` en `lib/aprende` →
+`[respuesta, comprobada]`; lo usan la demo del diálogo y el asistente en vez de
+`leer_respuesta(activar(...))`. La red propone (lo más votado) y lo aprendido
+comprueba cada paso: *impulsores* (entradas de más peso hacia la neurona, con
+empate a `DUDA` = 0.02), *moldes* (cada paso enseñado: por palabra, sitios de su
+frase que la impulsaban, o el suyo si es copia) y *papeles* (`memo["papeles"]`:
+«posición|palabra» → «sitios|largo»). Si algún paso no vale, rellena cada molde
+con lo más votado que vale y elige por votos medios (incluido `;`/FIN del final).
+Sin nada, devuelve lo de siempre con `falso`. Tests:
+`TestLearningDialogue.test_searches_and_checks_plan_for_new_goal`.
+- Medido (semillas nuevas 300–311/300–303): nunca vistos 99 % (4×4, mín. 88) y
+  100 % (6×6) frente a 66 % y 68 %; combina y orden siguen al 100 %. Las
+  semillas 110–113 y 200–211 se usaron para ajustar.
+- Lo que hizo falta, probado por partes: el copia-desde-sitio solo (69→78 %);
+  sin papeles, `hierve agua` validaba `seca leche` (6×6 igual que antes); con
+  sitios de impulso en vez del propio en las copias salía `seca lava`.
+- Fallo que queda: mezcla moldes del mismo largo con papeles iguales
+  (`lee te peso` de `pon te encima` + `lee el peso`).
+- El asistente comprueba además que cada paso **salió bien**: `accion` devuelve
+  `[texto, bien]`, `cumplir`/`hacer` devuelven si todo fue bien y el plan para
+  con «No he podido con «paso»: paro aqui.» (`TestAssistant.test_plan_stops_when_a_step_fails`).
+
 ## Ola EN CURSO: voz (rama `voz`, 2026-12-17)
 
 Paso 1 de la ola SIGUIENTE. Decisión: voz **dentro del proceso** (whisper.cpp
@@ -359,8 +383,9 @@ que aprende») y en el informe §27.
 ## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 
 **Dónde seguir (2026-12-17):** todo en commits locales de la rama `voz`,
-nada subido. Paso 6 (planificación) hecho, ver «Planes» arriba; falta su
-sección en el informe del repo de docs y subir versión/`.deb`. Sigue
+nada subido. Paso 6 (planificación) hecho entero, ver «Planes» y «Buscar y
+comprobar» arriba (2026-12-18); falta su sección en el informe del repo de docs
+y subir versión/`.deb`. Sigue
 pendiente que Fabian pruebe el asistente (`soma vmrun
 …/examples/asistente.soma asistente.db`) y la voz con el micro externo.
 
@@ -380,8 +405,8 @@ con programas falsos en los tests para que `make test` no necesite modelos.
    «todo se tiene que hacer con soma, nada externo o híbrido». Nada de LLM
    (`pensar()` vía `SOMA_LLM_CMD`) ni híbrido: se construye con la red y el
    lenguaje de Soma, sin preentrenar. No volver a proponerlo.
-6. **Planificación**: hecho lo enseñado + deducido (ver «Planes»). Falta
-   buscar un plan para una meta nueva y comprobar cada paso.
+6. **Planificación**: hecho (ver «Planes»): enseñado, deducido, buscado para una
+   meta nueva y comprobado paso a paso (con lo aprendido y con el resultado).
 7. **Aprendizaje de correcciones**: hecho, conectado en
    `examples/asistente.soma` (ver «import y asistente»).
 
