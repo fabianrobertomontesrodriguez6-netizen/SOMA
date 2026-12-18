@@ -49,7 +49,7 @@ PulseAudio):
 ```sh
 make deb                                      # -> dist/soma_*_amd64.deb
 sudo apt install ./dist/soma_*_amd64.deb
-soma --version                                # -> soma 0.7.0 (la de VERSION)
+soma --version                                # -> soma 0.8.0 (la de VERSION)
 soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
 ```
 
@@ -1062,7 +1062,7 @@ imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))   # buenos di
 
 - **Dónde se busca**: junto al programa que lo importa y, si no está, en la carpeta `lib/`
   de Soma (en el paquete, `/usr/lib/soma/lib`).
-- **Un solo espacio de nombres**: las funciones y las variables globales del módulo son las
+- **Un solo espacio de nombres** (sin `como`): las funciones y las variables globales del módulo son las
   del programa, como si su código estuviera escrito en el lugar del `import`. Dos
   funciones con el mismo nombre son un error. Las sentencias sueltas del módulo (por
   ejemplo, crear sus diccionarios) se ejecutan en ese punto.
@@ -1073,8 +1073,23 @@ imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))   # buenos di
   con `crear_neurona` (por eso `aprende` pide una neurona declarada antes del `import`).
 - **Errores**: dicen el fichero, `Sintaxis error aprende.soma l12:c5: ...` o
   `error VM calc.soma l2:c29: division por cero`.
-- `import nombre como alias` (de la gramática de la tesis) aún no existe: necesita el acceso
-  con punto.
+- **`import nombre como alias`**: el módulo tiene su propio espacio de nombres. Sus
+  funciones y variables globales se usan como `alias.nombre`, así que no chocan con las
+  del programa ni con las de otro módulo:
+
+  ```soma
+  import aprende como ap
+  import persona como yo
+  yo.ser({"nombre": "Ada"})
+  sec = ap.secuencia_de("hola")
+  ap.ensenar(sec, ["buenos", "dias", ap.FIN])
+  ```
+
+  Dentro del módulo, sus nombres se escriben sin prefijo. Importar el mismo módulo con dos
+  alias da dos copias con su propio estado (`import contador como a` y `como b`). Desde
+  fuera no se puede asignar a `alias.x`; el alias no puede ser el nombre de otra cosa del
+  programa. Un módulo importado con `como` dentro de otro también usa su alias tal cual
+  (`b.f`), sin anidar prefijos.
 
 Módulos que trae Soma en `lib/`:
 
@@ -1471,8 +1486,7 @@ Declaradas y verificadas en el repo:
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
 - Cuerpo: la memoria guarda textos (listas y diccionarios, con `a_json`/`de_json`). Las
   funciones no reasignan globales, y las del lenguaje solo admiten argumentos por
-  posición. `import` no admite
-  `como alias`, y un módulo no tiene espacio de nombres propio.
+  posición.
 - El asistente entiende lo que se le ha enseñado y lo que comparte palabras o sinónimos con
   eso; con pocas lecciones contesta lo único que sabe a cualquier frase. Planifica pasos
   que se le enseñan, deduce combinaciones verbo-objeto y comprueba cada paso con lo

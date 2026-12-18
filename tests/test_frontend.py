@@ -2965,12 +2965,56 @@ imprimir("cargando")
                 "import conneu": "neuron: solo en el programa principal",
                 "import conper": "conper.soma l1:c1: persona { } ya no es "
                                  "parte del lenguaje",
-                "import calc como c": "import ... como: aun no",
+                "import calc como c\nx = c": "c es un modulo: usa c.nombre",
+                "import calc como c\nc = 1": "c es un modulo",
+                "import calc como c\nx = c.nada": "no tiene la variable nada",
+                "import calc como c\nx = c.otra(1)": "funcion desconocida: c.otra",
+                "import calc como c\nx = divide(1, 2)":
+                    "funcion desconocida: divide",
+                "x = 1\nimport calc como x": "x ya es un nombre del programa",
             }.items():
                 with self.subTest(main=main):
                     r = self._program(tmp, files, main + "\n")
                     self.assertEqual(r.returncode, 1, r.stdout)
                     self.assertIn(message, r.stderr)
+
+    def test_import_como_has_its_own_namespace(self):
+        """import m como a: los nombres de m son a.nombre; dos alias son dos
+        copias con su propio estado; el programa puede repetir sus nombres."""
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            r = self._program(tmp, {"contador": """
+cuenta = {"n": 0}
+PASO = 1
+fn sube(k = 1) {
+    cuenta.n = cuenta.n + k
+    retorna doble(cuenta.n)
+}
+fn doble(x) { retorna 2 * x }
+para i en rango(2) { sube() }
+"""}, """import contador como a
+import contador como b
+fn doble(x) { retorna 100 * x }
+a.sube(5)
+imprimir(a.cuenta.n, b.cuenta.n, a.PASO, doble(1), a.doble(3))
+imprimir(b.sube())
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(),
+                         ["7", "2", "1", "100", "6", "6"])
+
+    def test_library_with_alias(self):
+        with tempfile.TemporaryDirectory(prefix="soma_imp_") as tmp:
+            r = self._program(tmp, {}, """
+import aprende como ap
+import persona como yo
+yo.ser({"nombre": "Ada"})
+aprender_con_recompensa(200)
+sec = ap.secuencia_de("hola")
+ap.ensenar(sec, ["buenos", "dias", ap.FIN])
+imprimir(unir(ap.responder(sec)[0], " "), yo.persona("nombre"))
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "buenos dias\nAda\n")
 
     def test_library_from_lib(self):
         # lib/aprende.soma se encuentra aunque el programa este en otro sitio.
