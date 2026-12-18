@@ -13,8 +13,8 @@ sys.path.insert(0, os.getcwd())
 from src.soma.vm_codegen import soma_vm_text
 
 S = tempfile.mkdtemp(prefix="soma_orden_")
-open(S + "/dlg.txt", "w").write(soma_vm_text(open(
-    os.environ.get("DEMO", "examples/vm_dialogo_aprende_demo.soma")).read()))
+DEMO = os.environ.get("DEMO", "examples/vm_dialogo_aprende_demo.soma")
+open(S + "/dlg.txt", "w").write(soma_vm_text(open(DEMO).read(), path=DEMO))
 NOMBRES = ["ana", "juan", "luis", "eva", "pablo", "marta", "sara", "pedro"]
 VERBOS = ["ve", "llama", "sigue", "ayuda", "busca", "saluda"]
 
@@ -49,6 +49,8 @@ def run(a):
         r.shuffle(orden)
         for q, ans in orden:
             say("bien" if say(q) == ans else "no: " + ans)
+    if os.environ.get("DORMIR"):
+        say("duerme")   # una noche entre aprender y examinarse
     bien = sum(say(q) == ans for q, ans in frases)
     p.stdin.write("adios\n")
     p.stdin.close()

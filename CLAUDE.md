@@ -178,12 +178,13 @@ partir de la Fase 3»): fiarse del código y de esa guía.
 
 ## Hoja de ruta (acordada con Fabian el 2026-12-18)
 
-Ola EN CURSO: **que aprender escale** (rama `escalar-aprendizaje`, ver abajo).
+Ola EN CURSO: **que aprender escale + dormir** (rama `escalar-aprendizaje`;
+el punto 3 se adelantó a petición de Fabian, ver «Aprender a escala y dormir»).
 Después, en este orden, sin saltárselas:
 
-3. **Consolidación por repetición «como al dormir»** (§5.5 de la tesis): al
-   cerrar una sesión, la red repasa sola lo aprendido (replay), refuerza lo útil
-   y poda lo que no se usa. Debe sacar el repaso del momento de la conversación.
+3. ~~Consolidación «como al dormir»~~: hecha en esta ola (`dormir()`). Queda:
+   que la consolidación refuerce también lo útil por uso (hoy repasa todo
+   igual) y periodos de sueño automáticos (siesta tras N lecciones).
 4. **Huecos del lenguaje**: `nulo`; acceso con punto (`x.campo`); `import …
    como alias` (necesita el punto); guardar listas/diccionarios en la memoria
    (hoy `lib/aprende` los pasa a texto en `apuntar`); `quitar` de un diccionario
@@ -195,6 +196,41 @@ Después, en este orden, sin saltárselas:
 
 Pendiente de Fabian: probar el asistente y la voz con el micrófono externo
 (v0.6.0 instalada desde la release).
+
+## Aprender a escala y dormir (rama `escalar-aprendizaje`, 2026-12-18)
+
+Medido con `benchmarks/bench_escala.py` (nuevo; N frases de un vocabulario
+compartido, 2 rondas, `DORMIR=1` examina antes y después de «duerme»). Antes:
+16 frases, 116 s y la última lección 10 s; 32+ impracticable. Ahora (`ESFUERZO`
+40): 16 → 12 s (+4 s dormir, 97 %), 32 → 48 s (+23 s, 95 %), 64 → 166 s (+95 s,
+89 %). Deducción igual (combina 100, orden 100, planes 98/100), con y sin dormir.
+
+- Perfil (gprof; `perf` está bloqueado, `perf_event_paranoid=4`): el 95 % era
+  `vm_do_tick`, no el intérprete. Perfilar: `make BUILD_DIR=build/prof
+  CFLAGS="… -pg" build/prof/soma_sim` y `BIN=build/prof/soma_sim` en el bench.
+- **VM, modo 3 (recompensa), vía rápida** `vm_tick_reward`: lista de sinapsis
+  vivas (`live`), trazas perezosas (`syn_elig` vale en `syn_elig_tick`;
+  `vm_elig_now`), plasticidad por vecinos (CSR `adj_*`, rehecho si cambia
+  `topo_gen`, que suben conectar/desconectar/cargar), corte `VM_LIVE_MIN`
+  (1e-12) y LIF en reposo sin integrar (`VM_REST_EPS`). Solo sin homeostasis y
+  sin sinapsis basic/eléctricas; los modos 0–2 no la usan (equivalencia con
+  sim.c). `SOMA_VM_SIN_ATAJO=1` fuerza la general; test
+  `TestReward.test_fast_path_matches_general_path`. La general mantiene
+  `syn_elig_tick` al día. También: la vía general no lee el voltaje de una
+  sinapsis quieta (exacto, −20 %).
+- **lib/aprende**: `ensenar` repasa como antes pero con presupuesto
+  (`ESFUERZO` prácticas) y apunta `pendientes`; `dormir([rondas])` repasa todo
+  intercalado (pendientes primero) hasta 0 correcciones y `podar(PODA)`;
+  `enlazar` recrea una conexión podada si una lección la necesita. La demo y
+  el asistente duermen con «duerme» y antes de guardar.
+- DESCARTADO, medido: conexiones dispersas (cada palabra solo con las
+  respuestas con que apareció): 116 → 4 s, pero combina 39 % y planes 40 %:
+  deducir necesita la evidencia negativa de las conexiones densas. Repaso
+  «en cadena» (lo que comparte con lo corregido): se extiende a todo, 4× más
+  lento. Solo dormir sin repaso despierta: 64 frases en 28 s pero despierta
+  acierta 70 % (y las transcripciones de los tests fallan).
+- Límite ahora: con 64 frases acierta 89 % tras dormir; es la capacidad de la
+  representación (HOLGURA, posiciones), no la velocidad.
 
 ## Lo del asistente, en Soma (rama `voz`, 2026-12-18)
 

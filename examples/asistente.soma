@@ -6,7 +6,10 @@
 #   no: RESPUESTA     le enseña lo que debio contestar
 #   bien              confirma lo que acaba de decir
 #   no: A ; B ; C     le enseña un plan: hace A, luego B, luego C
-#   adios             guarda lo aprendido y termina
+#   duerme            consolida lo aprendido (como al dormir)
+#   adios             consolida, guarda lo aprendido y termina
+# Despierta aprende cada correccion al momento; lo que eso desordene en lo
+# anterior lo arregla al dormir (lib/aprende.soma, dormir).
 #
 # Una palabra de la respuesta que empieza por «!» es una accion: al decirla,
 # se cambia por su resultado.
@@ -140,6 +143,9 @@ mientras seguir y (VOZ o hay_entrada()) {
     } sino si trozo(orden, 0, 4) == "soy " {
         con_quien(trozo(frase, 4))
         hablar("Hola, " + interlocutor() + ".")
+    } sino si orden == "duerme" o orden == "a dormir" {
+        r = dormir()
+        hablar("Zzz... he repasado lo aprendido (" + texto(r[0]) + " vueltas).")
     } sino si orden == "bien" {
         si dicho { ensenar(secuencia, dicho + [FIN]) hablar("Apuntado.") }
     } sino si trozo(orden, 0, 3) == "no:" {
@@ -158,6 +164,7 @@ mientras seguir y (VOZ o hay_entrada()) {
         recordar frase      # despues: «que te conte hoy» no se incluye
     }
 }
+dormir()            # consolida lo del dia antes de guardarlo
 guardar "asistente"
 con_quien("")       # el apunte de la red no lo dijo nadie
 recordar apuntar() como semantica

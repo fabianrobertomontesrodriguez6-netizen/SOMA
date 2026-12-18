@@ -814,11 +814,63 @@ rondas en las que el usuario corrige solo cuando falla:
 | Mismas palabras en otro orden, 3 parejas | 12 | 100 % | 100 % | sin orden, 50 % como mucho |
 | Mismas palabras en otro orden, 5 parejas | 12 | 100 % | 100 % | sin orden, 50 % como mucho |
 
-- **Límites**: tarda más cuantas más lecciones tiene, porque repasa: con 16 frases, una
-  conversación de 3 rondas y examen lleva de 10 a 15 minutos, y acierta menos (83 %).
-  Generaliza por palabras y posiciones, no por significado: deduce «red cat» porque «gato»
+- **Límites**: generaliza por palabras y posiciones, no por significado: deduce «red cat» porque «gato»
   y «rojo» aparecen en otras respuestas, pero no sabe que un gato es un animal. Los
   sinónimos dependen del léxico.
+
+#### Aprender despierta y consolidar al dormir
+
+Aprender algo nuevo puede desordenar lo anterior, así que la red tiene que repasar. Si
+repasa todo en cada corrección, cada lección tarda más que la anterior: con 16 frases, la
+última tardaba 10 s y la conversación entera 116 s; con 32 ya no era usable. Como el
+cerebro, `lib/aprende.soma` reparte el trabajo:
+
+- **Despierta** (`ensenar`): practica la lección nueva y repasa lo que pudo estropear (lo
+  que comparte palabras con ella o, si hay palabras de respuesta nuevas, todo), pero como
+  mucho `ESFUERZO` prácticas (40). Con poco aprendido alcanza para todo; con mucho, la
+  respuesta no se hace esperar.
+- **Dormida** (`dormir()`): sin nadie esperando, repite todo lo aprendido mezclado, primero
+  lo del día (repetir intercalado es lo que evita que lo nuevo borre lo viejo), hasta que
+  ninguna lección necesite corrección (como mucho 6 vueltas), y poda las conexiones que
+  el aprendizaje dejó inertes (peso < `PODA`, 0.02; si vuelve a hacer falta una, se
+  recrea). Devuelve `[vueltas, conexiones podadas]`.
+
+La demo y el asistente duermen al decirles «duerme» y siempre antes de guardar («adios»).
+
+```
+perro rojo  ->  no: red dog
+gato azul   ->  no: blue cat
+perro azul  ->  no: blue dog
+duerme
+Zzz: 6 repasos, 0 conexiones podadas.
+gato rojo
+red cat
+```
+
+Medido con `benchmarks/bench_escala.py` (`DORMIR=1`; frases de 2-3 palabras con un
+vocabulario compartido, 2 rondas corrigiendo solo los fallos, examen antes y después de
+dormir; semillas nuevas 20–23):
+
+| Frases | Conversación | Examen despierta | Dormir | Examen tras dormir |
+|---|---|---|---|---|
+| 16 | 12 s | 95 % | 4 s | 97 % |
+| 32 | 48 s | 95 % | 23 s | 95 % |
+| 64 | 166 s (1,4 s la última lección) | 87 % | 95 s | 89 % |
+
+Antes, con 16 frases la conversación tardaba 116 s y con 64 no era práctica. Sin repaso
+despierta (solo dormir) es aún más rápida (64 frases: 28 s), pero despierta olvida (70 %)
+hasta que duerme. La deducción no cambia (semillas 300–311): combinaciones nunca vistas
+4×4, 100 %; orden, 100 %; planes nunca vistos 4×4, 98 % (mínimo 75), y 6×6, 100 %, con y
+sin dormir antes del examen.
+
+Lo que lo hace posible además, en la VM: en el modo de recompensa (`aprender_con_recompensa`)
+solo se calculan las sinapsis que están conduciendo y las neuronas que no están en
+reposo, y las trazas de elegibilidad se decaen al usarse; la red puede tener muchas
+conexiones porque en cada momento disparan pocas neuronas. Se probó también conectar cada
+palabra solo con las respuestas con las que apareció (conexiones dispersas): es mucho más
+rápido, pero deja de deducir (combinaciones nunca vistas, 39 %; planes, 40 %), porque
+deducir necesita la evidencia negativa de las conexiones que el aprendizaje debilita
+(«rojo» no lleva a «dog»). Se descartó.
 
 ### Voz
 
@@ -973,7 +1025,7 @@ Módulos que trae Soma en `lib/`:
 | `persona` | quién es la IA y cómo suena: `ser`, `persona` (ver «Configurar la voz y la persona») |
 | `herramientas` | lista blanca de programas: `herramienta`, `usar` (ver «Procesos y herramientas») |
 | `episodica` | quién dijo qué y cuándo: `con_quien`, `interlocutor`, `recuerdos`, `quien_dijo`, `cuando` (ver «Fuente y fecha») |
-| `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `apuntar`/`leer_apunte`, `limpiar`, `FIN`, `responder` (la respuesta comprobada), y para planes `PASO`, `pasos` y `conoce` (ver «Un diálogo que aprende» y «El asistente») |
+| `aprende` | la red que aprende a responder de las correcciones: `secuencia_de`, `entradas_de`, `activar`, `leer_respuesta`, `ensenar`, `dormir` (consolidar), `apuntar`/`leer_apunte`, `limpiar`, `FIN`, `responder` (la respuesta comprobada), y para planes `PASO`, `pasos` y `conoce` (ver «Un diálogo que aprende» y «El asistente») |
 
 ### El asistente
 
@@ -999,6 +1051,9 @@ me llamo Ada
 dime la hora
 son las 15:02                ← nunca se lo enseñaron así: lo deduce la red
 ```
+
+Como la demo del diálogo, aprende cada corrección al momento y consolida al decirle
+«duerme» o «adios» (ver «Aprender despierta y consolidar al dormir»).
 
 Acciones: `!hora`, `!fecha`, `!espacio` (herramientas), `!nombre` (de la persona), `!tu`
 (con quién habla) y `!hoy` (lo que esa persona le ha contado hoy). Para añadir una,
