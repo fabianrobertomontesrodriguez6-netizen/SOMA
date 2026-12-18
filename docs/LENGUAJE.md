@@ -49,7 +49,7 @@ PulseAudio):
 ```sh
 make deb                                      # -> dist/soma_*_amd64.deb
 sudo apt install ./dist/soma_*_amd64.deb
-soma --version                                # -> soma 0.2.0 (la de VERSION)
+soma --version                                # -> soma 0.5.0 (la de VERSION)
 soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
 ```
 
@@ -1088,12 +1088,19 @@ fn fact(n) {
 fn escala(x, factor: decimal = 10) { retorna x * factor }
 
 imprimir(fact(6), escala(2), escala(2, 3))   # 720, 20 y 6
+imprimir(escala(factor = 3, x = 2))          # 6: argumentos por nombre
 ```
 
 - **Orden**: se pueden llamar antes de definirlas y llamarse entre sí. Solo se definen en el
   nivel superior, no dentro de otro bloque.
-- **Parámetros**: se pasan por posición. Los que tienen valor por defecto van al final, y
-  ese valor es una constante. Las anotaciones `entero`, `decimal`, `booleano`, `texto`,
+- **Parámetros**: se pasan por posición o **por nombre** (`escala(2, factor = 3)`). Los
+  que tienen valor por defecto van al final, y ese valor es una constante. Con nombre, los
+  argumentos van después de los posicionales, en cualquier orden, y se pueden saltar los
+  que tienen valor por defecto (`f(1, c = 5)` deja `b` con el suyo). Un nombre que no es
+  parámetro, uno repetido o un parámetro sin valor ni defecto es un error al compilar.
+  Los valores se calculan en el orden de los parámetros, no en el escrito (importa solo si
+  un argumento tiene efectos, como `leer_texto()`). Las funciones del lenguaje
+  (`longitud`, `conectar`…) solo admiten argumentos por posición. Las anotaciones `entero`, `decimal`, `booleano`, `texto`,
   `lista` y `diccionario` se admiten como documentación; no se comprueban.
 - **Variables**: asignar dentro de una función, con o sin `var`, crea una variable local de
   esa llamada. Las globales se pueden leer pero no modificar: devuelve el valor con
@@ -1337,7 +1344,8 @@ Declaradas y verificadas en el repo:
 - El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
 - Cuerpo: no hay `nulo` ni acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
-  funciones no admiten argumentos por nombre ni reasignan globales. `import` no admite
+  funciones no reasignan globales, y las del lenguaje solo admiten argumentos por
+  posición. `import` no admite
   `como alias`, y un módulo no tiene espacio de nombres propio.
 - El asistente entiende lo que se le ha enseñado y lo que comparte palabras o sinónimos con
   eso; con pocas lecciones contesta lo único que sabe a cualquier frase. Planifica pasos

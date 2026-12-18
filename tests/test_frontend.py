@@ -815,6 +815,24 @@ fn vacio(x) { si x { retorna } retorna 5 }
 imprimir(resta(10, 4), resta(10), nada(), vacio(1), vacio(0))
 imprimir(resta(resta(9, 2), resta(3)) * 2)""", [6, 9, 0, 0, 5, 10])
 
+    def test_named_arguments(self):
+        self.assertPrints("""
+fn f(a, b = 2, c = 3) { retorna a * 100 + b * 10 + c }
+c = 7
+fn g() { retorna f(1, c = 9) + c }
+imprimir(f(1), f(1, c = 5), f(c = 4, a = 2), f(1, 8, c = 0), g())""",
+                          [123, 125, 224, 180, 136])
+        for call, message in [
+                ("f(b = 1)", "falta el argumento a"),
+                ("f(1, a = 2)", "argumento repetido: a"),
+                ("f(1, d = 2)", "no tiene el parametro d"),
+                ("f(b = 1, 2)", "no puede ir despues de uno con nombre"),
+                ("f(1, 2, 3, c = 4)", "argumento repetido: c"),
+                ("longitud(x = [])", "no admite argumentos por nombre")]:
+            self.assertRejected(
+                "fn f(a, b = 2, c = 3) { retorna a }\nimprimir(" + call + ")",
+                message)
+
     def test_declaration_order_does_not_matter(self):
         self.assertPrints("""
 imprimir(doble(4))

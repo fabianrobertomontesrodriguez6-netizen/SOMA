@@ -4,38 +4,63 @@
 
 # Soma
 
-**Lenguaje para simulación neuronal biofísica que compila a C.**
+**Un lenguaje para construir IAs con neuronas de verdad, que aprenden de cada
+conversación en lugar de entrenarse antes.**
 
 **Repo:** https://github.com/fabianrobertomontesrodriguez6-netizen/SOMA ·
 **Demo (video ~1:48):** [`assets/demo.mp4`](assets/demo.mp4) ·
 **Paper (borrador PDF):** [`paper_soma.pdf`](paper_soma.pdf)
 
-Soma v0.2 trata con células excitables que se comunican mediante sinapsis con
-dinámica química, retardo y plasticidad. El frontend del lenguaje está en
-Python y el runtime en C11. Un programa `.soma` se puede ejecutar por dos vías:
+Soma no es un asistente: es el lenguaje con el que se escribe uno. Un programa
+`.soma` declara neuronas y sinapsis con dinámica biofísica (LIF, Izhikevich,
+AdEx, Hodgkin-Huxley; sinapsis químicas, NMDA, GABA, STDP…) y un **cuerpo** que
+las usa: variables, funciones, textos, listas y diccionarios, memoria persistente
+en SQLite que se recupera por relevancia, aprendizaje por recompensa (R-STDP),
+crecimiento de la red, voz (escuchar y hablar), persona, herramientas del sistema
+y módulos. Sin modelos preentrenados ni nada externo para entender: lo que el
+programa sabe lo aprende su red de las correcciones, en una CPU normal, y lo
+recuerda entre sesiones.
 
-- **`soma run`**: genera C, lo compila y lo ejecuta. Es la más rápida para simular.
+Ejemplo: [`examples/asistente.soma`](examples/asistente.soma) es un asistente
+escrito en Soma que empieza sin saber nada. Le enseñas con `no: respuesta`, deduce
+frases y combinaciones que no le enseñaste, aprende planes de varios pasos (`no: A
+; B ; C`), arma el plan para una meta nueva comprobando cada paso con lo aprendido
+y para si un paso sale mal. Su red está en la biblioteca
+[`lib/aprende.soma`](lib/aprende.soma), también escrita en Soma.
+
+```sh
+soma vmrun examples/asistente.soma asistente.db
+```
+
+El frontend del lenguaje está en Python (sin dependencias) y el runtime en C11. Un
+programa se ejecuta por dos vías:
+
+- **`soma run`**: genera C, lo compila y lo ejecuta. La más rápida para simular redes.
 - **`soma vmrun`**: lo compila a bytecode de una VM con memoria persistente en
-  SQLite. Es la única que admite sentencias de cuerpo (recuerdos, sesiones, scripts).
+  SQLite. Es la única que admite el cuerpo (memoria, aprendizaje, voz…).
 
-El plan completo y las notas de diseño están en
-[`NOTAS_COMPLETAS.md`](NOTAS_COMPLETAS.md). La guía de uso del lenguaje
-(sintaxis, modelos, sinapsis, redes, cuerpo, CLI y VM, con ejemplos) está en
-[`docs/LENGUAJE.md`](docs/LENGUAJE.md). Cómo funciona la VM por dentro, de
-principio a fin y pensado para quien vaya a continuar el proyecto, está en
-[`SOMA_VM_explicada.md`](https://github.com/fabianrobertomontesrodriguez6-netizen/INFORMES-DOCUMENTACION/blob/documentacion-soma/SOMA/SOMA_VM_explicada.md)
-(repo de documentación).
+La guía del lenguaje (sintaxis, modelos, redes, cuerpo, aprendizaje, voz, CLI y VM,
+con ejemplos ejecutables) está en [`docs/LENGUAJE.md`](docs/LENGUAJE.md). Cómo
+funciona la VM por dentro, pensado para quien vaya a continuar el proyecto, en
+[`SOMA_VM_explicada.md`](https://github.com/fabianrobertomontesrodriguez6-netizen/INFORMES-DOCUMENTACION/blob/documentacion-soma/SOMA/SOMA_VM_explicada.md);
+los informes de cada etapa, en el mismo repo de documentación. El plan original
+y las notas de diseño están en [`NOTAS_COMPLETAS.md`](NOTAS_COMPLETAS.md).
 
 ## Estado actual
 
-| Fase | Entregable | Estado |
-|---|---|---|
-| **Fase 0** | Estructura del proyecto + "Soma alive" | ✅ |
-| **Fase 1** | Neurona LIF e Izhikevich en C, tests y `run.csv` | ✅ |
-| **Fase 2** | Sinapsis con retardo + AMPA (doble exponencial) | ✅ |
-| **Fase 3** | Lexer + parser + AST + codegen C (`.soma` end-to-end, `soma run`) | ✅ |
-| **Fase 4** | Redes, STDP, `launch`, benchmarks (`make bench`) | ✅ |
-| **Fase 5** | v0.1 pública: docs, ejemplos, paper, demo | ✅ repo público, paper PDF y video demo; falta envío a workshop |
+La versión está en [`VERSION`](VERSION). Hecho y probado (`make test`, también con
+ASan/UBSan, en cada subida):
+
+| Parte | Qué hay |
+|---|---|
+| Simulación | 5 modelos de neurona, sinapsis químicas/eléctricas/NMDA/GABA, STDP pairwise/triplet/BCM, homeostasis, poda, 5 topologías; validada con Brian2 y NEURON |
+| Cuerpo | variables, `si`/`mientras`/`para`, `fn` con argumentos por defecto y por nombre, textos, listas, diccionarios, `import` |
+| Memoria | recuerdos en SQLite con búsqueda por palabras, sinónimos y vectores (sqlite-vec), memoria episódica (quién dijo qué y cuándo), snapshots de la red |
+| Aprendizaje | recompensa (R-STDP), crecer y podar en caliente, aprender casos nuevos sin olvidar los anteriores |
+| Interfaz | voz dentro del runtime (whisper.cpp y espeak-ng), persona, herramientas con permisos |
+| Programas | diálogo que aprende y generaliza, planes buscados y comprobados (`lib/aprende.soma`, `examples/`) |
+
+Lo que falta está en la guía, §15 («Limitaciones actuales»).
 
 ## Instalar (Ubuntu/Debian)
 
@@ -45,6 +70,8 @@ sudo apt install ./dist/soma_*_amd64.deb  # instala soma y soma_sim con sus depe
 soma --help
 ```
 
+O descarga el `.deb` de la página de *Releases*.
+
 Detalles en `docs/LENGUAJE.md`, §1.
 
 ## Requisitos (para compilar desde el repo)
@@ -53,6 +80,8 @@ Detalles en `docs/LENGUAJE.md`, §1.
 - Python 3 (el frontend no necesita paquetes adicionales)
 - La librería runtime de SQLite 3 (`libsqlite3.so.0`; no hace falta el paquete `-dev`)
 - `bash` y `awk` (para los tests de CLI)
+- Para la voz: `g++`, `cmake`, `libpulse-dev` y `libespeak-ng1`, más
+  `git submodule update --init` y `make modelos` (ver la guía, §1)
 
 ## Uso rápido
 
@@ -145,12 +174,16 @@ src/
     neuron.h/c     LIF, Izhikevich, AdEx, Hodgkin-Huxley y Multi2 (API y ecuaciones)
     synapse.h/c    Sinapsis (basic, química) y reglas de plasticidad
     sim.h/c        Simulación (neurona, par, red E/I con topologías/plasticidad) y salida CSV/eventos
-    vm.h/c         VM de pila + memoria SQLite (5 modelos, §4.7 completo: colecciones/control/nativos, triplet/BCM/homeostasis/poda, replay muestreado, record)
-    main.c         CLI soma_sim (lif/izh/adex/hh/multi/two/network/vm/script-*)
+    vm.h/c         VM de pila + memoria SQLite (cuerpo, colecciones, aprendizaje, sesiones, scripts, snapshots)
+    lexicon.h/c    Lemas y sinónimos del español (para recordar por relación)
+    voz.h/c        Escuchar (whisper.cpp) y hablar (espeak-ng) dentro del runtime
+    main.c         CLI soma_sim (lif/izh/adex/hh/multi/two/network/vm/script-*/escuchar/decir/grabar)
   soma/            Frontend del lenguaje en Python (lexer, parser, codegen C y VM)
 assets/            Logo de Soma (logo.webp original, logo.png 512px)
 benchmarks/        Rendimiento (red, NumPy/PyTorch) y validación (Brian2, NEURON)
-examples/          Programas .soma y demos VM
+examples/          Programas .soma y demos VM (asistente.soma: todo junto)
+lib/               Bibliotecas escritas en Soma (aprende.soma: la red que aprende a responder)
+third_party/       whisper.cpp (submódulo, para la voz)
 extensions/        vec0.so (sqlite-vec, Linux x86_64): índice vectorial opcional
 docs/              LENGUAJE.md: guía de uso del lenguaje (viva)
 tests/

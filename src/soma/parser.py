@@ -958,11 +958,16 @@ class Parser:
         if name in self.RESERVED and name not in self.FUNCTIONS:
             raise SyntaxError(f"se esperaba una expresion, recibido {name}",
                               tok.line, tok.column)
-        args = self._parse_args()
+        args, named = self._parse_args(named_ok=True)
         if name not in self.FUNCTIONS:
             call = Expr("llamada", args, name=name, user=True, pos=at)
-            self._user_calls.append((call, tok))
+            self._user_calls.append((call, tok, named))
             return call
+        if named:
+            ntok = named[0][2]
+            raise SyntaxError(
+                f"{name} no admite argumentos por nombre (solo las fn)",
+                ntok.line, ntok.column)
         expected = self.FUNCTIONS[name]
         low, high = (expected if isinstance(expected, tuple)
                      else (expected, expected))
@@ -973,16 +978,32 @@ class Parser:
                 tok.line, tok.column)
         return Expr("llamada", args, name=name, pos=at)
 
-    def _parse_args(self):
+    def _parse_args(self, named_ok=False):
+        """Argumentos entre parentesis. Con `named_ok` admite tambien
+        `nombre = valor` despues de los posicionales y devuelve
+        (posicionales, [(nombre, valor, token)])."""
         self._expect("LPAREN", "se esperaba '('")
-        args = []
+        args, named = [], []
         if self._peek() is not None and self._peek().type != "RPAREN":
-            args.append(self._parse_expr())
-            while self._peek() is not None and self._peek().type == "COMMA":
+            while True:
+                tok, nxt = self._peek(), self._peek_at(1)
+                if (named_ok and tok is not None and tok.type == "IDENT"
+                        and nxt is not None and nxt.type == "EQ"):
+                    self._consume("IDENT")
+                    self._consume("EQ")
+                    named.append((tok.value, self._parse_expr(), tok))
+                elif named:
+                    raise SyntaxError(
+                        "un argumento sin nombre no puede ir despues de uno "
+                        "con nombre", tok.line if tok else 0,
+                        tok.column if tok else 0)
+                else:
+                    args.append(self._parse_expr())
+                if self._peek() is None or self._peek().type != "COMMA":
+                    break
                 self._consume("COMMA")
-                args.append(self._parse_expr())
         self._expect("RPAREN", "se esperaba ')'")
-        return args
+        return (args, named) if named_ok else args
 
     def _parse_variable_name(self):
         tok = self._peek()
@@ -1120,15 +1141,18 @@ class Parser:
     def _local_names(self, pos):
         """Nombres asignados en el cuerpo que empieza en `pos`."""
         names = []
-        depth = 0
+        depth = parens = 0
         while True:
             tok = self.tokens[pos]
             depth += (tok.type == "LBRACE") - (tok.type == "RBRACE")
+            parens += (tok.type == "LPAREN") - (tok.type == "RPAREN")
             if depth == 0:
                 return names
             nxt = self.tokens[pos + 1]
             if tok.type == "IDENT" and tok.value == "para":
                 candidate = nxt
+            elif parens > 0:    # `f(x = 1)`: argumento por nombre, no local
+                candidate = None
             else:
                 candidate = tok if nxt.type == "EQ" else None
             if (candidate is not None and candidate.type == "IDENT"
@@ -1154,11 +1178,14 @@ class Parser:
                 where.line, where.column)
 
     def _resolve_user_calls(self):
-        for call, tok in self._user_calls:
+        for call, tok, named in self._user_calls:
             function = self._functions.get(call.name)
             if function is None:
                 raise SyntaxError(f"funcion desconocida: {call.name}",
                                   tok.line, tok.column)
+            if named:
+                self._place_named_args(call, function, named, tok)
+                continue
             total = len(function.params)
             required = function.defaults.count(None)
             if not required <= len(call.args) <= total:
@@ -1168,6 +1195,34 @@ class Parser:
                     f"{call.name} espera {expected} argumento(s), "
                     f"recibido {len(call.args)}", tok.line, tok.column)
             call.args.extend(function.defaults[len(call.args):])
+
+    def _place_named_args(self, call, function, named, tok):
+        """`f(1, b = 2)`: cada argumento con nombre va al hueco de su
+        parametro; los que falten toman su valor por defecto. Los valores se
+        calculan en el orden de los parametros, no en el escrito."""
+        params = function.params
+        if len(call.args) > len(params):
+            raise SyntaxError(
+                f"{call.name} espera como mucho {len(params)} argumento(s), "
+                f"recibido {len(call.args)}", tok.line, tok.column)
+        final = list(call.args) + [None] * (len(params) - len(call.args))
+        for name, value, ntok in named:
+            if name not in params:
+                raise SyntaxError(f"{call.name} no tiene el parametro {name}",
+                                  ntok.line, ntok.column)
+            k = params.index(name)
+            if final[k] is not None:
+                raise SyntaxError(f"argumento repetido: {name}",
+                                  ntok.line, ntok.column)
+            final[k] = value
+        for k, value in enumerate(final):
+            if value is None:
+                if function.defaults[k] is None:
+                    raise SyntaxError(
+                        f"{call.name}: falta el argumento {params[k]}",
+                        tok.line, tok.column)
+                final[k] = function.defaults[k]
+        call.args[:] = final
 
     def _parse_return(self, tok):
         if self._locals is None:
