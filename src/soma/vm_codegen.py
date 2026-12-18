@@ -324,7 +324,8 @@ _NATIVES = {"sin": 0, "cos": 1, "sqrt": 2, "exp": 3, "log": 4, "abs": 5,
             "aprender_caso": 41, "parecido": 42,
             "escuchar": 43, "decir": 44, "configurar_voz": 45,
             "fuente": 46, "recuerdos_de": 47, "fuente_de": 48,
-            "fecha_de": 49, "fecha_local": 50, "proceso": 51}
+            "fecha_de": 49, "fecha_local": 50, "proceso": 51,
+            "a_json": 52, "de_json": 53}
 _ITERABLE = 23  # nativa: la lista que recorre `para x en coleccion`
 # Elementos de un literal que pasan por la pila (256 huecos); los demas se
 # anaden uno a uno a la coleccion ya creada.

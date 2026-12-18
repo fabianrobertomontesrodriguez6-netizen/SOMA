@@ -10,6 +10,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import json
 import tempfile
 import unittest
 import unittest.mock
@@ -1622,6 +1623,40 @@ imprimir([nulo] == [nulo], [nulo] == [0])
             with self.subTest(body=body):
                 self.assertFails(body, message)
         self.assertRejected("nulo = 3", "nulo")
+
+
+class TestJson(TestTextBase):
+    """a_json / de_json: listas y diccionarios como texto (y en la memoria)."""
+
+    def test_round_trip_and_memory(self):
+        self.assertOutput(r"""
+x = {"nombre": "Ada", "pi": 3.141592653589793, "gustos": ["té", "a\nb"], "nada": nulo, 7: "siete", "sub": {"a": [1, [2, {}]]}}
+j = a_json(x)
+imprimir(j)
+z = de_json(j)
+imprimir(z["pi"] == x["pi"], z["7"], z["sub"]["a"][1][0], z["nada"] == nulo, z["gustos"] == x["gustos"])
+imprimir(de_json(" [1, -2.5e3, true, false, null, \"\\u00e9\\ud83d\\ude00\"] "))
+recordar "ficha " + a_json({"k": [1, 2]})
+imprimir(de_json(trozo(recuperar_texto("ficha "), 6))["k"])
+""", ['{"nombre": "Ada", "pi": 3.141592653589793, "gustos": ["té", "a\\nb"], '
+      '"nada": null, "7": "siete", "sub": {"a": [1, [2, {}]]}}',
+      "1", "siete", "2", "1", "1", '[1, -2500, 1, 0, nulo, "é😀"]', "[1, 2]"],
+            db=True)
+        # El JSON que escribe lo lee Python tal cual.
+        r = self.run_body('imprimir(a_json({"a": [1.5, nulo, "x\ty"]}))')
+        self.assertEqual(json.loads(r.stdout), {"a": [1.5, None, "x\ty"]})
+
+    def test_errors(self):
+        for body, message in {
+            'x = de_json("[1, 2")': "se esperaba ',' o ']' en la posicion 5",
+            'x = de_json("{1: 2}")': "se esperaba una clave",
+            'x = de_json("[1] x")': "sobra texto",
+            'x = de_json("[tru]")': "valor no valido",
+            "x = de_json(3)": "se esperaba un texto",
+            "l = [1]\nagregar(l, l)\nx = a_json(l)": "se contienen a si mismas",
+        }.items():
+            with self.subTest(body=body):
+                self.assertFails(body, message)
 
 
 class TestCollections(TestTextBase):

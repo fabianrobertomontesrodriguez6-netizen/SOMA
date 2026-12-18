@@ -6720,6 +6720,310 @@ static int vm_native_memory_source(Vm *vm, long fn, long argc)
     return rc;
 }
 
+/* --- JSON: listas y diccionarios como texto ---------------------------
+ * a_json(valor) (nativa 52) y de_json(texto) (nativa 53). La memoria guarda
+ * textos; con esto guarda tambien listas y diccionarios (recordar
+ * a_json(x)) y los recupera (de_json(recuperar_texto(...))).
+ *   numeros <-> numeros (sin perder precision), textos <-> textos,
+ *   listas <-> arrays, diccionarios <-> objetos, nulo <-> null;
+ *   true/false -> 1/0. Las claves numericas se escriben como texto (JSON
+ *   solo tiene claves de texto), igual que en Python: al leer son textos.
+ * Un numero infinito o NaN, o una coleccion que se contiene a si misma, es
+ * un error. */
+
+static void vm_json_text(VmBuffer *b, const char *p, size_t len)
+{
+    vm_buffer_add(b, "\"", 1);
+    for (size_t i = 0; i < len && !b->failed; ++i) {
+        unsigned char c = (unsigned char)p[i];
+        switch (c) {
+        case '"': vm_buffer_add(b, "\\\"", 2); break;
+        case '\\': vm_buffer_add(b, "\\\\", 2); break;
+        case '\n': vm_buffer_add(b, "\\n", 2); break;
+        case '\t': vm_buffer_add(b, "\\t", 2); break;
+        case '\r': vm_buffer_add(b, "\\r", 2); break;
+        default:
+            if (c < 0x20) {
+                char esc[8];
+                snprintf(esc, sizeof(esc), "\\u%04x", c);
+                vm_buffer_add(b, esc, 6);
+            } else {
+                vm_buffer_add(b, p + i, 1);
+            }
+        }
+    }
+    vm_buffer_add(b, "\"", 1);
+}
+
+/* 0 bien; -1 con el error puesto. */
+static int vm_json_write(Vm *vm, VmBuffer *b, double value, int depth)
+{
+    const VmText *text = vm_text_of(vm, value);
+    const VmCollection *coll = vm_collection_of(vm, value);
+    if (text != NULL) {
+        vm_json_text(b, text->data, text->len);
+        return 0;
+    }
+    if (vm_is_null(value)) {
+        vm_buffer_add(b, "null", 4);
+        return 0;
+    }
+    if (coll == NULL) {
+        if (!isfinite(value)) {
+            return vm_fail(vm, "a_json: un numero infinito o NaN no cabe en JSON");
+        }
+        char num[64];
+        if (value == floor(value) && fabs(value) < 1e15) {
+            snprintf(num, sizeof(num), "%.0f", value + 0.0);
+        } else {
+            /* el texto mas corto que vuelve al mismo numero */
+            for (int prec = 15; prec <= 17; ++prec) {
+                snprintf(num, sizeof(num), "%.*g", prec, value);
+                if (strtod(num, NULL) == value) break;
+            }
+        }
+        vm_buffer_add(b, num, strlen(num));
+        return 0;
+    }
+    if (depth >= VM_MAX_NESTING) {
+        return vm_fail(vm, "a_json: listas demasiado anidadas (o que se "
+                           "contienen a si mismas)");
+    }
+    vm_buffer_add(b, coll->is_dict ? "{" : "[", 1);
+    for (size_t i = 0; i < coll->len && !b->failed; ++i) {
+        if (i > 0) vm_buffer_add(b, ", ", 2);
+        if (coll->is_dict) {
+            const VmText *k = vm_text_of(vm, coll->keys[i]);
+            if (k != NULL) {
+                vm_json_text(b, k->data, k->len);
+            } else {
+                char num[64];
+                vm_format_number(coll->keys[i], num);
+                vm_json_text(b, num, strlen(num));
+            }
+            vm_buffer_add(b, ": ", 2);
+        }
+        if (vm_json_write(vm, b, coll->vals[i], depth + 1) != 0) return -1;
+    }
+    vm_buffer_add(b, coll->is_dict ? "}" : "]", 1);
+    return 0;
+}
+
+typedef struct {
+    const char *start;
+    const char *p;
+} VmJsonIn;
+
+static int vm_json_fail(Vm *vm, const VmJsonIn *in, const char *what)
+{
+    snprintf(vm->error, sizeof(vm->error),
+             "de_json: %s en la posicion %ld", what,
+             (long)(in->p - in->start));
+    return -1;
+}
+
+static void vm_json_space(VmJsonIn *in)
+{
+    while (*in->p == ' ' || *in->p == '\t' || *in->p == '\n' ||
+           *in->p == '\r') {
+        in->p++;
+    }
+}
+
+/* Un codigo de \uXXXX en UTF-8. */
+static size_t vm_utf8(unsigned long cp, char out[4])
+{
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static int vm_json_hex4(const char *p, unsigned long *out)
+{
+    unsigned long v = 0;
+    for (int i = 0; i < 4; ++i) {
+        char c = p[i];
+        int d = (c >= '0' && c <= '9') ? c - '0'
+              : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+              : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+        if (d < 0) return -1;
+        v = v * 16 + (unsigned long)d;
+    }
+    *out = v;
+    return 0;
+}
+
+/* Lee un texto JSON (in->p en la comilla) y deja en *out un texto de la VM. */
+static int vm_json_read_text(Vm *vm, VmJsonIn *in, double *out)
+{
+    VmBuffer b = {NULL, 0, 0, 0};
+    in->p++;
+    while (*in->p != '"') {
+        if (*in->p == '\0' || (unsigned char)*in->p < 0x20) {
+            free(b.data);
+            return vm_json_fail(vm, in, "texto sin cerrar");
+        }
+        if (*in->p != '\\') {
+            vm_buffer_add(&b, in->p++, 1);
+            continue;
+        }
+        in->p++;
+        char c = *in->p++;
+        const char *simple = NULL;
+        switch (c) {
+        case '"': simple = "\""; break;
+        case '\\': simple = "\\"; break;
+        case '/': simple = "/"; break;
+        case 'n': simple = "\n"; break;
+        case 't': simple = "\t"; break;
+        case 'r': simple = "\r"; break;
+        case 'b': simple = "\b"; break;
+        case 'f': simple = "\f"; break;
+        case 'u': {
+            unsigned long cp, lo;
+            if (vm_json_hex4(in->p, &cp) != 0) {
+                free(b.data);
+                return vm_json_fail(vm, in, "\\u no valido");
+            }
+            in->p += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF && in->p[0] == '\\' &&
+                in->p[1] == 'u' && vm_json_hex4(in->p + 2, &lo) == 0 &&
+                lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                in->p += 6;
+            }
+            if (cp == 0) {
+                free(b.data);
+                return vm_json_fail(vm, in, "un texto no puede tener \\u0000");
+            }
+            char enc[4];
+            vm_buffer_add(&b, enc, vm_utf8(cp, enc));
+            break;
+        }
+        default:
+            free(b.data);
+            return vm_json_fail(vm, in, "escape no valido");
+        }
+        if (simple != NULL) vm_buffer_add(&b, simple, 1);
+    }
+    in->p++;
+    if (b.failed) {
+        free(b.data);
+        return vm_fail(vm, "de_json: texto demasiado largo");
+    }
+    if (b.data == NULL) return vm_new_text(vm, "", 0, out);
+    int rc = vm_new_text(vm, b.data, b.len, out);
+    free(b.data);
+    return rc;
+}
+
+static int vm_json_read(Vm *vm, VmJsonIn *in, double *out, int depth)
+{
+    vm_json_space(in);
+    char c = *in->p;
+    if (depth >= VM_MAX_NESTING) {
+        return vm_json_fail(vm, in, "demasiado anidado");
+    }
+    if (c == '"') return vm_json_read_text(vm, in, out);
+    if (c == '[' || c == '{') {
+        int is_dict = (c == '{');
+        in->p++;
+        VmCollection *coll = vm_new_collection(vm, is_dict, 0, out);
+        if (coll == NULL) return -1;
+        vm_json_space(in);
+        if (*in->p == (is_dict ? '}' : ']')) {
+            in->p++;
+            return 0;
+        }
+        for (;;) {
+            double key = 0.0, value;
+            if (is_dict) {
+                vm_json_space(in);
+                if (*in->p != '"') return vm_json_fail(vm, in, "se esperaba una clave");
+                if (vm_json_read_text(vm, in, &key) != 0) return -1;
+                vm_json_space(in);
+                if (*in->p != ':') return vm_json_fail(vm, in, "se esperaba ':'");
+                in->p++;
+            }
+            if (vm_json_read(vm, in, &value, depth + 1) != 0) return -1;
+            if (is_dict ? vm_dict_set(vm, coll, key, value) != 0
+                        : vm_list_append(vm, coll, value) != 0) {
+                return -1;
+            }
+            vm_json_space(in);
+            if (*in->p == ',') {
+                in->p++;
+                continue;
+            }
+            if (*in->p == (is_dict ? '}' : ']')) {
+                in->p++;
+                return 0;
+            }
+            return vm_json_fail(vm, in, is_dict ? "se esperaba ',' o '}'"
+                                                : "se esperaba ',' o ']'");
+        }
+    }
+    if (strncmp(in->p, "true", 4) == 0) { in->p += 4; *out = 1.0; return 0; }
+    if (strncmp(in->p, "false", 5) == 0) { in->p += 5; *out = 0.0; return 0; }
+    if (strncmp(in->p, "null", 4) == 0) { in->p += 4; *out = vm_null(); return 0; }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        char *end;
+        double v = strtod(in->p, &end);
+        if (end == in->p || !isfinite(v)) {
+            return vm_json_fail(vm, in, "numero no valido");
+        }
+        in->p = end;
+        *out = v;
+        return 0;
+    }
+    return vm_json_fail(vm, in, "valor no valido");
+}
+
+static int vm_native_json(Vm *vm, long fn, long argc)
+{
+    if (argc != 1) {
+        return vm_fail(vm, fn == 52 ? "a_json necesita un valor"
+                                    : "de_json necesita un texto");
+    }
+    if (fn == 52) {
+        double value;
+        if (vm_pop_value(vm, &value) != 0) return -1;
+        VmBuffer b = {NULL, 0, 0, 0};
+        if (vm_json_write(vm, &b, value, 0) != 0) {
+            free(b.data);
+            return -1;
+        }
+        if (b.failed) {
+            free(b.data);
+            return vm_fail(vm, "a_json: demasiado largo (maximo 1 MiB)");
+        }
+        if (b.data == NULL) return vm_push_text(vm, "", 0);
+        return vm_push_text_owned(vm, b.data, b.len);
+    }
+    const char *text;
+    if (vm_pop_text(vm, &text, NULL) != 0) return -1;
+    VmJsonIn in = {text, text};
+    double value;
+    if (vm_json_read(vm, &in, &value, 0) != 0) return -1;
+    vm_json_space(&in);
+    if (*in.p != '\0') return vm_json_fail(vm, &in, "sobra texto");
+    return vm_push_value(vm, value);
+}
+
 /* Pregunta por la terminal (/dev/tty, no la entrada estandar, que es del
  * programa) si se permite usar una herramienta. Sin terminal: no. */
 static int vm_tool_confirm(const char *nombre, const char *descripcion,
@@ -8234,6 +8538,10 @@ int vm_run(Vm *vm, const VmInstr *code, size_t len)
             }
             if (fn == 51) {
                 if (vm_native_tool(vm, argc) != 0) return -1;
+                break;
+            }
+            if (fn == 52 || fn == 53) {
+                if (vm_native_json(vm, fn, argc) != 0) return -1;
                 break;
             }
             if (fn >= 32 && fn <= 37) {

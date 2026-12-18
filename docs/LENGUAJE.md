@@ -643,6 +643,28 @@ imprimir(veces)                # {"el": 2, "gato": 1, "y": 1, "perro": 1}
 
 `examples/vm_listas_demo.soma` mide así la respuesta de una neurona a varias corrientes.
 
+
+#### Listas y diccionarios en la memoria: JSON
+
+La memoria guarda textos. `a_json(valor)` escribe cualquier valor como texto JSON y
+`de_json(texto)` lo vuelve a leer, así que una lista o un diccionario se recuerda y se
+recupera:
+
+```soma
+ficha = {"nombre": "Ana", "gustos": ["té", "música"], "edad": nulo}
+recordar "ficha Ana " + a_json(ficha)
+...
+f = de_json(trozo(recuperar_texto("ficha Ana "), 10))
+imprimir(f["gustos"][0])        # té
+```
+
+- Números (sin perder precisión), textos, listas, diccionarios y `nulo` (`null`) van y
+  vuelven iguales. Al leer, `true`/`false` son 1/0.
+- JSON solo tiene claves de texto: una clave numérica se escribe como texto y al leer es
+  un texto (`{7: "a"}` vuelve como `{"7": "a"}`), igual que en Python.
+- Es un error escribir un número infinito o una lista que se contiene a sí misma, y leer
+  un JSON mal formado (el error dice en qué posición).
+
 ### Conexiones y recompensa
 
 ```soma
@@ -1432,7 +1454,8 @@ Declaradas y verificadas en el repo:
 - El **REPL** no está implementado (`soma repl` lo dice y termina con error).
 - El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
-- Cuerpo: no hay acceso con punto (`x.campo`), y la memoria solo guarda textos. Las
+- Cuerpo: no hay acceso con punto (`x.campo`). La memoria guarda textos (listas y
+  diccionarios, con `a_json`/`de_json`). Las
   funciones no reasignan globales, y las del lenguaje solo admiten argumentos por
   posición. `import` no admite
   `como alias`, y un módulo no tiene espacio de nombres propio.

@@ -201,7 +201,9 @@ extern "C" {
  *                        fecha_de(texto), 50 fecha_local([dias]): ver
  *                        vm_native_memory_source;
  *                        51 proceso(cmd, args, permiso, tiempo
- *                        [, descripcion]): ver vm_native_tool)
+ *                        [, descripcion]): ver vm_native_tool;
+ *                        52 a_json(valor), 53 de_json(texto): ver
+ *                        vm_native_json)
  *   TRACE 0|1         -> activa/desactiva el volcado de traza por
  *                        stderr (pc, opcode, profundidad de pila)
  *   BREAK             -> detiene la ejecucion con exito (como HALT)

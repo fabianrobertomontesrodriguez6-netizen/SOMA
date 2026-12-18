@@ -129,7 +129,7 @@ class Parser:
         "aprender_caso": (4, 5), "parecido": (2, 2),
         "escuchar": (0, 1), "decir": (1, 2), "configurar_voz": (1, 3),
         "fuente": (0, 1), "recuerdos_de": 3, "fuente_de": 1, "fecha_de": 1,
-        "fecha_local": (0, 1), "proceso": (4, 5),
+        "fecha_local": (0, 1), "proceso": (4, 5), "a_json": 1, "de_json": 1,
         "recuperar": 1, "recuperar_texto": 1, "recuperar_similar": 1,
     }
 
