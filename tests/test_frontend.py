@@ -2561,6 +2561,28 @@ class TestLearningDialogue(unittest.TestCase):
         self.assertEqual(out[4:9], ["red cat", "red dog", "blue car",
                                     "red car", "Hasta luego."])
 
+    def test_old_notes_still_load_and_new_ones_are_json(self):
+        """lib/aprende: el apunte de antes (campos con tabuladores) se sigue
+        leyendo; el nuevo es «nombres\\t» + JSON y conserva lo mismo."""
+        prog = r"""neuron LIF { i_ext: 0pA }
+launch { dt 0.1 }
+import aprende
+viejo = "nombres	p=1=hola	r0=2=buenos	r1=3=dias	r2=4=.	l=1=buenos dias ."
+leer_apunte(viejo)
+imprimir(palabras["hola"], ranuras["1"]["dias"], lecciones["[1]"][1])
+nuevo = apuntar()
+imprimir(trozo(nuevo, 0, 8) == "nombres	", de_json(trozo(nuevo, 8)).version)
+imprimir(de_json(trozo(nuevo, 8)).lecciones)
+"""
+        with tempfile.TemporaryDirectory(prefix="soma_apu_") as tmp:
+            src = Path(tmp) / "a.soma"
+            src.write_text(prog, encoding="utf-8")
+            r, _ = run_soma_cli("vmrun", str(src))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "1", "3", '["buenos", "dias", "."]', "1", "2",
+            '[[[1], ["buenos", "dias", "."]]]'])
+
     def test_sleep_consolidates(self):
         """«duerme» repasa lo aprendido (dormir, lib/aprende) y deduce."""
         demo = str(EXAMPLES / "vm_dialogo_aprende_demo.soma")
@@ -3028,6 +3050,51 @@ imprimir(unir(leer_respuesta(activar(entradas_de(sec), [])), " "))
 """)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "buenos dias\n")
+
+
+class TestChatBasico(unittest.TestCase):
+    """Aprendizaje basico para que una red hable por chat: se le enseñan
+    unas frases de charla corrigiendola, duerme, conversa (tambien con una
+    frase que no se le enseño asi) y al dia siguiente lo recuerda.
+    Programa: examples/vm_dialogo_aprende_demo.soma (red en lib/aprende)."""
+
+    CHARLA = [("hola", "hola, ¿qué tal?"), ("como estas", "muy bien, gracias"),
+              ("como te llamas", "me llamo soma"), ("que haces", "aprendo de ti"),
+              ("que te gusta", "me gustan los spikes")]
+
+    def _chat(self, db, lines):
+        r = subprocess.run(
+            [sys.executable, "-m", "src.soma", "vmrun",
+             str(EXAMPLES / "vm_dialogo_aprende_demo.soma"), db],
+            input="\n".join(lines) + "\n", capture_output=True, text=True,
+            cwd=ROOT, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.splitlines()
+
+    def test_learns_to_chat_sleeps_and_remembers(self):
+        preguntas = [q for q, _ in self.CHARLA]
+        respuestas = [a for _, a in self.CHARLA]
+        with tempfile.TemporaryDirectory(prefix="soma_chat_") as tmp:
+            db = str(Path(tmp) / "chat.db")
+            ensenar = []
+            for q, a in self.CHARLA:
+                ensenar += [q, "no: " + a]
+            out = self._chat(db, ensenar + preguntas + ["duerme"] + preguntas
+                             + ["hola soma", "adios"])
+            # Antes de enseñarle no sabe que decir.
+            self.assertTrue(out[1].startswith("No se que decir"))
+            # Despierta ya contesta bien lo que le enseñaron.
+            despierta = out[11:16]
+            self.assertEqual(despierta, respuestas)
+            self.assertRegex(out[16], r"^Zzz: \d+ repasos")
+            # Tras dormir, todo; y deduce una frase que no le enseñaron asi.
+            self.assertEqual(out[17:22], respuestas)
+            self.assertEqual(out[22], "hola, ¿qué tal?")
+            self.assertEqual(out[-1], "Hasta luego.")
+            # Otro dia, con la misma base de datos: lo recuerda.
+            out = self._chat(db, preguntas + ["adios"])
+            self.assertEqual(out[0], "Sigo donde lo dejamos: 9 palabras.")
+            self.assertEqual(out[2:7], respuestas)
 
 
 class TestAssistant(unittest.TestCase):

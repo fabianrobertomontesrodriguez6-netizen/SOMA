@@ -49,7 +49,7 @@ PulseAudio):
 ```sh
 make deb                                      # -> dist/soma_*_amd64.deb
 sudo apt install ./dist/soma_*_amd64.deb
-soma --version                                # -> soma 0.8.0 (la de VERSION)
+soma --version                                # -> soma 0.9.0 (la de VERSION)
 soma vmrun /usr/lib/soma/examples/vm_dialogo_demo.soma memoria.db
 ```
 
@@ -893,7 +893,28 @@ cerebro, `lib/aprende.soma` reparte el trabajo:
   el aprendizaje dejó inertes (peso < `PODA`, 0.02; si vuelve a hacer falta una, se
   recrea). Devuelve `[vueltas, conexiones podadas]`.
 
+- **Lo que se usa va primero.** Cada vez que se le pregunta una frase enseñada, cuenta un
+  uso. Al dormir repasa primero lo pendiente y luego de lo más usado a lo menos; después
+  los usos se quedan en la mitad (cuenta lo usado últimamente). Con `MAS_POR_USO` > 0,
+  una lección usada se practica además hasta saberla con más margen (`HOLGURA` + un
+  spike por uso, como mucho `MAS_POR_USO` más). Viene a 0 porque, medido (24 frases, 6
+  preguntadas a menudo, 24 más de interferencia y dos noches; 8 semillas), no se vio
+  beneficio propio de lo usado (con tope 4: usadas 90 % frente a 92 % sin margen extra;
+  con tope 10: 94 % y las no usadas 97 %, frente a 94 %) y el sueño se alargaba (16
+  frases: 4 → 7 s). Para comprobarlo de verdad haría falta un experimento de muchas
+  noches.
+
 La demo y el asistente duermen al decirles «duerme» y siempre antes de guardar («adios»).
+Lo aprendido se guarda en el snapshot de la red (`guardar`) y en un apunte de texto
+(`apuntar()`: «nombres» + tabulador + un JSON con palabras, posiciones, lecciones y
+usos); los apuntes del formato anterior se siguen leyendo.
+
+**Test de chat básico** (`TestChatBasico` en `tests/test_frontend.py`): se le enseñan
+cinco frases de charla («hola» → «hola, ¿qué tal?», «como te llamas» → «me llamo
+soma»…), contesta bien despierta y tras dormir, deduce «hola soma» → «hola, ¿qué tal?»,
+y en otra sesión con la misma base de datos lo recuerda todo. Límite visto: con palabras
+de más que también salen en otras lecciones se equivoca («dime que haces» → «me llamo
+soma»), porque cuenta palabras y posiciones, no qué palabra es la importante.
 
 ```
 perro rojo  ->  no: red dog

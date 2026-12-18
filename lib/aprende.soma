@@ -37,6 +37,7 @@ lecciones = {}              # lo enseñado: [entradas, respuesta, palabras en or
 con_orden = {}              # conjuntos de palabras cuyo orden cambia la respuesta
 esperado = {}
 pendientes = {}             # lecciones aprendidas despierta, sin consolidar
+usos = {}                   # cuantas veces se ha preguntado cada leccion
 HOLGURA = 6
 ESFUERZO = 40               # practicas como mucho al aprender, despierta                 # spikes de ventaja con los que da algo por sabido
 FIN = "."                   # marca el final de la respuesta
@@ -61,27 +62,46 @@ fn lugares(respuesta) {
 
 # --- Memoria: la red va en el snapshot y los nombres, en un recuerdo ------
 
-fn numeros(lista) {
-    textos = []
-    para n en lista { agregar(textos, texto(n)) }
-    retorna unir(textos, " ")
-}
-
+# El apunte: «nombres» + tabulador + un JSON con lo que la red necesita para
+# seguir otro dia (la red en si va en el snapshot: guardar/cargar). Empieza
+# por «nombres\t» para encontrarlo con recuperar_texto("nombres\t").
 fn apuntar() {
-    partes = ["nombres"]
-    para p en palabras { agregar(partes, "p=" + texto(palabras[p]) + "=" + p) }
-    para clave en ranuras {
-        r = ranuras[clave]
-        para p en r { agregar(partes, "r" + clave + "=" + texto(r[p]) + "=" + p) }
-    }
-    para c en con_orden { agregar(partes, "o=" + numeros(con_orden[c]) + "=") }
-    para c en lecciones {
-        agregar(partes, "l=" + numeros(lecciones[c][2]) + "=" + unir(lecciones[c][1], " "))
-    }
-    retorna unir(partes, "\t")
+    lista_lecciones = []
+    para c en lecciones { agregar(lista_lecciones, [lecciones[c][2], lecciones[c][1]]) }
+    lista_orden = []
+    para c en con_orden { agregar(lista_orden, con_orden[c]) }
+    retorna "nombres\t" + a_json({"version": 2, "palabras": palabras,
+        "ranuras": ranuras, "con_orden": lista_orden,
+        "lecciones": lista_lecciones, "usos": usos})
 }
 
 fn leer_apunte(apunte) {
+    cuerpo = trozo(apunte, 8)
+    si trozo(cuerpo, 0, 1) != "{" { retorna leer_apunte_viejo(apunte) }
+    datos = de_json(cuerpo)
+    para p en datos.palabras {
+        n = datos.palabras[p]
+        palabras[p] = n
+        si no contiene(entradas, n) { agregar(entradas, n) }
+    }
+    para clave en datos.ranuras {
+        ranuras[clave] = {}
+        para p en datos.ranuras[clave] {
+            ranuras[clave][p] = datos.ranuras[clave][p]
+            agregar(salidas, datos.ranuras[clave][p])
+        }
+    }
+    para lista en datos.con_orden { con_orden[texto(lista)] = lista }
+    para leccion en datos.lecciones {
+        lecciones[texto(leccion[0])] = [entradas_de(leccion[0]), leccion[1], leccion[0]]
+    }
+    para clave en datos.usos { usos[clave] = datos.usos[clave] }
+    retorna 0
+}
+
+# El formato de antes del JSON (campos separados por tabuladores): se sigue
+# leyendo para no perder lo aprendido con versiones anteriores.
+fn leer_apunte_viejo(apunte) {
     para parte en trozo(dividir(apunte, "\t"), 1) {
         campos = dividir(parte, "=")
         dato = unir(trozo(campos, 2), "=")
@@ -102,6 +122,7 @@ fn leer_apunte(apunte) {
             agregar(salidas, numero(campos[1]))
         }
     }
+    retorna 0
 }
 
 # --- La red ---------------------------------------------------------------
@@ -254,14 +275,15 @@ fn ventaja(cuenta, respuesta) {
 
 # Practica hasta saberlo con holgura, no solo hasta acertar: es lo que le
 # permite separar que palabra causa que, y deducir lo que no ha visto.
-fn practicar(lista, respuesta, tope) {
+fn practicar(lista, respuesta, tope, margen = -1) {
+    si margen < 0 { margen = HOLGURA }
     buenas = [] k = 0
     sitios = lugares(respuesta)
     para p en respuesta { agregar(buenas, ranuras[sitios[k]][p]) k = k + 1 }
     enlazar(lista, buenas)
     para vez en rango(tope) {
         v = ventaja(activar(lista, []), respuesta)
-        si v >= HOLGURA { retorna vez }
+        si v >= margen { retorna vez }
         recompensar(-1)     # debilita lo que la red ha dicho sola...
         si v <= 0 { aprender_caso(esperado, lista, salidas, -1) }  # crece si no puede
         activar(lista, buenas)
@@ -325,20 +347,44 @@ fn ensenar(sec, respuesta) {
     retorna 0
 }
 
-# Una ronda de repaso: cada leccion se practica hasta saberla con holgura.
-# Primero las pendientes, luego las demas, intercaladas: repasar todo mezclado
-# es lo que evita que lo nuevo borre lo viejo. Devuelve cuantas correcciones.
+# Lo que se usa va primero: una leccion preguntada a menudo se repasa antes al
+# dormir. Con MAS_POR_USO > 0 tambien se practica hasta saberla con mas margen
+# (HOLGURA + un spike por uso, como mucho MAS_POR_USO mas); medido, no mejoro
+# lo usado y alargo el sueño, asi que viene a 0. Al dormir los usos se reducen
+# a la mitad: cuenta lo que se ha usado ultimamente.
+MAS_POR_USO = 0             # margen extra por uso al dormir (ver la guia: no se mide beneficio)
+fn margen_de(clave) { retorna HOLGURA + min(obtener(usos, clave, 0), MAS_POR_USO) }
+
+# Las lecciones en el orden del repaso: las pendientes y despues las demas,
+# de mas a menos usadas.
+fn orden_de_repaso() {
+    lista = []
+    para clave en pendientes { agregar(lista, clave) }
+    cuentas = []
+    para clave en lecciones {
+        n = obtener(usos, clave, 0)
+        si no contiene(cuentas, n) { agregar(cuentas, n) }
+    }
+    cuentas = ordenar(cuentas)
+    para k en rango(longitud(cuentas)) {
+        n = cuentas[longitud(cuentas) - 1 - k]
+        para clave en lecciones {
+            si obtener(usos, clave, 0) == n y no contiene(pendientes, clave) {
+                agregar(lista, clave)
+            }
+        }
+    }
+    retorna lista
+}
+
+# Una ronda de repaso: cada leccion se practica hasta saberla con su margen,
+# en orden_de_repaso. Repasar todo mezclado es lo que evita que lo nuevo
+# borre lo viejo. Devuelve cuantas correcciones.
 fn repasar_todo() {
     correcciones = 0
-    para clave en pendientes {
+    para clave en orden_de_repaso() {
         caso = lecciones[clave]
-        correcciones = correcciones + practicar(caso[0], caso[1], 8)
-    }
-    para clave en lecciones {
-        si no contiene(pendientes, clave) {
-            caso = lecciones[clave]
-            correcciones = correcciones + practicar(caso[0], caso[1], 8)
-        }
+        correcciones = correcciones + practicar(caso[0], caso[1], 8, margen_de(clave))
     }
     retorna correcciones
 }
@@ -357,6 +403,10 @@ fn dormir(rondas = 6) {
         si repasar_todo() == 0 { seguir = falso }
     }
     para clave en claves(pendientes) { quitar(pendientes, clave) }
+    para clave en claves(usos) {
+        usos[clave] = (usos[clave] - usos[clave] % 2) / 2
+        si usos[clave] == 0 { quitar(usos, clave) }
+    }
     retorna [hechas, podar(PODA)]
 }
 
@@ -613,6 +663,8 @@ fn mejor_paso(cuenta, np, sec, nombres, lista_moldes, memo) {
 # votado palabra a palabra no se comprueba, busca paso a paso; si ningun
 # molde recibe votos, devuelve lo de siempre sin comprobar.
 fn responder(sec) {
+    clave = texto(sec)
+    si contiene(lecciones, clave) { usos[clave] = obtener(usos, clave, 0) + 1 }
     cuenta = activar(entradas_de(sec), [])
     dicho = leer_respuesta(cuenta)
     si no dicho { retorna [dicho, falso] }
