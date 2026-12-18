@@ -176,6 +176,26 @@ partir de la Fase 3»): fiarse del código y de esa guía.
   híbrida tras FTS), cargado si existe (`SOMA_VEC0_PATH` o
   `../extensions/vec0.so` junto al ejecutable).
 
+## Hoja de ruta (acordada con Fabian el 2026-12-18)
+
+Ola EN CURSO: **que aprender escale** (rama `escalar-aprendizaje`, ver abajo).
+Después, en este orden, sin saltárselas:
+
+3. **Consolidación por repetición «como al dormir»** (§5.5 de la tesis): al
+   cerrar una sesión, la red repasa sola lo aprendido (replay), refuerza lo útil
+   y poda lo que no se usa. Debe sacar el repaso del momento de la conversación.
+4. **Huecos del lenguaje**: `nulo`; acceso con punto (`x.campo`); `import …
+   como alias` (necesita el punto); guardar listas/diccionarios en la memoria
+   (hoy `lib/aprende` los pasa a texto en `apuntar`); `quitar` de un diccionario
+   grande es O(n).
+5. **Más adelante**: inventar pasos de plan con formas nunca vistas (hoy solo
+   combina moldes enseñados); periodos críticos y eliminar neuronas al crecer;
+   un modelo semántico propio aprendido por la red, en Soma (hoy léxico de
+   sinónimos; nada externo); cerrar el kernel de eventos (H3) para redes grandes.
+
+Pendiente de Fabian: probar el asistente y la voz con el micrófono externo
+(v0.6.0 instalada desde la release).
+
 ## Lo del asistente, en Soma (rama `voz`, 2026-12-18)
 
 DECISIÓN del usuario: el lenguaje es para neurociencia e ingeniería de IA;
