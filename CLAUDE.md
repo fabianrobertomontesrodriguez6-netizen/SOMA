@@ -178,15 +178,14 @@ partir de la Fase 3»): fiarse del código y de esa guía.
 
 ## Hoja de ruta (acordada con Fabian el 2026-12-18)
 
-Hecho y publicado: escala + dormir (v0.7.0). Ola EN CURSO: **huecos del
-lenguaje** (rama `huecos-lenguaje`, ver «Huecos del lenguaje»).
+Hecho y publicado: escala + dormir (v0.7.0), huecos del lenguaje (v0.8.0).
+Ola EN CURSO: **chat básico** (rama `chat-basico`, ver «Chat básico»).
 Después, en este orden, sin saltárselas:
 
-3. ~~Consolidación «como al dormir»~~: hecha en esta ola (`dormir()`). Queda:
-   que la consolidación refuerce también lo útil por uso (hoy repasa todo
-   igual) y periodos de sueño automáticos (siesta tras N lecciones).
-4. ~~Huecos del lenguaje~~: hechos en esta ola. Queda: pasar `apuntar` de
-   `lib/aprende` a JSON (hoy formato propio; compatibilidad con apuntes viejos).
+3. ~~Consolidación «como al dormir»~~: hecha (`dormir()`), con orden por uso
+   (`usos`, ver «Chat básico»). Queda: periodos de sueño automáticos (siesta
+   tras N lecciones) y un experimento de muchas noches para el margen por uso.
+4. ~~Huecos del lenguaje~~: hechos (v0.8.0); `apuntar` ya es JSON.
 5. **Más adelante**: inventar pasos de plan con formas nunca vistas (hoy solo
    combina moldes enseñados); periodos críticos y eliminar neuronas al crecer;
    un modelo semántico propio aprendido por la red, en Soma (hoy léxico de
@@ -194,6 +193,24 @@ Después, en este orden, sin saltárselas:
 
 Pendiente de Fabian: probar el asistente y la voz con el micrófono externo
 (v0.6.0 instalada desde la release).
+
+## Chat básico (rama `chat-basico`, 2026-12-18)
+
+- `TestChatBasico`: 5 frases de charla enseñadas con «no:», contesta bien
+  despierta y tras «duerme», deduce «hola soma», y otra sesión con la misma DB
+  lo recuerda. Límite visto (documentado, sin test): palabras de más que salen
+  en otras lecciones lo confunden («dime que haces» → «me llamo soma»): cuenta
+  palabras y posiciones, no cuál importa. Es el siguiente problema de
+  representación.
+- `usos` (clave de lección → veces preguntada, en `responder`); `dormir` repasa
+  pendientes y luego de más a menos usado (`orden_de_repaso`) y divide los usos
+  entre 2. `MAS_POR_USO` (margen extra por uso) viene a 0: medido con
+  `benchmarks/bench_uso.py` (24 frases, 6 usadas, 24 de interferencia, 2
+  noches, semillas 40–47): sin margen usadas 92 %/no usadas 94 %; tope 4:
+  90/94; tope 10: 94/97 — sin efecto propio de lo usado y el sueño 4 → 7 s.
+- `apuntar()` = «nombres\t» + JSON {version 2, palabras, ranuras, con_orden,
+  lecciones [[sec, respuesta]], usos}; `leer_apunte` reconoce el formato viejo
+  (`leer_apunte_viejo`). Test `test_old_notes_still_load_and_new_ones_are_json`.
 
 ## Huecos del lenguaje (rama `huecos-lenguaje`, 2026-12-18)
 
