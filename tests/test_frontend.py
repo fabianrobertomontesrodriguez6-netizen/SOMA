@@ -1595,6 +1595,30 @@ imprimir(recuperar_texto("abc"), t)""", ["abc", "ab"], db=True)
 class TestCollections(TestTextBase):
     """Listas y diccionarios (via VM)."""
 
+    def test_dict_remove_keeps_index_and_order(self):
+        """quitar no rehace el indice hash (vm_dict_unindex): miles de altas
+        y bajas mezcladas, comparadas con un dict de Python."""
+        import random
+        r = random.Random(5)
+        ref, lines = {}, ["d = {}"]
+        for _ in range(3000):
+            k = r.choice(["k" + str(r.randrange(400)), r.randrange(400)])
+            if k in ref and r.random() < 0.5:
+                del ref[k]
+                lines.append(f"quitar(d, {k!r})".replace("'", '"'))
+            else:
+                ref[k] = r.randrange(1000)
+                lines.append(f"d[{k!r}] = {ref[k]}".replace("'", '"'))
+        lines.append("para k en d { imprimir(k, d[k]) }")
+        lines.append('imprimir(contiene(d, "no esta"), longitud(d))')
+        r = self.run_body("\n".join(lines))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        want = []
+        for k, v in ref.items():
+            want += [str(k), str(v)]
+        want += ["0", str(len(ref))]
+        self.assertEqual(r.stdout.split("\n")[:-1], want)
+
     def test_literals_and_printing(self):
         self.assertOutput(r"""
 imprimir([], {}, [1, 2.5, -3], ["a", "b\"\n\\"], [[1], {"k": [2]}])

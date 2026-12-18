@@ -5005,6 +5005,35 @@ static void vm_dict_index(const Vm *vm, VmCollection *coll, size_t pos)
     coll->slots[h] = (unsigned)(pos + 1);
 }
 
+/* Quita la clave de la posicion `pos` del indice hash, sin volver a calcular
+ * ningun hash (antes se rehacia entero: quitar de un diccionario grande era
+ * lento). Borrado con desplazamiento hacia atras, el propio del sondeo lineal:
+ * las entradas siguientes del mismo grupo se adelantan si su hueco natural lo
+ * permite. Despues, las posiciones mayores que `pos` bajan uno, como las
+ * claves que memmove adelanta en vm_remove. */
+static void vm_dict_unindex(const Vm *vm, VmCollection *coll, size_t pos)
+{
+    size_t mask = coll->n_slots - 1;
+    size_t h = vm_key_hash(vm, coll->keys[pos]) & mask;
+    while (coll->slots[h] != (unsigned)(pos + 1)) h = (h + 1) & mask;
+    size_t hole = h;
+    for (size_t j = (hole + 1) & mask; coll->slots[j] != 0; j = (j + 1) & mask) {
+        size_t home = vm_key_hash(vm, coll->keys[coll->slots[j] - 1]) & mask;
+        /* j puede ocupar el hueco si su sitio natural no esta entre el hueco
+         * (exclusive) y j (inclusive), contando la vuelta. */
+        int between = (hole <= j) ? (home > hole && home <= j)
+                                  : (home > hole || home <= j);
+        if (!between) {
+            coll->slots[hole] = coll->slots[j];
+            hole = j;
+        }
+    }
+    coll->slots[hole] = 0;
+    for (size_t k = 0; k < coll->n_slots; ++k) {
+        if (coll->slots[k] > pos + 1) coll->slots[k]--;
+    }
+}
+
 /* Rehace el indice hash, con al menos el doble de huecos que de claves. */
 static int vm_dict_reindex(Vm *vm, VmCollection *coll)
 {
@@ -5469,11 +5498,11 @@ static int vm_remove(Vm *vm, VmCollection *coll, double index)
         return -1;
     }
     double value = coll->vals[pos];
+    if (coll->slots != NULL) vm_dict_unindex(vm, coll, pos);
     size_t after = (coll->len - pos - 1) * sizeof(double);
     memmove(coll->vals + pos, coll->vals + pos + 1, after);
     if (coll->is_dict) memmove(coll->keys + pos, coll->keys + pos + 1, after);
     coll->len--;
-    if (coll->slots != NULL && vm_dict_reindex(vm, coll) != 0) return -1;
     return vm_push_value(vm, value);
 }
 
