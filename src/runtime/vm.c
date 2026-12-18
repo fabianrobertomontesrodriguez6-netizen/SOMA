@@ -5314,18 +5314,22 @@ static int vm_append_piece(Vm *vm, VmCollection *out, const char *s, size_t n)
                ? -1 : 0;
 }
 
-/* Parte un texto: por `sep`, por espacios si es NULL, o en caracteres. */
+/* Parte un texto: por `sep`, por espacios si es NULL, o en caracteres.
+ * Crear cada trozo puede mover `vm->texts`: `text` y `sep` apuntan ahí, así
+ * que se copian antes sus datos (los `data` no se mueven, los VmText sí). */
 static int vm_split(Vm *vm, const VmText *text, const VmText *sep, int chars)
 {
+    const char *p = text->data;
+    const char *sep_data = (sep != NULL) ? sep->data : NULL;
+    size_t sep_len = (sep != NULL) ? sep->len : 0;
     double value;
     VmCollection *out = vm_new_collection(vm, 0, 0, &value);
     if (out == NULL) return -1;
-    const char *p = text->data;
     if (chars) {
         for (size_t n; (n = vm_char_len(p)) > 0; p += n) {
             if (vm_append_piece(vm, out, p, n) != 0) return -1;
         }
-    } else if (sep == NULL) {
+    } else if (sep_data == NULL) {
         static const char blanks[] = " \t\n\r\f\v";
         while (*(p += strspn(p, blanks)) != '\0') {
             size_t n = strcspn(p, blanks);
@@ -5334,9 +5338,9 @@ static int vm_split(Vm *vm, const VmText *text, const VmText *sep, int chars)
         }
     } else {
         const char *end;
-        while ((end = strstr(p, sep->data)) != NULL) {
+        while ((end = strstr(p, sep_data)) != NULL) {
             if (vm_append_piece(vm, out, p, (size_t)(end - p)) != 0) return -1;
-            p = end + sep->len;
+            p = end + sep_len;
         }
         if (vm_append_piece(vm, out, p, strlen(p)) != 0) return -1;
     }

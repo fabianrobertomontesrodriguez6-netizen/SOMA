@@ -307,6 +307,32 @@ static void test_vm_texts(void)
     CHECK(run_text(vm, "PUSH_CONST 1\nMEM_RECALL\nHALT\n") == -1);
     vm_destroy(vm);
 
+    /* dividir con separador en 200 trozos: crearlos mueve vm->texts, donde
+     * esta el separador (ASan lo veia como uso tras liberar). */
+    vm = vm_create(NULL);
+    CHECK(vm != NULL);
+    if (vm != NULL) {
+        char prog[1024], expected[512];
+        size_t n = 0, m = 0;
+        n += (size_t)snprintf(prog, sizeof(prog), "PUSH_TEXT \"");
+        for (int i = 0; i < 200; ++i) {
+            prog[n++] = 'a';
+            expected[m++] = 'a';
+            if (i < 199) {
+                prog[n++] = ',';
+                expected[m++] = '-';
+            }
+        }
+        expected[m] = '\0';
+        snprintf(prog + n, sizeof(prog) - n,
+                 "\"\nPUSH_TEXT \",\"\nNATIVE_CALL 19 2\n"
+                 "PUSH_TEXT \"-\"\nNATIVE_CALL 18 2\nHALT\n");
+        CHECK(run_text(vm, prog) == 0);
+        text = vm_stack_top_text(vm);
+        CHECK(text != NULL && strcmp(text, expected) == 0);
+        vm_destroy(vm);
+    }
+
     VmInstr *code = NULL;
     size_t len = 0;
     const char *bad[] = {
