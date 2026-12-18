@@ -382,10 +382,10 @@ que aprende») y en el informe §27.
 
 ## Ola SIGUIENTE (planificada 2026-12-17, empezar al cerrar la de arriba)
 
-**Dónde seguir (2026-12-17):** todo en commits locales de la rama `voz`,
-nada subido. Paso 6 (planificación) hecho entero, ver «Planes» y «Buscar y
-comprobar» arriba (2026-12-18); falta su sección en el informe del repo de docs
-y subir versión/`.deb`. Sigue
+**Dónde seguir (2026-12-18):** todo en commits locales de la rama `voz` (y
+del informe §30 en `documentacion-soma`), nada subido. Paso 6 (planificación)
+hecho entero, ver «Planes» y «Buscar y comprobar» arriba; informe §30.2 escrito;
+versión 0.5.0 y `dist/soma_0.5.0_amd64.deb` hechos. Sigue
 pendiente que Fabian pruebe el asistente (`soma vmrun
 …/examples/asistente.soma asistente.db`) y la voz con el micro externo.
 
