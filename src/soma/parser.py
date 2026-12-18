@@ -719,16 +719,39 @@ class Parser:
             return Expr("**", [base, self._parse_unary()], pos=at)
         return base
 
+    def _at_dot(self, offset=0):
+        tok = self._peek_at(offset) if offset else self._peek()
+        return tok is not None and tok.type == "UNKNOWN" and tok.value == "."
+
+    def _parse_field_name(self):
+        """El nombre tras el punto: cualquier palabra, tambien las que el
+        lexer marca como clave o unidad (`x.dt`, `x.s`)."""
+        tok = self._peek()
+        if tok is None or tok.type not in ("IDENT", "KEYWORD", "UNIT"):
+            at = tok or self.tokens[-1]
+            raise SyntaxError("se esperaba un nombre de campo tras '.'",
+                              at.line, at.column)
+        self._consume()
+        return tok
+
     def _parse_primary(self):
         expr = self._parse_atom()
-        # El corchete va en la misma linea que lo que indexa: los saltos no
-        # son tokens, y en una lista [a\n [b]] es que falta una coma.
-        while (self._peek() is not None and self._peek().type == "LBRACKET"
-               and self._peek().line == self.tokens[self.pos - 1].line):
+        # El corchete y el punto van en la misma linea que lo que indexan:
+        # los saltos no son tokens, y en una lista [a\n [b]] falta una coma.
+        while self._peek() is not None and (
+                self._peek().type == "LBRACKET" or self._at_dot()) \
+                and self._peek().line == self.tokens[self.pos - 1].line:
             at = self._position()
-            self._consume("LBRACKET")
-            index = self._parse_expr()
-            self._expect_closing("RBRACKET", "]", at)
+            if self._at_dot():
+                # x.campo es x["campo"]
+                self._consume()
+                field = self._parse_field_name()
+                index = Expr("texto", text=field.value,
+                             pos=(field.line, field.column))
+            else:
+                self._consume("LBRACKET")
+                index = self._parse_expr()
+                self._expect_closing("RBRACKET", "]", at)
             expr = Expr("indice", [expr, index], pos=at)
         return expr
 
@@ -887,7 +910,8 @@ class Parser:
         nxt = self._peek_at(1)
         return (tok.value in self.BODY_KEYWORDS
                 or (nxt is not None and nxt.type in (
-                    "EQ", "LPAREN", "LBRACKET")))
+                    "EQ", "LPAREN", "LBRACKET"))
+                or self._at_dot(1))
 
     def _parse_block(self, owner):
         self._expect("LBRACE", f"se esperaba '{{' en {owner}")
@@ -904,11 +928,12 @@ class Parser:
         return block
 
     def _parse_index_assignment(self):
-        """`x[i] = valor`, `x[i][j] = valor`. No crea ni reasigna x."""
+        """`x[i] = valor`, `x[i][j] = valor`, `x.campo = valor`. No crea ni
+        reasigna x."""
         target = self._parse_primary()
         if target.op != "indice":
             tok = self._peek() or self.tokens[-1]
-            raise SyntaxError("se esperaba un elemento, como x[0]",
+            raise SyntaxError("se esperaba un elemento, como x[0] o x.campo",
                               tok.line, tok.column)
         self._expect("EQ", "se esperaba '=' tras el elemento")
         return BodyStatement(kind="asignar_indice", target=target,
@@ -1006,8 +1031,11 @@ class Parser:
             if depth == 0:
                 return names
             nxt = self.tokens[pos + 1]
+            prev = self.tokens[pos - 1]
             if tok.type == "IDENT" and tok.value == "para":
                 candidate = nxt
+            elif prev.type == "UNKNOWN" and prev.value == ".":
+                candidate = None    # x.campo = v: el campo no es una local
             elif parens > 0:    # `f(x = 1)`: argumento por nombre, no local
                 candidate = None
             else:
@@ -1201,7 +1229,7 @@ class Parser:
                 self._consume("IDENT")
                 return BodyStatement(kind="expresion",
                                      value=self._parse_call(tok))
-            if self._peek_at(1).type == "LBRACKET":
+            if self._peek_at(1).type == "LBRACKET" or self._at_dot(1):
                 return self._parse_index_assignment()
             return self._parse_assignment()
         kw = self._consume("IDENT").value

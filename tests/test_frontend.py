@@ -1625,6 +1625,30 @@ imprimir([nulo] == [nulo], [nulo] == [0])
         self.assertRejected("nulo = 3", "nulo")
 
 
+class TestDotAccess(TestTextBase):
+    """x.campo es x["campo"] (diccionarios)."""
+
+    def test_read_write_and_nesting(self):
+        self.assertOutput("""
+p = {"nombre": "Ana", "pos": {"x": 1, "dt": 2}, "lista": [{"s": 5}]}
+imprimir(p.nombre, p.pos.x, p.pos.dt, p.lista[0].s, p["pos"].x)
+p.edad = 30
+p.pos.x = p.pos.x + 10
+imprimir(p.edad, p.pos.x)
+fn mueve(q) {
+    q.pos.dt = 9
+    total = q.pos.x + q.pos.dt
+    retorna total
+}
+imprimir(mueve(p), p.pos.dt)
+""", ["Ana", "1", "2", "5", "1", "30", "11", "20", "9"])
+
+    def test_errors(self):
+        self.assertFails("p = {}\nx = p.nada", "clave no encontrada")
+        self.assertRejected("p = {}\nx = p.", "nombre de campo tras '.'")
+        self.assertRejected("p = {}\nx = p.3", "nombre de campo tras '.'")
+
+
 class TestJson(TestTextBase):
     """a_json / de_json: listas y diccionarios como texto (y en la memoria)."""
 

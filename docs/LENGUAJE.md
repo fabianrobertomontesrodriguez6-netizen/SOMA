@@ -644,6 +644,21 @@ imprimir(veces)                # {"el": 2, "gato": 1, "y": 1, "perro": 1}
 `examples/vm_listas_demo.soma` mide así la respuesta de una neurona a varias corrientes.
 
 
+#### Acceso con punto
+
+`x.campo` es lo mismo que `x["campo"]`, para diccionarios con claves de texto, y se puede
+encadenar y asignar:
+
+```soma
+p = {"nombre": "Ana", "pos": {"x": 1}}
+imprimir(p.nombre, p.pos.x)     # Ana y 1
+p.pos.x = p.pos.x + 10
+p.edad = 30                     # añade la clave, como p["edad"] = 30
+```
+
+Tras el punto va un nombre (también uno como `dt` o `s`); para claves con espacios o
+números, los corchetes.
+
 #### Listas y diccionarios en la memoria: JSON
 
 La memoria guarda textos. `a_json(valor)` escribe cualquier valor como texto JSON y
@@ -1454,8 +1469,7 @@ Declaradas y verificadas en el repo:
 - El **REPL** no está implementado (`soma repl` lo dice y termina con error).
 - El frontend `.soma` no emite aún todos los opcodes de la VM (`TRACE`,
   `READ_LAYER`...): esos se usan por el ensamblador de la VM.
-- Cuerpo: no hay acceso con punto (`x.campo`). La memoria guarda textos (listas y
-  diccionarios, con `a_json`/`de_json`). Las
+- Cuerpo: la memoria guarda textos (listas y diccionarios, con `a_json`/`de_json`). Las
   funciones no reasignan globales, y las del lenguaje solo admiten argumentos por
   posición. `import` no admite
   `como alias`, y un módulo no tiene espacio de nombres propio.
